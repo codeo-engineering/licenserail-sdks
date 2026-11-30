@@ -70,14 +70,14 @@ func run(c *client, cmd string, a args) error {
 	case "keys":
 		switch a.arg(0) {
 		case "list":
-			return list(c, "/api-keys", []string{"id", "name", "prefix", "last4", "isAgent", "revokedAt"})
+			return list(c, "/api-keys", []string{"id", "name", "prefix", "last4", "isAgent", "lastUsedAt"})
 		case "create":
 			body := map[string]interface{}{"name": a.get("name"), "isAgent": a.bools["agent"]}
 			if a.bools["restricted"] {
 				body["scopes"] = a.flags["scope"]
 			}
 			return show(c, "POST", "/api-keys", body)
-		case "revoke":
+		case "delete", "revoke": // "revoke" kept for scripts written before 0.1.3
 			return show(c, "DELETE", "/api-keys/"+a.arg(1), nil)
 		}
 	case "webhooks":

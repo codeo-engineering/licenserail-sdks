@@ -23,7 +23,7 @@ import (
 	"time"
 )
 
-const version = "0.1.2"
+const version = "0.1.3"
 
 // ---------------------------------------------------------------- config
 
@@ -295,7 +295,7 @@ func usage() {
            suspend|resume|revoke|delete <id>    transfer <id> --customer <id>
   activations list --license <id> | deactivate <id>
   events list [--type license.*] | tail
-  keys list | create --name [--restricted --scope licenses:read ...] [--agent] | revoke <id>
+  keys list | create --name [--restricted --scope licenses:read ...] [--agent] | delete <id>
   webhooks list | create --url <https://...> [--event license.* ...] | test <id> | deliveries <id> | delete <id>
   public-key [--pem]
   test activate [--product <code>] [--key <license-key>]

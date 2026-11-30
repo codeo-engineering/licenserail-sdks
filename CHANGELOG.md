@@ -4,6 +4,12 @@ One version per working day with changes. All packages share the version; only t
 others stay on their last published version. The day's last commit carries the tag `vX.Y.Z` (Go: `go/vX.Y.Z`, CLI: `cli/vX.Y.Z`
 when they are released).
 
+## 0.1.3 — 2026-11-30
+
+Published: none yet (the CLI change ships with the next CLI release).
+
+- CLI: `keys delete <id>` (`keys revoke` still works); `keys list` shows last use instead of the revoked date, since deleted keys are no longer listed.
+
 ## 0.1.2 — 2026-11-27
 
 Published: `@codeo-engineering/licenserail-youtrack`.
