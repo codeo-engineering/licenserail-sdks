@@ -9,7 +9,7 @@ when they are released).
 Published: see below.
 
 - Swift: the U+FEFF version case is tested directly (Darwin's JSON parser drops a leading U+FEFF), so the macOS CI passes
-- Release: npm packages publish with trusted publishing (no token)
+- Release: npm packages publish with trusted publishing (no token); `npm-all` publishes the three after one test run
 
 ## 0.1.5 — 2026-12-01
 

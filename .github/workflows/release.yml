@@ -9,7 +9,7 @@ on:
         description: What to release
         type: choice
         required: true
-        options: [npm-licenserail, npm-embedded, npm-youtrack, nuget, pypi, crates, maven, go, cpp, swift, php, cli]
+        options: [npm-all, npm-licenserail, npm-embedded, npm-youtrack, nuget, pypi, crates, maven, go, cpp, swift, php, cli]
       version:
         description: Version (x.y.z), must match the manifests
         type: string
@@ -65,8 +65,14 @@ jobs:
     permissions:
       contents: read
       id-token: write
+    # npm-all publishes the three packages after one test run (each package costs a full test run otherwise).
+    strategy:
+      fail-fast: false
+      max-parallel: 1
+      matrix:
+        folder: ${{ fromJSON(inputs.package == 'npm-all' && '["typescript","embedded","youtrack"]' || inputs.package == 'npm-licenserail' && '["typescript"]' || inputs.package == 'npm-embedded' && '["embedded"]' || '["youtrack"]') }}
     env:
-      FOLDER: ${{ inputs.package == 'npm-licenserail' && 'typescript' || inputs.package == 'npm-embedded' && 'embedded' || 'youtrack' }}
+      FOLDER: ${{ matrix.folder }}
     steps:
       - uses: actions/checkout@v5
       - uses: actions/setup-node@v5
@@ -74,14 +80,14 @@ jobs:
       # npm trusted publishing (OIDC, no token) needs npm 11.5.1 or later.
       - run: npm install -g npm@^11.5.1 && npm --version
       # licenserail-youtrack bundles the source of licenserail-embedded.
-      - if: inputs.package == 'npm-youtrack'
+      - if: matrix.folder == 'youtrack'
         run: npm ci
         working-directory: embedded
       - run: npm ci && npm run build && npm pack
         working-directory: ${{ env.FOLDER }}
       - uses: actions/upload-artifact@v4
         with:
-          name: ${{ inputs.package }}
+          name: npm-${{ matrix.folder }}
           path: ${{ env.FOLDER }}/*.tgz
           if-no-files-found: error
       - if: inputs.publish
