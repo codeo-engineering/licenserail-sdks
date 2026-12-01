@@ -37,13 +37,19 @@ func testPayload(edit func(*Payload)) *Payload {
 func TestDetectionParsing(t *testing.T) {
 	vms := [][2]string{{"VMware, Inc.", "VMware Virtual Platform"}, {"innotek GmbH", "VirtualBox"}, {"QEMU", "Standard PC (Q35 + ICH9, 2009)"},
 		{"Red Hat", "KVM"}, {"Xen", "HVM domU"}, {"Parallels Software International Inc.", "Parallels Virtual Platform"},
-		{"Microsoft Corporation", "Virtual Machine"}, {"Amazon EC2", "t3.micro"}, {"Google", "Google Compute Engine"}}
+		{"Microsoft Corporation", "Virtual Machine"}, {"QEMU", "KVM Virtual Machine"}, {"BHYVE", "BHYVE"}, {"Bochs", "Bochs"},
+		{"vmware, inc.", "vmware7,1"}}
 	for _, v := range vms {
 		if !IsVMVendor(v[0], v[1]) {
 			t.Errorf("%v: want VM", v)
 		}
 	}
-	for _, v := range [][2]string{{"Dell Inc.", "XPS 15 9530"}, {"Microsoft Corporation", "Surface Laptop 5"}, {"LENOVO", "20XW"}, {"", ""}} {
+	notVMs := [][2]string{{"Dell Inc.", "XPS 15 9530"}, {"Microsoft Corporation", "Surface Laptop 5"}, {"LENOVO", "20XW"}, {"", ""},
+		// Hyper-V / VBS hosts report their real hardware; cloud vendors also sell bare metal
+		{"Microsoft Corporation", "Surface Pro 9"}, {"ASUSTeK COMPUTER INC.", "ROG Strix"}, {"Amazon EC2", "m5.metal"},
+		{"Google", "Google Compute Engine"}, {"DigitalOcean", "Droplet"}, {"Hetzner", "AX41"}, {"Contoso", "Virtual Machine"},
+		{"Xenon Systems", "Kvmark 3"}, {"Fooqemu", "parallelsx"}}
+	for _, v := range notVMs {
 		if IsVMVendor(v[0], v[1]) {
 			t.Errorf("%v: want not VM", v)
 		}
@@ -57,8 +63,40 @@ func TestDetectionParsing(t *testing.T) {
 	if !CgroupIsContainer("12:pids:/docker/3f2a\n") || !CgroupIsContainer("0::/kubepods/pod1") || CgroupIsContainer("0::/init.scope\n") {
 		t.Error("cgroup")
 	}
+	if !CgroupIsContainer("0::/system.slice/containerd.service") || !CgroupIsContainer("0::/lxc.payload.c1") {
+		t.Error("cgroup runtimes")
+	}
 	if !SysctlIsVM("1\n") || SysctlIsVM("0\n") || SysctlIsVM("") {
 		t.Error("sysctl")
+	}
+}
+
+func TestDetectionLinuxAndWSL(t *testing.T) {
+	if !IsWSL("5.15.153.1-microsoft-standard-WSL2\n") || !IsWSL("4.4.0-19041-Microsoft") || IsWSL("6.8.0-45-generic") || IsWSL("") {
+		t.Error("IsWSL")
+	}
+	wslCPU := "flags\t\t: fpu vme hypervisor\n"
+	generic := "6.8.0-45-generic"
+	cases := []struct {
+		name                                    string
+		osrelease                               string
+		containerFile                           bool
+		cgroup, sysVendor, productName, cpuinfo string
+		want                                    bool
+	}{
+		// WSL2 sets the hypervisor flag (and Docker in WSL a container marker), but it is not reported as virtual
+		{"wsl2", "5.15.153.1-microsoft-standard-WSL2", true, "0::/docker/1", "", "", wslCPU, false},
+		{"qemu guest", generic, false, "0::/init.scope", "QEMU", "Standard PC", "", true},
+		{"hypervisor flag", generic, false, "0::/", "", "", wslCPU, true},
+		{"container file", generic, true, "0::/", "", "", "", true},
+		{"kubernetes", generic, false, "0::/kubepods/besteffort/pod1", "", "", "", true},
+		{"bare metal", generic, false, "0::/init.scope", "Dell Inc.", "PowerEdge R650", "flags\t: fpu vme\n", false},
+		{"cloud bare metal", "", false, "", "Amazon EC2", "m5.metal", "", false},
+	}
+	for _, c := range cases {
+		if got := LinuxIsVirtual(c.osrelease, c.containerFile, c.cgroup, c.sysVendor, c.productName, c.cpuinfo); got != c.want {
+			t.Errorf("%s: %v, want %v", c.name, got, c.want)
+		}
 	}
 }
 
@@ -113,6 +151,10 @@ func TestPayloadFields(t *testing.T) {
 	var p Payload
 	if err := json.Unmarshal([]byte(raw), &p); err != nil {
 		t.Fatal(err)
+	}
+	keyed := Payload{Kind: "trial"}
+	if keyed.IsTrial() {
+		t.Error("a keyed license of kind trial is an ordinary license")
 	}
 	if !p.IsTrial() || p.Matching != "loose" || p.MaxAppVersion != "2.0" || !p.Expired || !p.InGrace() || !p.IsBorrowed() ||
 		*p.MaxUses != 10 || *p.Uses != 4 || !p.Overage {
@@ -339,6 +381,73 @@ func TestRefreshBorrowAndUse(t *testing.T) {
 	if r := c.Borrow(context.Background(), 8); r.ErrorCode != "borrow_not_allowed" || r.Message != ErrorMessages["borrow_not_allowed"] {
 		t.Errorf("borrow refused: %+v", r)
 	}
+}
+
+func TestLocalRefusals(t *testing.T) {
+	m, s, now := newMockServer(t), newSigner(t), testNow
+	c := newTestClient(t, m, s, &now, nil)
+	if r := c.Borrow(context.Background(), 8); r.ErrorCode != "no_license" {
+		t.Errorf("borrow without license: %+v", r)
+	}
+	if r := c.Consume(context.Background(), 1); r.ErrorCode != "no_license" {
+		t.Errorf("consume without license: %+v", r)
+	}
+	m.respond("/api/client/v2/activate", 200, map[string]string{"token": s.sign(t, testPayload(nil))})
+	c.Activate(context.Background(), "K-1", "")
+	if r := c.Borrow(context.Background(), 8); r.ErrorCode != "borrow_not_allowed" {
+		t.Errorf("borrow of a non-floating license: %+v", r)
+	}
+
+	m2 := newMockServer(t)
+	m2.respond("/api/client/v2/activate", 200, map[string]string{"token": s.sign(t, testPayload(func(p *Payload) { p.Floating = true }))})
+	c2 := newTestClient(t, m2, s, &now, nil)
+	c2.Activate(context.Background(), "K-1", "")
+	c2.stopHeartbeat()
+	if r := c2.Borrow(context.Background(), 0); r.ErrorCode != "bad_request" {
+		t.Errorf("borrow 0 hours: %+v", r)
+	}
+	for _, n := range []int{0, -2} {
+		if r := c2.Consume(context.Background(), n); r.ErrorCode != "bad_request" {
+			t.Errorf("consume %d: %+v", n, r)
+		}
+	}
+	if m.count() != 1 || m2.count() != 1 {
+		t.Errorf("local refusals sent requests: %d %d", m.count(), m2.count())
+	}
+	m2.respond("/api/client/v2/floating/borrow", 403, map[string]string{"code": "borrow_not_allowed"})
+	if r := c2.Borrow(context.Background(), 500); r.ErrorCode != "borrow_not_allowed" || c2.License() == nil {
+		t.Errorf("the server enforces the maximum and keeps the license: %+v", r)
+	}
+	m2.respond("/api/client/v2/use", 403, map[string]string{"code": "license_revoked", "message": "Revoked."})
+	if r := c2.Consume(context.Background(), 1); r.ErrorCode != "license_revoked" || c2.License() != nil {
+		t.Errorf("a revoking code removes the license: %+v", r)
+	}
+}
+
+func TestTrialRefreshIsLocalAndKeyedTrialIsOrdinary(t *testing.T) {
+	m, s, now := newMockServer(t), newSigner(t), testNow
+	m.respond("/api/client/v2/trial", 200, map[string]string{"token": s.sign(t, testPayload(func(p *Payload) { p.Kind, p.Trial, p.LicenseKey = "trial", true, "" }))})
+	c := newTestClient(t, m, s, &now, nil)
+	if r := c.StartTrial(context.Background(), ""); !r.Success {
+		t.Fatalf("trial: %+v", r)
+	}
+	if err := c.Refresh(context.Background(), nil); err != nil || m.count() != 1 || c.License() == nil {
+		t.Errorf("trial refresh: %v, requests %d", err, m.count())
+	}
+
+	m2 := newMockServer(t)
+	keyed := s.sign(t, testPayload(func(p *Payload) { p.Kind = "trial" }))
+	m2.respond("/api/client/v2/activate", 200, map[string]string{"token": keyed})
+	m2.respond("/api/client/v2/refresh", 200, map[string]string{"token": keyed})
+	m2.respond("/api/client/v2/deactivate", 200, map[string]string{})
+	c2 := newTestClient(t, m2, s, &now, nil)
+	c2.Activate(context.Background(), "K-1", "")
+	_ = c2.Refresh(context.Background(), nil)
+	if r := c2.Deactivate(context.Background()); !r.Success || m2.count() != 3 {
+		t.Errorf("keyed trial: %+v, requests %d", r, m2.count())
+	}
+	m2.last(t, "/api/client/v2/refresh")
+	m2.last(t, "/api/client/v2/deactivate")
 }
 
 func TestRefreshBodyAndNewerApp(t *testing.T) {

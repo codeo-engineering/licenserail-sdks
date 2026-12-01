@@ -136,15 +136,20 @@ public final class Licensing {
         return 0;
     }
 
-    /** A version the server compares: starts with a digit and has at most 50 characters. */
+    /** A version the server compares (versions.json): after trimming, 1-50 characters and the first is an ASCII digit. */
     public static boolean isVersion(String v) {
-        return v != null && v.length() <= 50 && !v.strip().isEmpty() && Character.isDigit(v.strip().charAt(0)) && versionParts(v).length > 0;
+        if (v == null) return false;
+        String t = v.strip();
+        return !t.isEmpty() && t.length() <= 50 && isAsciiDigit(t.charAt(0));
     }
 
+    private static boolean isAsciiDigit(char c) { return c >= '0' && c <= '9'; }
+
+    /** The leading run of ASCII digits and dots, split on '.'; a part above 2147483647 counts as 0, as on the server. */
     private static int[] versionParts(String v) {
-        String t = v.strip().replaceFirst("^[vV]+", "");
+        String t = v == null ? "" : v.strip().replaceFirst("^[vV]+", "");
         int end = 0;
-        while (end < t.length() && (Character.isDigit(t.charAt(end)) || t.charAt(end) == '.')) end++;
+        while (end < t.length() && (isAsciiDigit(t.charAt(end)) || t.charAt(end) == '.')) end++;
         return java.util.Arrays.stream(t.substring(0, end).split("\\.")).filter(p -> !p.isEmpty())
             .mapToInt(p -> { try { return Integer.parseInt(p); } catch (NumberFormatException e) { return 0; } }).toArray();
     }

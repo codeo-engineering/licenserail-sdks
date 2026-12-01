@@ -68,8 +68,8 @@ public final class LicenseClient {
     public private(set) var lastServerMessage: String?
     /// The error code of the last refused refresh or heartbeat (e.g. clock_offset, app_version_not_allowed); nil after a success.
     public private(set) var lastErrorCode: String?
-    /// Whether the app runs on a virtual machine (macOS) or in the simulator (iOS), detected once, as sent to the server. The options'
-    /// `virtualMachine` wins; nil when detection is turned off.
+    /// Whether the app runs on a virtual machine (macOS), in a container (Linux) or in the simulator (iOS), detected once per process,
+    /// as sent to the server. The options' `virtualMachine` wins; nil when detection is turned off or nothing could be read.
     public private(set) lazy var virtualMachine: Bool? = options.virtualMachine ?? (options.detectVirtualMachine ? VirtualMachine.detect() : nil)
 
     /// The device clock as the server checks it: UTC, ISO 8601, whole seconds.
@@ -186,7 +186,8 @@ public final class LicenseClient {
     }
 
     /// Starts (or gets back) this device's keyless trial (needs `keyId` in the options). The trial token is stored and checked like a
-    /// license (`isTrial`); it ends at `expiresAt` and is never refreshed.
+    /// license (`isTrial`, the token's `trial: true`); it ends at `expiresAt` and is never refreshed. A keyed license of kind "trial"
+    /// refreshes and deactivates like any license.
     public func startTrial() async -> ActivationResult {
         guard let keyId = options.keyId, !keyId.trimmingCharacters(in: .whitespaces).isEmpty else {
             return ActivationResult(success: false, errorCode: "bad_request", message: "Set keyId in the options to start a trial.")
@@ -215,7 +216,10 @@ public final class LicenseClient {
     /// Floating: keeps this device's seat for offline use for `hours` (up to the license's limit; `borrowedUntil` says until when).
     /// `deactivate()` returns it early.
     public func borrow(hours: Int) async -> ActivationResult {
-        guard let token = read("license.lic"), Licensing.verify(token: token, key: key)?.isFloating == true else {
+        guard let token = read("license.lic") else {
+            return ActivationResult(success: false, errorCode: "no_license", message: "There is no license on this device.")
+        }
+        guard Licensing.verify(token: token, key: key)?.isFloating == true else {
             return ActivationResult(success: false, errorCode: "borrow_not_allowed", message: "Only a floating license can be borrowed.")
         }
         var body: [String: Any] = ["token": token, "fingerprint": fpJSON(), "hours": hours, "clientTime": LicenseClient.clientTime()]

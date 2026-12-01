@@ -18,14 +18,20 @@ if client.license and client.license.has_feature("export"):
 
 - `check()` on every start; `activate(key)` / `deactivate()`; floating licenses are checked out and kept alive with heartbeats.
 - `start_trial()`: keyless trial for this device (`POST /api/client/v2/trial`, needs `key_id`, the environment's public signing key
-  id). The trial token is stored and checked like a license (`license.is_trial`) and is never refreshed.
+  id). The trial token is stored and checked like a license (`license.is_trial`, the token's `trial: true`) and is never
+  refreshed. A keyed license of kind "trial" is an ordinary license: it refreshes and deactivates on the server.
 - `borrow(hours)`: floating, keeps the seat for offline use (`license.borrowed_until`); `return_borrow()` gives it back early.
-- `consume(count=1)`: use counting; returns `UseResult(uses, max_uses)`, `error_code == "use_limit_reached"` when used up.
+  Checked locally first: no license gives `no_license`, a license that isn't floating `borrow_not_allowed`, hours below 1
+  `bad_request` (the server enforces the license's maximum).
+- `consume(count=1)`: use counting; returns `UseResult(uses, max_uses)`, `error_code == "use_limit_reached"` when used up; a count
+  below 1 gives `bad_request` without a request. Only revoking codes remove the local license.
 - Offline rules from the token: `matching` (`strict` / `loose` / default device matching), `maxAppVersion` (a newer `app_version`
   gives status `AppVersionNotAllowed`), `license.expired` (expired but kept working by its strategy), `license.in_grace` /
   `grace_until`, `max_uses` / `uses`, `overage`.
 - Virtual machines and containers are detected (Windows `Win32_ComputerSystem`, Linux DMI / cpuinfo / cgroup, macOS
   `kern.hv_vmm_present`; `detect_virtual_machine()`) and sent as `virtualMachine` with activations, checkouts and trials.
+  Hypervisor names only (cloud vendor names are not on the list), WSL is not virtual, and the probe runs once per process
+  without a console window and with a 5-second timeout; when it can't tell, nothing is sent.
   Override with `virtual_machine=True|False`, or pass `detect_virtual_machine=False` to send nothing.
 - Every activate, refresh, heartbeat, trial and borrow sends `clientTime` (UTC); a wrong device clock gives `clock_offset`.
 - Error codes are in `ActivationResult.error_code`; `error_message(code)` / `ERROR_MESSAGES` have fallback texts (for example

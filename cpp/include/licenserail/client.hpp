@@ -62,9 +62,10 @@ struct CheckResult {
 /// Hashed device fingerprint (Windows, macOS, Linux).
 Fingerprint collect_fingerprint(const std::string& vendor, const std::string& product);
 
-/// Best effort, no admin rights: Windows Win32_ComputerSystem manufacturer/model, Linux DMI vendor/product, the cpuinfo hypervisor
-/// flag and container markers, macOS kern.hv_vmm_present. See the vm:: parsers in core.hpp.
-bool detect_virtual_machine();
+/// Best effort, no admin rights: Windows Win32_ComputerSystem manufacturer/model (PowerShell without a console window, killed after
+/// 5 s), Linux DMI vendor/product, the cpuinfo hypervisor flag and container markers (WSL is not virtual), macOS kern.hv_vmm_present.
+/// Runs once per process on its own thread (Client starts it); empty when it fails or times out. See the vm:: parsers in core.hpp.
+std::optional<bool> detect_virtual_machine();
 
 class Client {
 public:
@@ -75,14 +76,19 @@ public:
     CheckResult evaluate_local();
     ActivationResult activate(const std::string& license_key, const std::string& machine_name = "");
     ActivationResult deactivate();
-    /// Fresh token now (floating: a heartbeat; call every lease/2 while running).
+    /// Fresh token now (floating: a heartbeat; call every lease/2 while running). On failure last_error_code() says why (the
+    /// server's code, "network" or "no_license").
     bool refresh(const std::vector<std::string>& anomalies = {});
     /// Starts (or gets back) this device's keyless trial; key_id empty = Options::key_id. Stored and checked like a license
-    /// (Payload::is_trial()), valid until expires_at and never refreshed.
+    /// (Payload::is_trial(), the token's trial: true), valid until expires_at and never refreshed. A keyed license of kind "trial"
+    /// refreshes and deactivates like any license.
     ActivationResult start_trial(const std::string& key_id = "");
     /// Floating: keeps this device's seat for offline use for `hours` (Payload::borrowed_until_ms); deactivate() returns it early.
+    /// Refused locally without a license (no_license) or without a valid floating one (borrow_not_allowed); server refusals keep the
+    /// license unless the code revokes it.
     ActivationResult borrow(int hours);
-    /// Licenses with a use limit: counts `count` uses on the server; error_code use_limit_reached once they're used up.
+    /// Licenses with a use limit: counts `count` uses on the server; error_code use_limit_reached once they're used up, no_license
+    /// without a license. A refusal never removes the local license.
     UseResult consume(int count = 1);
     /// Whether the app runs on a virtual machine or in a container (detected once), as sent to the server; empty when turned off.
     std::optional<bool> virtual_machine();
@@ -91,7 +97,8 @@ public:
 
     const std::optional<Payload>& license() const { return license_; }
     const std::string& last_server_message() const { return last_server_message_; }
-    /// Error code of the last refused refresh/heartbeat (e.g. clock_offset, app_version_not_allowed); empty after a success.
+    /// Error code of the last refused refresh/heartbeat (e.g. clock_offset, app_version_not_allowed, network); empty after a success
+    /// and at the start of check().
     const std::string& last_error_code() const { return last_error_code_; }
 
 private:

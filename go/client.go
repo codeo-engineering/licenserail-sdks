@@ -171,10 +171,7 @@ func (c *Client) VirtualMachine() *bool {
 	if c.opts.DisableVirtualMachineDetection {
 		return nil
 	}
-	c.vmOnce.Do(func() {
-		v := DetectVirtualMachine()
-		c.vm = &v
-	})
+	c.vmOnce.Do(func() { c.vm = detectVirtualMachine() })
 	return c.vm
 }
 
@@ -291,6 +288,12 @@ func (c *Client) Borrow(ctx context.Context, hours int) Result {
 	if token == "" {
 		return Result{ErrorCode: "no_license", Message: "No license is activated on this device."}
 	}
+	if p := VerifyToken(token, c.key); p == nil || !p.Floating {
+		return Result{ErrorCode: "borrow_not_allowed", Message: ErrorMessages["borrow_not_allowed"]}
+	}
+	if hours < 1 { // the server enforces the license's maximum
+		return Result{ErrorCode: "bad_request", Message: "Borrow for at least one hour."}
+	}
 	resp, err := c.post(ctx, "/api/client/v2/floating/borrow", map[string]interface{}{"token": token, "fingerprint": c.fingerprint(),
 		"hours": hours, "appVersion": c.opts.AppVersion, "clientTime": c.clientTime()})
 	if err != nil {
@@ -316,7 +319,7 @@ func (c *Client) Consume(ctx context.Context, count int) UseResult {
 		return UseResult{ErrorCode: "no_license", Message: "No license is activated on this device."}
 	}
 	if count < 1 {
-		count = 1
+		return UseResult{ErrorCode: "bad_request", Message: "count must be at least 1."}
 	}
 	resp, err := c.post(ctx, "/api/client/v2/use", map[string]interface{}{"token": token, "fingerprint": c.fingerprint(), "count": count})
 	if err != nil {
@@ -395,7 +398,9 @@ func (c *Client) Refresh(ctx context.Context, anomalies []string) error {
 		return nil
 	}
 	path := "/api/client/v2/refresh"
-	if p := VerifyToken(token, c.key); p != nil && p.Floating {
+	if p := VerifyToken(token, c.key); p != nil && p.Trial {
+		return nil // a keyless trial is never refreshed: the server would refuse its token with invalid_token, a revoking code
+	} else if p != nil && p.Floating {
 		path = "/api/client/v2/floating/heartbeat"
 	}
 	resp, err := c.post(ctx, path, map[string]interface{}{"token": token, "fingerprint": c.fingerprint(),

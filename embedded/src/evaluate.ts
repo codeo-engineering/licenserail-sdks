@@ -18,17 +18,32 @@ export type LicenseStatus =
 const CLOCK_TOLERANCE_MS = 10 * 60 * 1000
 const ISSUED_AT_TOLERANCE_MS = 24 * 60 * 60 * 1000
 
+const INT32_MAX = 2147483647
+
+/** A part is a run of ASCII digits; the server parses it as a signed 32-bit integer, so one above 2147483647 counts as 0. */
+function versionPart(p: string): number {
+  const digits = p.replace(/^0+(?=[0-9])/, '')
+  if (digits.length > 10) return 0
+  const n = Number(digits)
+  return n > INT32_MAX ? 0 : n
+}
+
 function versionParts(v: string): number[] {
-  const core = (/^[\d.]*/.exec(v.trim().replace(/^[vV]+/, '')) as RegExpExecArray)[0]
-  return core.split('.').filter((p) => p !== '').map((p) => (/^\d{1,9}$/.test(p) ? Number(p) : 0))
+  const core = (/^[0-9.]*/.exec(v.trim().replace(/^[vV]+/, '')) as RegExpExecArray)[0]
+  return core.split('.').filter((p) => p !== '').map(versionPart)
 }
 
-/** A dotted version the server compares (starts with a digit, at most 50 characters). */
+/** A version the server compares: after trimming whitespace, 1 to 50 characters and the first is an ASCII digit. */
 export function isVersion(v: string | null | undefined): v is string {
-  return typeof v === 'string' && v.length > 0 && v.length <= 50 && /^\d/.test(v.trim()) && versionParts(v).length > 0
+  if (typeof v !== 'string') return false
+  const t = v.trim()
+  return t.length > 0 && t.length <= 50 && /^[0-9]/.test(t)
 }
 
-/** "1.10.2" > "1.9"; missing parts are 0; anything after the numbers (-beta, +build) is ignored. Same as the server. */
+/**
+ * "1.10.2" > "1.9"; a leading v/V is ignored; missing parts are 0; anything after the leading run of ASCII digits and dots
+ * (-beta, +build) is ignored; a part above 2147483647 counts as 0. Same as the server (test-vectors/versions.json).
+ */
 export function compareVersions(a: string, b: string): number {
   const x = versionParts(a)
   const y = versionParts(b)
@@ -68,6 +83,7 @@ export function evaluate(
 
 /** What an app needs to show and gate features, read from a verified payload. */
 export interface LicenseSummary {
+  /** A keyless trial: the token says `trial: true`. A keyed license of kind "trial" is an ordinary license. */
   isTrial: boolean
   isTest: boolean
   expiresAt: Date | null
@@ -98,7 +114,7 @@ export interface LicenseSummary {
 export function summarize(payload: LicensePayload, hostUsers?: number | null): LicenseSummary {
   const max = typeof payload.maxHostUsers === 'number' ? payload.maxHostUsers : null
   return {
-    isTrial: payload.trial === true || payload.kind === 'trial',
+    isTrial: payload.trial === true,
     isTest: payload.test === true,
     expiresAt: payload.expiresAt ? new Date(payload.expiresAt) : null,
     entitlements: payload.entitlements ?? [],

@@ -40,6 +40,7 @@ public final class RulesTests {
 
         detection();
         versions();
+        versionVectors(dir);
         tokens();
         client();
 
@@ -57,8 +58,18 @@ public final class RulesTests {
         check(VirtualMachines.fromWindows("Parallels International GmbH.\nParallels ARM Virtual Machine"), "windows parallels");
         check(!VirtualMachines.fromWindows(""), "windows empty");
         check(!VirtualMachines.fromWindows(null), "windows null");
-        check(VirtualMachines.isVirtualHardware("Amazon EC2", "m5.large"), "amazon");
-        check(VirtualMachines.isVirtualHardware("Google", "Google Compute Engine"), "google");
+        check(!VirtualMachines.isVirtualHardware("Amazon EC2", "m5.metal"), "amazon: cloud vendor names don't count");
+        check(!VirtualMachines.isVirtualHardware("Google", "Google Compute Engine"), "google: cloud vendor names don't count");
+        check(!VirtualMachines.isVirtualHardware("DigitalOcean", "Droplet") && !VirtualMachines.isVirtualHardware("Hetzner", "vServer"), "digitalocean/hetzner");
+        check(VirtualMachines.isVirtualHardware("Amazon EC2", "KVM"), "amazon with a hypervisor name");
+        check(!VirtualMachines.isVirtualHardware("Microsoft Corporation", "Surface Pro 9"), "hyper-v host (surface)");
+        check(!VirtualMachines.fromWindows("Dell Inc.\nPrecision 5570\n"), "windows host with Hyper-V/VBS reports its own hardware");
+        check(!VirtualMachines.isVirtualHardware("Contoso", "Virtual Machine"), "virtual machine without microsoft");
+        check(VirtualMachines.isVirtualHardware("microsoft corporation", "VIRTUAL MACHINE"), "hyper-v guest case-insensitive");
+        check(!VirtualMachines.isVirtualHardware("Xenon Systems", "Kvmax 3"), "whole words only (xenon, kvmax)");
+        check(!VirtualMachines.isVirtualHardware("ACME", "QEMUX"), "whole words only (qemux)");
+        check(VirtualMachines.isVirtualHardware("BOCHS", "bochs") && VirtualMachines.isVirtualHardware("FreeBSD", "BHYVE"), "bochs/bhyve");
+        check(!VirtualMachines.isVirtualHardware(null, null) && !VirtualMachines.isVirtualHardware("", ""), "nothing read");
         check(VirtualMachines.isVirtualHardware("Xen", "HVM domU"), "xen");
         check(VirtualMachines.isVirtualHardware("Red Hat", "KVM"), "kvm");
         check(!VirtualMachines.isVirtualHardware("LENOVO", "20XW0026GE"), "lenovo");
@@ -78,6 +89,16 @@ public final class RulesTests {
         check(!VirtualMachines.fromSysctl("0\n"), "sysctl 0");
         check(VirtualMachines.fromSysctl("kern.hv_vmm_present: 1"), "sysctl named");
         check(!VirtualMachines.fromSysctl(""), "sysctl unknown");
+        check(VirtualMachines.isContainer(false, "0::/system.slice/containerd.service\n") && VirtualMachines.isContainer(false, "5:cpu:/lxc/web\n"),
+            "cgroup containerd/lxc");
+        check(VirtualMachines.isContainer(true, "0::/") && VirtualMachines.fromLinux("Dell Inc.", "OptiPlex", cpuHost, false, "0::/", "6.5.0-generic") == false,
+            "run/.containerenv marker; plain linux");
+        String wsl = "5.15.153.1-microsoft-standard-WSL2\n";
+        check(VirtualMachines.isWsl(wsl) && VirtualMachines.isWsl("4.4.0-19041-Microsoft"), "wsl osrelease");
+        check(!VirtualMachines.fromLinux("Microsoft Corporation", "Virtual Machine", cpuVm, false, "0::/", wsl), "wsl2: not virtual (hypervisor flag)");
+        check(!VirtualMachines.fromLinux(null, null, cpuVm, true, "12:memory:/docker/1", wsl), "wsl2: not virtual (docker)");
+        check(VirtualMachines.fromLinux(null, null, cpuVm, false, null, "6.5.0-generic"), "hypervisor flag outside wsl");
+        check(VirtualMachines.fromLinux("Microsoft Corporation", "Virtual Machine", cpuHost, false, "0::/", "6.5.0-azure"), "linux hyper-v guest");
     }
 
     private static void versions() {
@@ -91,6 +112,24 @@ public final class RulesTests {
         check(!Licensing.appVersionAllowed(p, "2.0.1"), "2.0.1 not allowed up to 2.0");
         check(Licensing.appVersionAllowed(p, null), "no app version: allowed");
         check(Licensing.appVersionAllowed(Map.of(), "9.9"), "no maxAppVersion: allowed");
+    }
+
+    /** test-vectors/versions.json: the server's isVersion and compare. */
+    @SuppressWarnings("unchecked")
+    private static void versionVectors(Path dir) throws Exception {
+        Map<String, Object> v = Json.object(Files.readString(dir.resolve("versions.json")));
+        for (Object o : (List<Object>) v.get("isVersion")) {
+            Map<String, Object> c = (Map<String, Object>) o;
+            check(Licensing.isVersion((String) c.get("version")) == (Boolean) c.get("valid"), "versions.json isVersion '" + c.get("version") + "'");
+        }
+        for (Object o : (List<Object>) v.get("compare")) {
+            Map<String, Object> c = (Map<String, Object>) o;
+            int sign = Integer.signum(Licensing.compareVersions((String) c.get("a"), (String) c.get("b")));
+            check(sign == ((Number) c.get("sign")).intValue(), "versions.json compare " + c.get("a") + " vs " + c.get("b"));
+            int back = Integer.signum(Licensing.compareVersions((String) c.get("b"), (String) c.get("a")));
+            check(back == -((Number) c.get("sign")).intValue(), "versions.json compare " + c.get("b") + " vs " + c.get("a"));
+        }
+        check(Licensing.compareVersions("1.0\n", "\t1.0 ") == 0 && Licensing.isVersion("\n2.0\r\n"), "trims newlines and tabs");
     }
 
     // ------------------------------------------------------------------ signed tokens
@@ -221,6 +260,12 @@ public final class RulesTests {
                 .appVersion("1.2.0").keyId("key_1").refreshOnStartup(true).storageDir(storage).fingerprint(() -> DEVICE).build());
             check(refreshing.check().isValid() && calls.size() == before, "trial: check() is valid and never refreshes");
             check(c.borrow(2).errorCode().equals(ErrorCodes.BORROW_NOT_ALLOWED) && calls.size() == before, "borrow needs a floating license");
+            reply(200, Map.of("ok", true));
+            check(c.deactivate().success() == true && calls.size() == before && c.license() == null, "keyless trial: deactivate never calls the server");
+            replies.clear();
+            reply(200, Map.of("token", sign(payload(Map.of("licenseKey", "", "customer", "", "kind", "trial", "trial", true,
+                "expiresAt", end.toString(), "refreshAfter", end.toString(), "offlineUntil", end.toString())))));
+            check(c.startTrial().success(), "trial again");
 
             // Trial refused
             reply(403, Map.of("code", "virtual_machine_not_allowed", "message", "No trials on virtual machines."));
@@ -285,6 +330,36 @@ public final class RulesTests {
             LicenseClient.ActivationResult banned = d.activate("LR-TEST");
             check(!banned.success() && ErrorCodes.DEVICE_BANNED.equals(banned.errorCode()) && d.license() != null, "device_banned surfaced");
             check(ErrorCodes.message("seat_cooling_down") != null && ErrorCodes.message("license_locked") != null, "default messages");
+
+            // A keyed license of kind "trial" (no trial flag) is an ordinary license: it refreshes and deactivates on the server.
+            Path storage3 = Files.createTempDirectory("licenserail-rules");
+            LicenseClient k = new LicenseClient(LicenseOptions.builder().serverUrl(url).vendor("ten_x").product("app").publicKeyPem(pem)
+                .detectVirtualMachine(false).refreshOnStartup(true).storageDir(storage3).fingerprint(() -> DEVICE).build());
+            reply(200, Map.of("token", sign(payload(Map.of("kind", "trial")))));
+            check(k.activate("LR-TRIAL").success() && !k.license().isTrial() && "trial".equals(k.license().kind()), "keyed trial: activated, not a keyless trial");
+            reply(200, Map.of("token", sign(payload(Map.of("kind", "trial")))));
+            int n = calls.size();
+            check(k.check().isValid() && calls.size() == n + 1 && last().path().equals("/api/client/v2/refresh"), "keyed trial: check() refreshes");
+            reply(403, Map.of("code", "license_suspended", "message", "Suspended."));
+            k.refresh(null);
+            check(last().path().equals("/api/client/v2/refresh") && k.license() == null, "keyed trial: refresh picks up a suspension");
+            reply(200, Map.of("token", sign(payload(Map.of("kind", "trial")))));
+            k.activate("LR-TRIAL");
+            reply(200, Map.of("ok", true));
+            n = calls.size();
+            check(k.deactivate().success() && calls.size() == n + 1 && last().path().equals("/api/client/v2/deactivate") && k.license() == null,
+                "keyed trial: deactivate frees the seat on the server");
+            check(ErrorCodes.NO_LICENSE.equals(k.borrow(2).errorCode()) && ErrorCodes.NO_LICENSE.equals(k.consume().errorCode()) && calls.size() == n + 1,
+                "no license: no_license, no request");
+            // A keyless trial (trial: true) is removed locally only.
+            reply(200, Map.of("token", sign(payload(Map.of("kind", "trial", "trial", true)))));
+            k.activate("LR-TRIAL");
+            n = calls.size();
+            check(k.deactivate().success() && calls.size() == n && k.license() == null, "keyless trial: deactivate is local");
+
+            // The 0.1.3 constructor (10 parameters) still works.
+            LicenseOptions old = new LicenseOptions(url, "ten_x", "app", pem, "1.0", storage3, false, Duration.ofSeconds(5), null, () -> DEVICE);
+            check(old.keyId() == null && old.virtualMachine() == null && old.detectVirtualMachine(), "LicenseOptions 10-parameter constructor");
         } finally {
             server.stop(0);
         }

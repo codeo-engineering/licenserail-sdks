@@ -37,7 +37,7 @@ public class RuleTests
     public void MatchStrategies()
     {
         foreach (JsonNode c in Load("match-strategies.json")["cases"]!.AsArray()!)
-            Assert.True(Fp(c["registered"]!).Matches(Fp(c["presented"]!), c["strategy"]!.GetValue<string>()) == c["matches"]!.GetValue<bool>(),
+            Assert.True(Fp(c["registered"]!).Matches(Fp(c["presented"]!), c["strategy"]?.GetValue<string>()) == c["matches"]!.GetValue<bool>(),
                 c["name"]!.GetValue<string>());
     }
 
@@ -101,9 +101,18 @@ public class RuleTests
     [InlineData("Xen", "HVM domU", true)]
     [InlineData("Parallels International GmbH.", "Parallels ARM Virtual Machine", true)]
     [InlineData("Microsoft Corporation", "Virtual Machine", true)]
-    [InlineData("Amazon EC2", "m5.large", true)]
-    [InlineData("Google", "Google Compute Engine", true)]
-    [InlineData("Microsoft Corporation", "Surface Laptop 5", false)]
+    [InlineData("QEMU", "KVM Virtual Machine", true)]
+    [InlineData("Bochs", "Bochs", true)]
+    [InlineData("FreeBSD", "BHYVE", true)]
+    [InlineData("Amazon EC2", "m5.large", false)]       // cloud vendors also sell bare metal
+    [InlineData("Amazon EC2", "m5.metal", false)]
+    [InlineData("Google", "Google Compute Engine", false)]
+    [InlineData("DigitalOcean", "Droplet", false)]
+    [InlineData("Hetzner", "vServer", false)]
+    [InlineData("Microsoft Corporation", "Surface Laptop 5", false)] // Hyper-V/VBS host
+    [InlineData("Dell Inc.", "Virtual Machine", false)]              // "Virtual Machine" only from Microsoft Corporation
+    [InlineData("Xenon Systems", "Kvmax 3", false)]                  // whole words only
+    [InlineData("QEMUtech", "VMwareless", false)]
     [InlineData("LENOVO", "20KVM00XUS", false)]
     [InlineData("Dell Inc.", "XPS 15 9520", false)]
     [InlineData(null, null, false)]
@@ -122,6 +131,59 @@ public class RuleTests
         Assert.True(VirtualMachines.SysctlSaysVirtual("1\n"));
         Assert.False(VirtualMachines.SysctlSaysVirtual("0\n"));
         Assert.False(VirtualMachines.SysctlSaysVirtual(null));
+        Assert.True(VirtualMachines.CgroupIsContainer("1:name=systemd:/lxc/ct101\n"));
+    }
+
+    private const string HypervisorCpu = "processor\t: 0\nflags\t\t: fpu vme hypervisor lahf_lm\n";
+
+    [Fact]
+    public void LinuxRule()
+    {
+        // WSL2 and WSL1: the CPU has the hypervisor flag, but WSL is not a virtual machine.
+        Assert.True(VirtualMachines.IsWsl("5.15.167.4-microsoft-standard-WSL2\n"));
+        Assert.True(VirtualMachines.IsWsl("4.4.0-19041-Microsoft"));
+        Assert.False(VirtualMachines.IsWsl("6.8.0-45-generic"));
+        Assert.False(VirtualMachines.IsWsl(null));
+        Assert.False(VirtualMachines.LinuxIsVirtual("5.15.167.4-microsoft-standard-WSL2", "Microsoft Corporation", "Virtual Machine", HypervisorCpu, true, "0::/docker/x"));
+        Assert.False(VirtualMachines.LinuxIsVirtual("4.4.0-19041-Microsoft", null, null, HypervisorCpu, false, null));
+
+        Assert.True(VirtualMachines.LinuxIsVirtual("6.8.0-45-generic", null, null, HypervisorCpu, false, null));
+        Assert.True(VirtualMachines.LinuxIsVirtual("6.8.0-45-generic", "QEMU", "Standard PC", null, false, null));
+        Assert.True(VirtualMachines.LinuxIsVirtual("6.8.0-45-generic", "Dell Inc.", "PowerEdge R650", null, true, null));       // /.dockerenv
+        Assert.True(VirtualMachines.LinuxIsVirtual("6.8.0-45-generic", "Dell Inc.", "PowerEdge R650", null, false, "0::/kubepods/pod1"));
+        Assert.False(VirtualMachines.LinuxIsVirtual("6.8.0-45-generic", "Dell Inc.", "PowerEdge R650", "flags\t: fpu vme\n", false, "0::/init.scope\n"));
+        Assert.False(VirtualMachines.LinuxIsVirtual("6.8.0-1015-aws", "Amazon EC2", "m5.metal", "flags\t: fpu vme\n", false, "0::/\n")); // bare metal
+    }
+
+    [Fact]
+    public void WindowsRule()
+    {
+        Assert.True(VirtualMachines.ParseWindowsComputerSystem("Microsoft Corporation\r\nVirtual Machine\r\n"));        // Hyper-V guest
+        Assert.True(VirtualMachines.ParseWindowsComputerSystem("VMware, Inc.\r\nVMware7,1\r\n"));
+        Assert.False(VirtualMachines.ParseWindowsComputerSystem("Microsoft Corporation\r\nSurface Pro 9\r\n"));         // Hyper-V host
+        Assert.False(VirtualMachines.ParseWindowsComputerSystem("LENOVO\r\n21CBCTO1WW\r\n"));                         // VBS host
+        Assert.Null(VirtualMachines.ParseWindowsComputerSystem(""));                                                  // probe failed
+        Assert.Null(VirtualMachines.ParseWindowsComputerSystem(null));
+    }
+
+    [Fact]
+    public async Task DetectionRunsOnceAndFinishes()
+    {
+        Task<bool?> first = VirtualMachines.DetectAsync();
+        Assert.Same(first, VirtualMachines.DetectAsync()); // cached for the process
+        Task done = await Task.WhenAny(first, Task.Delay(TimeSpan.FromSeconds(15)));
+        Assert.Same(first, done); // the 5-second probe limit holds
+    }
+
+    [Fact]
+    public void Versions()
+    {
+        JsonNode v = Load("versions.json");
+        foreach (JsonNode c in v["isVersion"]!.AsArray()!)
+            Assert.True(LicenseEvaluator.IsVersion(c["version"]!.GetValue<string>()) == c["valid"]!.GetValue<bool>(), $"isVersion {c["version"]}");
+        foreach (JsonNode c in v["compare"]!.AsArray()!)
+            Assert.True(Math.Sign(LicenseEvaluator.CompareVersions(c["a"]!.GetValue<string>(), c["b"]!.GetValue<string>())) == c["sign"]!.GetValue<int>(),
+                $"compare {c["a"]} {c["b"]}");
     }
 
     // ------------------------------------------------------------------ requests
@@ -292,7 +354,7 @@ public class RuleTests
     public async Task BorrowRefusals()
     {
         using var h = new Harness();
-        Assert.Equal(ErrorCodes.BorrowNotAllowed, (await h.Client.BorrowAsync(8)).ErrorCode); // nothing checked out
+        Assert.Equal(ErrorCodes.NoLicense, (await h.Client.BorrowAsync(8)).ErrorCode); // nothing checked out
         h.Reply(Payload(p => p with { Floating = true }));
         await h.Client.ActivateAsync("KEY");
         h.Reply(HttpStatusCode.BadRequest, "{\"code\":\"borrow_not_allowed\",\"message\":\"Up to 24 hours.\"}");
@@ -323,6 +385,66 @@ public class RuleTests
         Assert.Equal(ErrorCodes.UseLimitReached, refused.ErrorCode);
         Assert.Equal(1, h.Server.Requests[2].Body["count"]!.GetValue<int>());
         Assert.True(h.Client.EvaluateLocal().IsValid); // the license stays
+    }
+
+    [Fact]
+    public async Task ConsumeAndBorrowWithoutALicenseOrCount()
+    {
+        using var h = new Harness();
+        Assert.Equal(ErrorCodes.NoLicense, (await h.Client.ConsumeAsync()).ErrorCode);
+        Assert.Equal(ErrorCodes.NoLicense, (await h.Client.BorrowAsync(8)).ErrorCode);
+        h.Reply(Payload());
+        await h.Client.ActivateAsync("KEY");
+        Assert.Equal(ErrorCodes.BadRequest, (await h.Client.ConsumeAsync(0)).ErrorCode);
+        Assert.Equal(ErrorCodes.BadRequest, (await h.Client.ConsumeAsync(-3)).ErrorCode);
+        Assert.Equal(ErrorCodes.BorrowNotAllowed, (await h.Client.BorrowAsync(8)).ErrorCode); // not floating
+        Assert.Single(h.Server.Requests); // none of these reached the server
+    }
+
+    [Fact]
+    public async Task ConsumeRevokingCodeRemovesTheLicense()
+    {
+        using var h = new Harness();
+        h.Reply(Payload(p => p with { MaxUses = 10 }));
+        await h.Client.ActivateAsync("KEY");
+        h.Reply(HttpStatusCode.Forbidden, "{\"code\":\"rate_limited\",\"message\":\"Slow down.\"}");
+        await h.Client.ConsumeAsync();
+        Assert.True(h.Client.EvaluateLocal().IsValid); // non-revoking: kept
+        h.Reply(HttpStatusCode.Forbidden, "{\"code\":\"license_revoked\",\"message\":\"Revoked.\"}");
+        UseResult r = await h.Client.ConsumeAsync();
+        Assert.Equal(ErrorCodes.LicenseRevoked, r.ErrorCode);
+        Assert.Equal(LicenseStatus.Missing, h.Client.EvaluateLocal().Status);
+    }
+
+    [Fact]
+    public async Task ReturnBorrowReleasesTheSeat()
+    {
+        using var h = new Harness();
+        h.Reply(Payload(p => p with { Floating = true, BorrowedUntil = T0.AddHours(24), OfflineUntil = T0.AddHours(24) }));
+        await h.Client.ActivateAsync("KEY");
+        h.Reply(HttpStatusCode.NoContent, "");
+        Assert.True((await h.Client.ReturnBorrowAsync()).Success);
+        Assert.Equal("/api/client/v2/floating/release", h.Server.Requests[^1].Path);
+        Assert.Equal(LicenseStatus.Missing, h.Client.EvaluateLocal().Status);
+    }
+
+    [Fact]
+    public async Task KeyedTrialLicenseIsAnOrdinaryLicense()
+    {
+        using var h = new Harness();
+        LicensePayload keyed = Payload(p => p with { Kind = LicenseKinds.Trial, ExpiresAt = T0.AddDays(30) }); // no trial: true
+        h.Reply(keyed);
+        await h.Client.ActivateAsync("KEY");
+        Assert.False(h.Client.EvaluateLocal().License!.IsTrial);
+
+        h.Clock.Now = T0.AddDays(2); // refresh is due
+        h.Reply(keyed);
+        await h.Client.CheckAsync();
+        Assert.Equal("/api/client/v2/refresh", h.Server.Requests[^1].Path);
+
+        h.Reply(HttpStatusCode.NoContent, "");
+        Assert.True((await h.Client.DeactivateAsync()).Success);
+        Assert.Equal("/api/client/v2/deactivate", h.Server.Requests[^1].Path);
     }
 
     [Fact]

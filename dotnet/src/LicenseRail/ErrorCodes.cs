@@ -7,6 +7,8 @@ namespace LicenseRail;
 public static class ErrorCodes
 {
     public const string BadRequest = "bad_request";
+    /// <summary>Returned by the SDK without a request: there is no license on this device (borrow, consume).</summary>
+    public const string NoLicense = "no_license";
     public const string Network = "network";
     public const string LicenseNotFound = "license_not_found";
     public const string WrongProduct = "wrong_product";

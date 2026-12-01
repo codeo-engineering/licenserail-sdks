@@ -31,7 +31,19 @@ void licenserail_destroy(licenserail_client* c) { delete c; }
 
 licenserail_status licenserail_check(licenserail_client* c) {
     if (!c) return LICENSERAIL_MISSING;
-    return static_cast<licenserail_status>(static_cast<int>(c->client.check().status));
+    auto r = c->client.check();
+    // A refused refresh (clock_offset, app_version_not_allowed, license_suspended...) or "network"; "" when none was needed or it worked.
+    c->error_code = c->client.last_error_code();
+    c->message = !c->client.last_server_message().empty() && !c->error_code.empty() ? c->client.last_server_message() : licenserail::to_string(r.status);
+    return static_cast<licenserail_status>(static_cast<int>(r.status));
+}
+
+int licenserail_refresh(licenserail_client* c) {
+    if (!c) return 0;
+    bool ok = c->client.refresh();
+    c->error_code = ok ? "" : c->client.last_error_code().empty() ? "invalid_token" : c->client.last_error_code();
+    c->message = ok ? "The license has been refreshed." : !c->client.last_server_message().empty() ? c->client.last_server_message() : c->error_code;
+    return ok ? 1 : 0;
 }
 
 int licenserail_activate(licenserail_client* c, const char* key) {

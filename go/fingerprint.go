@@ -11,13 +11,22 @@ import (
 )
 
 func run(name string, args ...string) string {
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancel()
-	out, err := exec.CommandContext(ctx, name, args...).Output()
+	out, err := runProbe(name, args...)
 	if err != nil {
 		return ""
 	}
-	return string(out)
+	return out
+}
+
+// runProbe runs a system command without a console window; it is killed after 5 seconds.
+func runProbe(name string, args ...string) (string, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, name, args...)
+	hideWindow(cmd)
+	cmd.WaitDelay = time.Second // don't wait on pipes a killed process's children still hold
+	out, err := cmd.Output()
+	return string(out), err
 }
 
 func find(text, pattern string) string {

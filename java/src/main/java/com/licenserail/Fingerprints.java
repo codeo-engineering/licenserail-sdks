@@ -6,6 +6,7 @@ import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.Locale;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.TimeUnit;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
@@ -58,13 +59,28 @@ public final class Fingerprints {
         try { String v = Files.readString(Path.of(path)).trim(); return v.isEmpty() ? null : v; } catch (IOException | SecurityException e) { return null; }
     }
 
+    /**
+     * Runs a command and returns its output, or null on an error or after 5 seconds (the process is then killed). On Windows Java
+     * starts child processes with CREATE_NO_WINDOW, so no console window appears.
+     */
     static String run(String... cmd) {
+        Process p = null;
         try {
-            Process p = new ProcessBuilder(cmd).redirectErrorStream(true).start();
-            String out = new String(p.getInputStream().readAllBytes(), StandardCharsets.UTF_8);
-            return p.waitFor(5, TimeUnit.SECONDS) ? out : null;
-        } catch (IOException | InterruptedException e) {
+            p = new ProcessBuilder(cmd).redirectErrorStream(true).redirectInput(ProcessBuilder.Redirect.from(nullFile())).start();
+            Process proc = p;
+            CompletableFuture<String> out = CompletableFuture.supplyAsync(() -> {
+                try { return new String(proc.getInputStream().readAllBytes(), StandardCharsets.UTF_8); } catch (IOException e) { return null; }
+            });
+            if (!p.waitFor(5, TimeUnit.SECONDS)) { p.destroyForcibly(); return null; }
+            return out.get(1, TimeUnit.SECONDS);
+        } catch (Exception e) {
+            if (p != null) p.destroyForcibly();
+            if (e instanceof InterruptedException) Thread.currentThread().interrupt();
             return null;
         }
+    }
+
+    private static java.io.File nullFile() {
+        return new java.io.File(System.getProperty("os.name", "").toLowerCase(Locale.ROOT).contains("win") ? "NUL" : "/dev/null");
     }
 }

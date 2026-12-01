@@ -9,7 +9,7 @@ No dependencies and no Node APIs: it needs ES2020 (BigInt) and nothing else, so 
 - Installation identity: `installationFingerprint(vendor, product, platform, installationId)` licenses one installation of
   the host (for example a YouTrack instance) instead of a computer.
 - Request builders and response reading for activation (key in `Authorization: Bearer` or the body), refresh, deactivation,
-  floating leases and keyless trials — no I/O of their own, so callback-style hosts can send them.
+  floating leases (with borrowing), use counting and keyless trials — no I/O of their own, so callback-style hosts can send them.
 - `createLicenseClient(...)`: a ready client for hosts that can await `fetch`.
 
 For YouTrack apps use [`@codeo-engineering/licenserail-youtrack`](../youtrack), which wires this core into app settings, storage, async HTTP
@@ -36,14 +36,20 @@ await client.activate(licenseKey)               // a license key
 const { status, summary } = await client.state()   // offline check: 'Valid', 'Expired', 'OfflineTooLong', ...
 await client.refresh()                          // when the token asks for it; keeps the license on network errors
 await client.deactivate()                       // release this installation
+await client.consume(1)                         // use-limited license: { ok, uses, maxUses } or { ok: false, code }
+await client.borrow(24)                         // floating: keep the seat offline for 24 hours; returnBorrow() gives it back
 ```
 
-`summary` has `isTrial`, `expiresAt`, `entitlements`, `metadata`, `maxHostUsers`, `hostUserPolicy`,
+`summary` has `isTrial` (keyless trials only: the token says `trial: true`; a keyed license of kind `trial` is an ordinary
+license that refreshes and deactivates), `expiresAt`, `entitlements`, `metadata`, `maxHostUsers`, `hostUserPolicy`,
 `hostUsersOverLimit`, `expired` (expired, but its expiration strategy keeps it working), `inGrace` / `graceUntil`,
 `maxAppVersion`, `maxUses` / `uses`, `borrowedUntil`, `overage` and `matching`. Pass `hostUsers: () => count` when the license
 is priced per host user. `state()` checks `appVersion` against the license's `maxAppVersion` (status `AppVersionNotAllowed`)
 and applies the token's `matching` (installations always match exactly). Every request carries the device clock as
-`clientTime`; the server refuses requests when it is far off (`clock_offset`).
+`clientTime`; the server refuses requests when it is far off (`clock_offset`). `consume(count)` and `borrow(hours)` refuse a
+count or hours below 1 (`bad_request`) and a missing license (`no_license`) without a request; `borrow` also refuses a license
+that isn't a checked-out floating one (`borrow_not_allowed`). They remove the local license only on a revoking code (and
+`borrow` on `lease_expired`); any other refusal keeps it.
 
 ## Core functions (any host)
 
@@ -51,11 +57,20 @@ and applies the token's `matching` (installations always match exactly). Every r
 |---|---|
 | `verifyToken(token, pem)` / `verifyTokenAsync(token, pem)` | Signature check; returns the payload or null |
 | `evaluate(payload, product, fingerprint, now, lastSeen, appVersion?)` | Offline status, identical in every LicenseRail SDK (token `matching`, `maxAppVersion`) |
-| `fingerprintMatches(registered, presented, strategy?)`, `compareVersions(a, b)` | Device matching (`default`, `strict`, `loose`) and the server's version order |
+| `fingerprintMatches(registered, presented, strategy?)`, `compareVersions(a, b)`, `isVersion(v)` | Device matching (`default`, `strict`, `loose`) and the server's version rules (`test-vectors/versions.json`) |
 | `summarize(payload, hostUsers?)`, `hasFeature(payload, code)` | What to show and which features to unlock |
-| `activateRequest`, `refreshRequest`, `deactivateRequest`, `trialRequest` | `{method, url, headers, body}` to send; `clientTime` defaults to now (`null` leaves it out) |
+| `activateRequest`, `refreshRequest`, `deactivateRequest`, `trialRequest`, `borrowRequest`, `consumeRequest` | `{method, url, headers, body}` to send; `clientTime` defaults to now (`null`, an invalid Date or a string that isn't a date leaves it out) |
 | `readResponse(status, body)` | Token, or an error with `revokesLocalLicense` / `retryLater` |
+| `readUseResponse(status, body)` | The answer to `consumeRequest`: `{ ok: true, uses, maxUses }` or the same error shape |
 | `refreshDueAt(payload)` | When to refresh (null for trials) |
+
+## Changes
+
+- 2026-12-01: additions only, existing calls keep working. New: the `AppVersionNotAllowed` status (an added member of
+  `LicenseStatus`: a `Record<LicenseStatus, ...>` or an exhaustive `switch` needs an entry for it), `borrowRequest`,
+  `consumeRequest`, `readUseResponse`, and `borrow()`, `returnBorrow()` and `consume()` on the client. Changed behaviour:
+  `summary.isTrial` is true only for keyless trials (`trial: true`), an invalid `clientTime` is left out instead of throwing,
+  and versions with a 10-digit part up to 2147483647 compare like the server.
 
 Build: `npm run build` writes ES modules to `dist/esm` and CommonJS (for `require()`, e.g. YouTrack apps) to `dist/cjs`.
 Tests: `npm test` (shared vectors, Wycheproof, a sandbox without web/Node globals, the client).

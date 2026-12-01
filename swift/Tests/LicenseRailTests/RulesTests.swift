@@ -40,7 +40,20 @@ final class RulesTests: XCTestCase {
         XCTAssertTrue(VirtualMachine.isVirtualHardware(manufacturer: "Microsoft Corporation", model: "Virtual Machine"))
         XCTAssertFalse(VirtualMachine.isVirtualHardware(manufacturer: "Microsoft Corporation", model: "Surface Laptop 5"))
         XCTAssertTrue(VirtualMachine.isVirtualHardware(manufacturer: "Parallels International GmbH.", model: "Parallels ARM Virtual Machine"))
-        XCTAssertTrue(VirtualMachine.isVirtualHardware(manufacturer: "Amazon EC2", model: "m5.large"))
+        XCTAssertFalse(VirtualMachine.isVirtualHardware(manufacturer: "Amazon EC2", model: "m5.metal"), "cloud vendor names don't count")
+        XCTAssertFalse(VirtualMachine.isVirtualHardware(manufacturer: "Google", model: "Google Compute Engine"))
+        XCTAssertFalse(VirtualMachine.isVirtualHardware(manufacturer: "DigitalOcean", model: "Droplet"))
+        XCTAssertFalse(VirtualMachine.isVirtualHardware(manufacturer: "Hetzner", model: "vServer"))
+        XCTAssertTrue(VirtualMachine.isVirtualHardware(manufacturer: "Amazon EC2", model: "KVM"))
+        XCTAssertTrue(VirtualMachine.isVirtualHardware(manufacturer: "Xen", model: "HVM domU"))
+        XCTAssertFalse(VirtualMachine.isVirtualHardware(manufacturer: "Contoso", model: "Virtual Machine"))
+        XCTAssertTrue(VirtualMachine.isVirtualHardware(manufacturer: "microsoft corporation", model: "VIRTUAL MACHINE"))
+        XCTAssertFalse(VirtualMachine.isVirtualHardware(manufacturer: "Dell Inc.", model: "Precision 5570"), "a Windows host with Hyper-V/VBS")
+        XCTAssertFalse(VirtualMachine.isVirtualHardware(manufacturer: "Xenon Systems", model: "Kvmax 3"), "whole words only")
+        XCTAssertFalse(VirtualMachine.isVirtualHardware(manufacturer: "ACME", model: "QEMUX"), "whole words only")
+        XCTAssertTrue(VirtualMachine.isVirtualHardware(manufacturer: "BOCHS", model: "bochs"))
+        XCTAssertTrue(VirtualMachine.isVirtualHardware(manufacturer: "FreeBSD", model: "BHYVE"))
+        XCTAssertFalse(VirtualMachine.isVirtualHardware(manufacturer: nil, model: nil))
         XCTAssertFalse(VirtualMachine.isVirtualHardware(manufacturer: "Apple Inc.", model: "Mac14,2"))
         let host = "processor\t: 0\nflags\t\t: fpu vme de pse tsc msr pae\n", guest = "processor\t: 0\nflags\t\t: fpu vme hypervisor lahf_lm\n"
         XCTAssertFalse(VirtualMachine.hasHypervisorFlag(host))
@@ -50,12 +63,28 @@ final class RulesTests: XCTestCase {
         XCTAssertFalse(VirtualMachine.isContainer(markerFile: false, cgroup: "0::/init.scope\n"))
         XCTAssertTrue(VirtualMachine.fromLinux(sysVendor: "QEMU", productName: "Standard PC", cpuinfo: host, containerMarker: false, cgroup: nil))
         XCTAssertFalse(VirtualMachine.fromLinux(sysVendor: "Dell Inc.", productName: "OptiPlex 7090", cpuinfo: host, containerMarker: false, cgroup: "0::/"))
+        XCTAssertTrue(VirtualMachine.fromLinux(sysVendor: nil, productName: nil, cpuinfo: guest, containerMarker: false, cgroup: nil, osRelease: "6.5.0-generic"))
+        XCTAssertTrue(VirtualMachine.isContainer(markerFile: true, cgroup: nil))
+        XCTAssertTrue(VirtualMachine.isContainer(markerFile: false, cgroup: "0::/system.slice/containerd.service\n"))
+        XCTAssertTrue(VirtualMachine.isContainer(markerFile: false, cgroup: "5:cpu:/lxc/web\n"))
+        XCTAssertTrue(VirtualMachine.isContainer(markerFile: false, cgroup: "1:name=systemd:/kubepods/burstable/pod1\n"))
+        let wsl = "5.15.153.1-microsoft-standard-WSL2\n"
+        XCTAssertTrue(VirtualMachine.isWSL(wsl))
+        XCTAssertTrue(VirtualMachine.isWSL("4.4.0-19041-Microsoft"))
+        XCTAssertFalse(VirtualMachine.isWSL("6.5.0-generic"))
+        XCTAssertFalse(VirtualMachine.fromLinux(sysVendor: "Microsoft Corporation", productName: "Virtual Machine", cpuinfo: guest, containerMarker: false,
+                                                cgroup: "0::/", osRelease: wsl), "WSL2 is not virtual")
+        XCTAssertFalse(VirtualMachine.fromLinux(sysVendor: nil, productName: nil, cpuinfo: guest, containerMarker: true, cgroup: "12:memory:/docker/1",
+                                                osRelease: wsl), "WSL2 with docker is not virtual")
+        XCTAssertTrue(VirtualMachine.fromLinux(sysVendor: "Microsoft Corporation", productName: "Virtual Machine", cpuinfo: host, containerMarker: false,
+                                               cgroup: "0::/", osRelease: "6.5.0-azure"), "Linux Hyper-V guest")
+        XCTAssertEqual(VirtualMachine.detect(), VirtualMachine.detect(), "detected once per process")
         XCTAssertTrue(VirtualMachine.fromSysctl("1\n"))
         XCTAssertFalse(VirtualMachine.fromSysctl("0\n"))
         XCTAssertTrue(VirtualMachine.fromSysctl("kern.hv_vmm_present: 1"))
         XCTAssertFalse(VirtualMachine.fromSysctl(""))
         #if targetEnvironment(simulator)
-        XCTAssertTrue(VirtualMachine.detect())
+        XCTAssertEqual(VirtualMachine.detect(), true)
         #endif
     }
 
@@ -71,6 +100,11 @@ final class RulesTests: XCTestCase {
         XCTAssertFalse(Licensing.appVersionAllowed(maxAppVersion: "2.0", appVersion: "2.0.1"))
         XCTAssertTrue(Licensing.appVersionAllowed(maxAppVersion: "2.0", appVersion: nil))
         XCTAssertTrue(Licensing.appVersionAllowed(maxAppVersion: nil, appVersion: "9.9"))
+        XCTAssertEqual(Licensing.compareVersions("1.0\n", "\t1.0 "), 0, "trims newlines and tabs")
+        XCTAssertTrue(Licensing.isVersion("\n2.0\r\n"))
+        XCTAssertLessThan(Licensing.compareVersions("2.3000000000", "2.5"), 0, "a part above Int32.max is 0")
+        XCTAssertGreaterThan(Licensing.compareVersions("1.0.2147483647", "1.0.2147483646"), 0)
+        XCTAssertFalse(Licensing.isVersion("\u{0663}.\u{0661}"), "ASCII digits only")
     }
 
     func testTokenRules() throws {
@@ -223,5 +257,53 @@ final class RulesTests: XCTestCase {
         let banned = await off.activate(licenseKey: "LR-TEST")
         XCTAssertEqual(banned.errorCode, "device_banned")
         XCTAssertNotNil(off.license)
+    }
+
+    func testKeyedTrialIsAnOrdinaryLicense() async throws {
+        let server = Server()
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("licenserail-rules-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let k = try client(server, dir: dir, virtualMachine: nil, detect: false, refreshOnStartup: true)
+        let noBorrow = await k.borrow(hours: 2), noUse = await k.consume()
+        XCTAssertEqual(noBorrow.errorCode, "no_license")
+        XCTAssertEqual(noUse.errorCode, "no_license")
+        XCTAssertEqual(server.calls.count, 0)
+
+        // A keyed license of kind "trial" (no trial flag) refreshes and deactivates on the server.
+        server.replies.append((200, ["token": try sign(["kind": "trial"])]))
+        let a = await k.activate(licenseKey: "LR-TRIAL")
+        XCTAssertTrue(a.success, a.message)
+        XCTAssertEqual(k.license?.isTrial, false)
+        XCTAssertEqual(k.license?.kind, "trial")
+        server.replies.append((200, ["token": try sign(["kind": "trial"])]))
+        var n = server.calls.count
+        let checked = await k.check()
+        XCTAssertTrue(checked.isValid)
+        XCTAssertEqual(server.calls.count, n + 1)
+        XCTAssertEqual(server.lastPath, "/api/client/v2/refresh")
+        server.replies.append((403, ["code": "license_suspended", "message": "Suspended."]))
+        try await k.refresh()
+        XCTAssertEqual(server.lastPath, "/api/client/v2/refresh")
+        XCTAssertNil(k.license, "the suspension is picked up")
+        server.replies.append((200, ["token": try sign(["kind": "trial"])]))
+        _ = await k.activate(licenseKey: "LR-TRIAL")
+        server.replies.append((200, [:]))
+        n = server.calls.count
+        let removed = await k.deactivate()
+        XCTAssertTrue(removed.success)
+        XCTAssertEqual(server.calls.count, n + 1)
+        XCTAssertEqual(server.lastPath, "/api/client/v2/deactivate")
+        XCTAssertNil(k.license)
+
+        // A keyless trial (trial: true) is never refreshed and is removed locally only.
+        server.replies.append((200, ["token": try sign(["kind": "trial", "trial": true])]))
+        _ = await k.activate(licenseKey: "LR-TRIAL")
+        n = server.calls.count
+        let trialChecked = await k.check()
+        XCTAssertTrue(trialChecked.isValid)
+        let trialRemoved = await k.deactivate()
+        XCTAssertTrue(trialRemoved.success)
+        XCTAssertEqual(server.calls.count, n)
+        XCTAssertNil(k.license)
     }
 }

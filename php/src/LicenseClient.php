@@ -39,8 +39,11 @@ final class License
     public function expiresAt(): ?\DateTimeImmutable { return Licensing::time($this->payload['expiresAt'] ?? null); }
     /** 'full' or 'trial'. */
     public function kind(): string { return (string) ($this->payload['kind'] ?? ''); }
-    /** A keyless trial (startTrial): valid until expiresAt, never refreshed. */
-    public function isTrial(): bool { return ($this->payload['trial'] ?? false) === true || ($this->payload['kind'] ?? '') === 'trial'; }
+    /**
+     * A keyless trial (startTrial; the token's trial: true): valid until expiresAt, never refreshed. A keyed license of kind 'trial'
+     * is not one: it refreshes and deactivates on the server like any license.
+     */
+    public function isTrial(): bool { return ($this->payload['trial'] ?? false) === true; }
     /** Device matching applied offline: 'strict', 'loose' or null (default). */
     public function matching(): ?string { return $this->payload['matching'] ?? null; }
     /** The newest app version this license may run (null = any). */
@@ -88,7 +91,9 @@ final class LicenseClient
 
     /**
      * keyId: the environment's public signing key id (startTrial). virtualMachine: sent instead of detecting it. detectVirtualMachine:
-     * false sends no virtualMachine field. transport: fn(string $url, string $json, int $timeout): ?array [status, body], null when
+     * true detects virtual machines and containers on the server PHP runs on; off by default, because almost every web host is a
+     * virtual machine or a container (with it on, a product that refuses virtual machines would refuse nearly every site); off sends
+     * no virtualMachine field. transport: fn(string $url, string $json, int $timeout): ?array [status, body], null when
      * the server couldn't be reached (default: wp_remote_post or PHP streams).
      *
      * @param array{serverUrl:string,vendor:string,product:string,publicKeyPem:string,storageDir?:string,appVersion?:string,refreshOnStartup?:bool,fingerprint?:array,siteUrl?:string,timeout?:int,keyId?:string,virtualMachine?:bool,detectVirtualMachine?:bool,transport?:callable} $options
@@ -109,7 +114,7 @@ final class LicenseClient
         $this->timeout = $options['timeout'] ?? 10;
         $this->keyId = $options['keyId'] ?? null;
         $this->virtualMachine = $options['virtualMachine'] ?? null;
-        $this->detectVirtualMachine = $options['detectVirtualMachine'] ?? true;
+        $this->detectVirtualMachine = $options['detectVirtualMachine'] ?? false; // server-side: off by default (license-rules.md)
         $this->transport = $options['transport'] ?? null;
         $default = function_exists('wp_upload_dir') ? wp_upload_dir()['basedir'] . '/licenserail/' . $this->product : sys_get_temp_dir() . '/licenserail/' . $this->product;
         $this->dir = $options['storageDir'] ?? $default;
@@ -140,7 +145,7 @@ final class LicenseClient
 
     /**
      * Whether the site runs on a virtual machine or in a container (detected once, best effort), as sent with activations, floating
-     * checkouts and trials. The virtualMachine option wins; null when detection is turned off.
+     * checkouts and trials. The virtualMachine option wins; null when detection is off (the default) or nothing could be read.
      */
     public function virtualMachine(): ?bool
     {
@@ -305,6 +310,9 @@ final class LicenseClient
     public function borrow(int $hours): ActivationResult
     {
         $token = $this->read('license.lic');
+        if ($token === null) {
+            return new ActivationResult(false, 'There is no license on this site.', ErrorCodes::NO_LICENSE);
+        }
         $p = Licensing::verifyToken($token, $this->publicKey);
         if ($p === null || ($p['floating'] ?? false) !== true) {
             return new ActivationResult(false, 'Only a floating license can be borrowed.', ErrorCodes::BORROW_NOT_ALLOWED);
@@ -332,7 +340,7 @@ final class LicenseClient
     {
         $token = $this->read('license.lic');
         if ($token === null) {
-            return new UseResult(false, 'There is no license on this site.', null, null, 'no_license');
+            return new UseResult(false, 'There is no license on this site.', null, null, ErrorCodes::NO_LICENSE);
         }
         [$ok, $data] = $this->post('/api/client/v2/use', ['token' => $token, 'fingerprint' => $this->fingerprint, 'count' => $count]);
         if ($data === null) {

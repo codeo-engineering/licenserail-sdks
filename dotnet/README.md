@@ -34,17 +34,25 @@ bool canExport = client.Current.License?.HasFeature("export") == true;
 - `activate(key)` on the license screen; floating licenses are checked out and kept alive automatically where the platform allows.
 - `deactivate()` frees the seat (needs internet).
 - `StartTrialAsync()` starts this device's keyless trial (needs `KeyId`, the environment's public signing key id) or gets the
-  running one back. The trial token is stored and checked like a license (`License.IsTrial`); it is never refreshed.
-- `BorrowAsync(hours)` keeps a checked-out floating seat for offline use (up to the license's limit); `ReleaseAsync()` returns
-  it early.
+  running one back. The trial token is stored and checked like a license (`License.IsTrial`, true only when the token says
+  `trial: true`); it is never refreshed. A keyed license of kind `trial` is an ordinary license: it refreshes and deactivates.
+- `BorrowAsync(hours)` keeps a checked-out floating seat for offline use (up to the license's limit); `ReturnBorrowAsync()`
+  (the same as `ReleaseAsync()`) returns it early. Without a license it returns `no_license`, for a license that isn't a
+  checked-out floating one `borrow_not_allowed`, both without a request.
 - `ConsumeAsync(count = 1)` counts uses of a license with a use limit: `UseResult(Success, Uses, MaxUses, ErrorCode, Message)`,
-  `ErrorCode = "use_limit_reached"` when they are used up.
-- `IsVirtualMachine()` (and `VirtualMachines.Detect()`): best-effort VM/container detection without admin rights (Windows
-  Win32_ComputerSystem, Linux DMI, cpuinfo and cgroups, macOS `kern.hv_vmm_present`). Sent as `virtualMachine` with activations,
-  floating checkouts and trials; override with `VirtualMachine = true/false`, or `DetectVirtualMachine = false` to not send it.
+  `ErrorCode = "use_limit_reached"` when they are used up. A count below 1 gives `bad_request` and no license `no_license`,
+  without a request. Borrow and consume remove the local license only on the revoking codes below; any other refusal keeps it.
+- `IsVirtualMachineAsync()` / `IsVirtualMachine()` (and `VirtualMachines.DetectAsync()` / `Detect()`): best-effort VM/container
+  detection without admin rights, with the same narrow rules in every LicenseRail SDK: hypervisor names (VMware, VirtualBox,
+  QEMU, KVM, Xen, Parallels, ..., and a Microsoft "Virtual Machine") in Win32_ComputerSystem or Linux DMI, the Linux
+  `hypervisor` CPU flag, containers, macOS `kern.hv_vmm_present`. Cloud vendor names, Hyper-V/VBS hosts and WSL are not
+  virtual. The probe runs once per process on a thread-pool thread, without a console window, and is killed after 5 seconds
+  (then `virtualMachine` is not sent). Sent with activations, floating checkouts and trials; override with
+  `VirtualMachine = true/false`, or `DetectVirtualMachine = false` to not send it.
 - Every request carries the device clock (`clientTime`); the server answers `clock_offset` when it is far off.
 - Offline checks apply the token's `matching` (`default`, `strict`, `loose`) and `maxAppVersion`
-  (`LicenseStatus.AppVersionNotAllowed` when `AppVersion` is newer). `License` also shows `IsExpired` (expired, but its strategy
+  (`LicenseStatus.AppVersionNotAllowed` when `AppVersion` is newer; versions compare like the server,
+  `test-vectors/versions.json`). `License` also shows `IsExpired` (expired, but its strategy
   keeps it working), `IsInGrace` / `GraceUntil`, `BorrowedUntil`, `MaxUses` / `Uses`, `IsOverage` and `Matching`.
 - `ErrorCodes` lists the server's codes, including `DeactivationLimitReached`, `DeviceBanned`, `LicenseLocked`, `ClockOffset`,
   `AppVersionNotAllowed`, `LocationNotAllowed`, `BorrowNotAllowed`, `SeatCoolingDown`, `UseLimitReached`,
@@ -52,5 +60,14 @@ bool canExport = client.Current.License?.HasFeature("export") == true;
 - On `license_not_found`, `license_suspended`, `license_revoked`, `license_expired`, `activation_revoked`, `wrong_machine` and
   `invalid_token` the local license is removed; other errors (network, `402`) keep it.
 - Get the public key with `licenserail public-key --pem` or `licenserail init dotnet`.
+
+## Changes
+
+- 2026-12-01: additions only, existing calls keep working. New: `LicenseStatus.AppVersionNotAllowed` (an added enum value:
+  a `switch` over `LicenseStatus` needs a case or a default for it), `ErrorCodes.NoLicense`, `ReturnBorrowAsync()`,
+  `IsVirtualMachineAsync()`, `VirtualMachines.DetectAsync()`. Changed behaviour: `License.IsTrial` is true only for keyless
+  trials (`trial: true`), borrow and consume without a license return `no_license`, consume removes the license on a revoking
+  code, cloud vendor names no longer count as virtual machines, WSL is not virtual, and versions with a part above
+  2147483647 or non-ASCII digits compare like the server.
 
 Source: [licenserail-sdks](https://github.com/codeo-engineering/licenserail-sdks) (`dotnet/`). Tests (shared vectors in `../test-vectors`): `dotnet test LicenseRail.slnx`.

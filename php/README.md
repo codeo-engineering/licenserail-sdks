@@ -20,15 +20,19 @@ $canExport = $client->license()?->hasFeature('export');
 - `activate(key)` on the license screen; floating licenses are checked out and kept alive automatically where the platform allows.
 - `deactivate()` frees the seat (needs internet).
 - `startTrial()` starts (or gets back) this site's keyless trial; pass `'keyId'` (the environment's public key id). The trial token is
-  stored and checked like a license: `license()->isTrial()`, valid until `expiresAt`, never refreshed.
+  stored and checked like a license: `license()->isTrial()` (the token says `trial: true`), valid until `expiresAt`, never refreshed.
+  A keyed license of kind `trial` is an ordinary license: it refreshes and `deactivate()` frees its seat on the server.
 - Floating: `borrow($hours)` keeps the seat for offline use (`license()->borrowedUntil()`); `deactivate()` returns it early.
-- Use counts: `consume($count)` returns a `UseResult` (`uses`, `maxUses`); `use_limit_reached` once they're used up.
+- Use counts: `consume($count)` returns a `UseResult` (`uses`, `maxUses`); `use_limit_reached` once they're used up. Without a license
+  `consume()` and `borrow()` return `no_license`.
 - Offline the token's `matching` (strict/loose) and `maxAppVersion` are applied (a newer `appVersion` gives `AppVersionNotAllowed`).
   `license()->isExpired()` (expired but kept working), `isInGrace()`/`graceUntil()`, `maxUses()`/`uses()` and `isOverage()` tell the
   plugin what to show.
-- On Linux the server is checked for a virtual machine or container (DMI, cpuinfo, container markers; best effort) and
+- **Virtual machine detection is off by default** in this server-side SDK: almost every web host is a virtual machine or a
+  container, so a product that refuses virtual machines would refuse nearly every site. `'detectVirtualMachine' => true` turns it
+  on: on Linux the server is checked (DMI hypervisor names, the cpuinfo hypervisor flag, container markers; WSL is not virtual) and
   `virtualMachine` is sent with activations, checkouts and trials (`$client->virtualMachine()`). `'virtualMachine' => true|false`
-  overrides it, `'detectVirtualMachine' => false` turns it off. Every call sends the server's clock as `clientTime`.
+  sends a value of your own. Every call sends the server's clock as `clientTime`.
 - Server refusals come back as `errorCode` (constants in `ErrorCodes`, e.g. `device_banned`, `license_locked`, `clock_offset`,
   `app_version_not_allowed`, `location_not_allowed`, `seat_cooling_down`, `deactivation_limit_reached`, `virtual_machine_not_allowed`,
   `ip_blocked`); they keep the local license. `$client->lastErrorCode` holds the last refused refresh.

@@ -40,6 +40,8 @@ final class ErrorCodes
     public const SEAT_COOLING_DOWN = 'seat_cooling_down';
     public const USE_LIMIT_REACHED = 'use_limit_reached';
     public const VIRTUAL_MACHINE_NOT_ALLOWED = 'virtual_machine_not_allowed';
+    /** SDK only: there is no license on this site (consume, borrow). */
+    public const NO_LICENSE = 'no_license';
 
     private const MESSAGES = [
         self::NETWORK => 'Could not connect to the license server.',
@@ -56,6 +58,7 @@ final class ErrorCodes
         self::SEAT_COOLING_DOWN => 'A seat was released recently; try again in a few minutes.',
         self::USE_LIMIT_REACHED => 'All uses of this license are used up.',
         self::VIRTUAL_MACHINE_NOT_ALLOWED => "This license can't be used on a virtual machine.",
+        self::NO_LICENSE => 'There is no license on this site.',
     ];
 
     /** A default English message for a code (null when there is none). */

@@ -80,6 +80,8 @@ export const REVOKING_CODES = new Set([
 /** The `code` values the client API returns (`ActivationResult.errorCode`, `UseResult.errorCode`). */
 export const ERROR_CODES = {
   badRequest: 'bad_request',
+  /** Returned by the SDK without a request: there is no license on this device (borrow, consume). */
+  noLicense: 'no_license',
   network: 'network',
   licenseNotFound: 'license_not_found',
   wrongProduct: 'wrong_product',
@@ -195,17 +197,32 @@ export function fingerprintMatches(registered: Fingerprint, presented: Fingerpri
   return available(registered.boardId) ? same(registered.boardId, presented.boardId) && matches >= 1 : matches >= 2
 }
 
+const INT32_MAX = 2147483647
+
+/** A part is a run of ASCII digits; the server parses it as a signed 32-bit integer, so one above 2147483647 counts as 0. */
+function versionPart(p: string): number {
+  const digits = p.replace(/^0+(?=[0-9])/, '')
+  if (digits.length > 10) return 0
+  const n = Number(digits)
+  return n > INT32_MAX ? 0 : n
+}
+
 function versionParts(v: string): number[] {
-  const core = /^[\d.]*/.exec(v.trim().replace(/^[vV]+/, ''))![0]
-  return core.split('.').filter((p) => p !== '').map((p) => (/^\d{1,9}$/.test(p) ? Number(p) : 0))
+  const core = /^[0-9.]*/.exec(v.trim().replace(/^[vV]+/, ''))![0]
+  return core.split('.').filter((p) => p !== '').map(versionPart)
 }
 
-/** A dotted version the server compares (starts with a digit, at most 50 characters). */
+/** A version the server compares: after trimming whitespace, 1 to 50 characters and the first is an ASCII digit. */
 export function isVersion(v: string | null | undefined): v is string {
-  return typeof v === 'string' && v.length > 0 && v.length <= 50 && /^\d/.test(v.trim()) && versionParts(v).length > 0
+  if (typeof v !== 'string') return false
+  const t = v.trim()
+  return t.length > 0 && t.length <= 50 && /^[0-9]/.test(t)
 }
 
-/** "1.10.2" > "1.9"; missing parts are 0; anything after the numbers (-beta, +build) is ignored. Same as the server. */
+/**
+ * "1.10.2" > "1.9"; a leading v/V is ignored; missing parts are 0; anything after the leading run of ASCII digits and dots
+ * (-beta, +build) is ignored; a part above 2147483647 counts as 0. Same as the server (test-vectors/versions.json).
+ */
 export function compareVersions(a: string, b: string): number {
   const x = versionParts(a)
   const y = versionParts(b)

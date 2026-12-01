@@ -33,6 +33,14 @@ foreach ($load('match.json')['cases'] as $c) {
 foreach ($load('match-strategies.json')['cases'] as $c) {
     $check(Licensing::matches($c['registered'], $c['presented'], $c['strategy']) === $c['matches'], 'match-strategies ' . $c['name']);
 }
+$v = $load('versions.json');
+foreach ($v['isVersion'] as $c) {
+    $check(Licensing::isVersion($c['version']) === $c['valid'], "versions isVersion '{$c['version']}'");
+}
+foreach ($v['compare'] as $c) {
+    $check((Licensing::compareVersions($c['a'], $c['b']) <=> 0) === $c['sign'] && (Licensing::compareVersions($c['b'], $c['a']) <=> 0) === -$c['sign'],
+        "versions compare {$c['a']} vs {$c['b']}");
+}
 $e = $load('evaluate.json');
 foreach ($e['cases'] as $c) {
     $s = Licensing::evaluate(Licensing::verifyToken($c['token'], $e['publicKeyPem']), $c['product'], $c['machine'],

@@ -8,7 +8,11 @@ export { verifyToken, verifyTokenAsync, decodeTokenUnverified, type Fingerprint,
 export { hashComponent, installationFingerprint, fingerprintMatches, isHostInstallation, HOST_PLATFORMS, UNAVAILABLE, type ComponentPart } from './fingerprint.js'
 export { evaluate, summarize, hasFeature, compareVersions, isVersion, appVersionAllowed, type LicenseStatus, type LicenseSummary } from './evaluate.js'
 export {
-  activateRequest, refreshRequest, deactivateRequest, trialRequest, readResponse, refreshDueAt, REVOKING_CODES, INSTALLATION_HEADER,
-  type HttpRequestDescription, type ActivateOptions, type RefreshOptions, type TrialOptions, type ClientResponse, type Target, type ClientTime,
+  activateRequest, refreshRequest, deactivateRequest, trialRequest, borrowRequest, consumeRequest, readResponse, readUseResponse, refreshDueAt,
+  REVOKING_CODES, INSTALLATION_HEADER,
+  type HttpRequestDescription, type ActivateOptions, type RefreshOptions, type TrialOptions, type BorrowOptions, type ConsumeOptions,
+  type ClientResponse, type UseResponse, type Target, type ClientTime,
 } from './protocol.js'
-export { createLicenseClient, type ClientOptions, type LicenseStorage, type Transport, type LicenseState, type ActionResult, type LicenseClient } from './client.js'
+export {
+  createLicenseClient, type ClientOptions, type LicenseStorage, type Transport, type LicenseState, type ActionResult, type ConsumeResult, type LicenseClient,
+} from './client.js'

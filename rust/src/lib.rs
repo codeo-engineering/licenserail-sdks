@@ -147,9 +147,10 @@ pub struct Payload {
 }
 
 impl Payload {
-    /// A keyless trial or a license of kind "trial".
+    /// A keyless trial (the token's `trial: true`): never refreshed, removed only locally. A keyed license of kind "trial" is
+    /// an ordinary license.
     pub fn is_trial(&self) -> bool {
-        self.trial == Some(true) || self.kind == "trial"
+        self.trial == Some(true)
     }
     /// Expired, but kept working by its expiration strategy (maintain or allow).
     pub fn is_expired(&self) -> bool {
@@ -286,9 +287,11 @@ fn version_parts(v: &str) -> Vec<i32> {
     core.split('.').filter(|p| !p.is_empty()).map(|p| p.parse::<i32>().unwrap_or(0)).collect()
 }
 
-/// A dotted numeric version ("1.10.2", "2.0-beta"), as the server accepts it.
+/// A version the server accepts (test-vectors/versions.json): after trimming, 1-50 characters starting with an ASCII digit
+/// ("1.10.2", "2.0-beta").
 pub fn is_version(v: &str) -> bool {
-    !v.is_empty() && v.len() <= 50 && v.trim().chars().next().map_or(false, |c| c.is_ascii_digit()) && !version_parts(v).is_empty()
+    let t = v.trim();
+    t.chars().count() <= 50 && t.chars().next().map_or(false, |c| c.is_ascii_digit())
 }
 
 /// "1.10.2" > "1.9"; missing parts are 0; anything after the numbers (-beta, +build) is ignored.

@@ -31,8 +31,15 @@ $check(VirtualMachine::isVirtualHardware('VMware, Inc.', 'VMware7,1'), 'vmware')
 $check(VirtualMachine::isVirtualHardware('innotek GmbH', 'VirtualBox'), 'virtualbox');
 $check(VirtualMachine::isVirtualHardware('Microsoft Corporation', 'Virtual Machine'), 'hyper-v');
 $check(!VirtualMachine::isVirtualHardware('Microsoft Corporation', 'Surface Laptop 5'), 'surface');
-$check(VirtualMachine::isVirtualHardware('Amazon EC2', 'm5.large'), 'amazon');
-$check(VirtualMachine::isVirtualHardware('Google', 'Google Compute Engine'), 'google');
+$check(!VirtualMachine::isVirtualHardware('Amazon EC2', 'm5.metal'), 'amazon: cloud vendor names don\'t count');
+$check(!VirtualMachine::isVirtualHardware('Google', 'Google Compute Engine'), 'google: cloud vendor names don\'t count');
+$check(!VirtualMachine::isVirtualHardware('DigitalOcean', 'Droplet') && !VirtualMachine::isVirtualHardware('Hetzner', 'vServer'), 'digitalocean/hetzner');
+$check(VirtualMachine::isVirtualHardware('Amazon EC2', 'KVM'), 'amazon with a hypervisor name');
+$check(!VirtualMachine::isVirtualHardware('Contoso', 'Virtual Machine'), 'virtual machine without microsoft');
+$check(VirtualMachine::isVirtualHardware('microsoft corporation', 'VIRTUAL MACHINE'), 'hyper-v guest case-insensitive');
+$check(!VirtualMachine::isVirtualHardware('Xenon Systems', 'Kvmax 3') && !VirtualMachine::isVirtualHardware('ACME', 'QEMUX'), 'whole words only');
+$check(VirtualMachine::isVirtualHardware('BOCHS', 'bochs') && VirtualMachine::isVirtualHardware('FreeBSD', 'BHYVE'), 'bochs/bhyve');
+$check(!VirtualMachine::isVirtualHardware('Dell Inc.', 'Precision 5570'), 'windows host with Hyper-V/VBS reports its own hardware');
 $check(VirtualMachine::isVirtualHardware('Xen', 'HVM domU'), 'xen');
 $check(VirtualMachine::isVirtualHardware('QEMU', 'Standard PC (Q35 + ICH9, 2009)'), 'qemu');
 $check(!VirtualMachine::isVirtualHardware('Dell Inc.', 'OptiPlex 7090'), 'dell');
@@ -48,8 +55,15 @@ $check(VirtualMachine::isContainer(false, "1:name=systemd:/kubepods/burstable/po
 $check(!VirtualMachine::isContainer(false, "0::/init.scope\n"), 'cgroup host');
 $check(VirtualMachine::fromLinux('QEMU', 'Standard PC (i440FX + PIIX, 1996)', $cpuHost, false, '0::/'), 'linux qemu');
 $check(!VirtualMachine::fromLinux('Dell Inc.', 'OptiPlex 7090', $cpuHost, false, '0::/init.scope'), 'linux host');
-$check(VirtualMachine::fromLinux(null, null, $cpuVm, false, null), 'linux hypervisor flag only');
-$check(is_bool(VirtualMachine::detect()), 'detect runs');
+$check(VirtualMachine::fromLinux(null, null, $cpuVm, false, null, '6.5.0-generic'), 'linux hypervisor flag only');
+$check(VirtualMachine::isContainer(false, "0::/system.slice/containerd.service\n") && VirtualMachine::isContainer(false, "5:cpu:/lxc/web\n"), 'cgroup containerd/lxc');
+$wsl = "5.15.153.1-microsoft-standard-WSL2\n";
+$check(VirtualMachine::isWsl($wsl) && VirtualMachine::isWsl('4.4.0-19041-Microsoft') && !VirtualMachine::isWsl('6.5.0-generic'), 'wsl osrelease');
+$check(!VirtualMachine::fromLinux('Microsoft Corporation', 'Virtual Machine', $cpuVm, false, '0::/', $wsl), 'wsl2: not virtual (hypervisor flag)');
+$check(!VirtualMachine::fromLinux(null, null, $cpuVm, true, "12:memory:/docker/1", $wsl), 'wsl2: not virtual (docker)');
+$check(VirtualMachine::fromLinux('Microsoft Corporation', 'Virtual Machine', $cpuHost, false, '0::/', '6.5.0-azure'), 'linux hyper-v guest');
+$d1 = VirtualMachine::detect();
+$check(($d1 === null || is_bool($d1)) && VirtualMachine::detect() === $d1, 'detect runs once and caches');
 
 // ------------------------------------------------------------------ versions
 $check(Licensing::compareVersions('1.10.2', '1.9') > 0, '1.10.2 > 1.9');
@@ -61,6 +75,8 @@ $check(Licensing::appVersionAllowed(['maxAppVersion' => '2.0'], '2.0.0'), '2.0.0
 $check(!Licensing::appVersionAllowed(['maxAppVersion' => '2.0'], '2.0.1'), '2.0.1 not allowed up to 2.0');
 $check(Licensing::appVersionAllowed(['maxAppVersion' => '2.0'], null), 'no app version: allowed');
 $check(Licensing::appVersionAllowed([], '9.9'), 'no maxAppVersion: allowed');
+$check(Licensing::compareVersions("1.0\n", "\t1.0 ") === 0 && Licensing::isVersion("\n2.0\r\n"), 'trims newlines and tabs');
+$check(Licensing::compareVersions('2.3000000000', '2.5') < 0 && Licensing::compareVersions('1.0.2147483647', '1.0.2147483646') > 0, 'int32 overflow part is 0');
 
 // ------------------------------------------------------------------ signed tokens
 $key = openssl_pkey_new(['private_key_type' => OPENSSL_KEYTYPE_EC, 'curve_name' => 'prime256v1']);
@@ -195,7 +211,37 @@ $banned = $off->activate('LR-TEST');
 $check(!$banned->success && $banned->errorCode === ErrorCodes::DEVICE_BANNED && $off->license() !== null, 'device_banned surfaced');
 $check(ErrorCodes::message('seat_cooling_down') !== null && ErrorCodes::message('license_locked') !== null, 'default messages');
 
-foreach ([$dir, $dir2] as $d) {
+// Server-side SDK: virtual machine detection is off unless the vendor turns it on.
+$dir3 = $dir . '-3';
+$k = new LicenseClient(['serverUrl' => 'https://licensing.test', 'vendor' => 'ten_x', 'product' => 'app', 'publicKeyPem' => $pem,
+    'refreshOnStartup' => true, 'storageDir' => $dir3, 'fingerprint' => $device, 'transport' => $transport]);
+$check($k->virtualMachine() === null, 'detection off by default');
+$check($k->borrow(2)->errorCode === ErrorCodes::NO_LICENSE && $k->consume()->errorCode === ErrorCodes::NO_LICENSE, 'no license: no_license');
+
+// A keyed license of kind "trial" (no trial flag) is an ordinary license: it refreshes and deactivates on the server.
+$replies[] = [200, json_encode(['token' => $sign($payload(['kind' => 'trial']))])];
+$ka = $k->activate('LR-TRIAL');
+$check($ka->success && !array_key_exists('virtualMachine', $last()['body']) && !$k->license()->isTrial() && $k->license()->kind() === 'trial',
+    'keyed trial: activated, not a keyless trial');
+$replies[] = [200, json_encode(['token' => $sign($payload(['kind' => 'trial']))])];
+$n = count($calls);
+$check($k->check()->isValid() && count($calls) === $n + 1 && str_ends_with($last()['url'], '/api/client/v2/refresh'), 'keyed trial: check() refreshes');
+$replies[] = [403, '{"code":"license_suspended","message":"Suspended."}'];
+$k->refresh();
+$check(str_ends_with($last()['url'], '/api/client/v2/refresh') && $k->license() === null, 'keyed trial: refresh picks up a suspension');
+$replies[] = [200, json_encode(['token' => $sign($payload(['kind' => 'trial']))])];
+$k->activate('LR-TRIAL');
+$replies[] = [204, ''];
+$n = count($calls);
+$check($k->deactivate()->success && count($calls) === $n + 1 && str_ends_with($last()['url'], '/api/client/v2/deactivate') && $k->license() === null,
+    'keyed trial: deactivate frees the seat on the server');
+$replies[] = [200, json_encode(['token' => $sign($payload(['kind' => 'trial', 'trial' => true]))])];
+$k->activate('LR-TRIAL');
+$n = count($calls);
+$check($k->check()->isValid() && count($calls) === $n, 'keyless trial: check() never refreshes');
+$check($k->deactivate()->success && count($calls) === $n && $k->license() === null, 'keyless trial: deactivate is local');
+
+foreach ([$dir, $dir2, $dir3] as $d) {
     array_map('unlink', glob("$d/*") ?: []);
     @rmdir($d);
 }

@@ -137,16 +137,25 @@ final class Licensing
         return 0;
     }
 
-    /** A version the server compares: starts with a digit, at most 50 characters. */
+    /** A version the server compares (versions.json): after trimming, 1-50 characters and the first is an ASCII digit. */
     public static function isVersion(?string $v): bool
     {
-        return $v !== null && $v !== '' && strlen($v) <= 50 && ctype_digit(substr(trim($v), 0, 1)) && self::versionParts($v) !== [];
+        if ($v === null) {
+            return false;
+        }
+        $t = trim($v, " \t\n\r\0\x0B\x0C");
+        return $t !== '' && strlen($t) <= 50 && preg_match('/^[0-9]/', $t) === 1;
     }
 
+    /** The leading run of ASCII digits and dots, split on '.'; a part above 2147483647 counts as 0, as on the server. */
     private static function versionParts(string $v): array
     {
-        preg_match('/^[\d.]*/', ltrim(trim($v), 'vV'), $m);
-        return array_map('intval', array_values(array_filter(explode('.', $m[0]), static fn(string $p): bool => $p !== '')));
+        preg_match('/^[0-9.]*/', ltrim(trim($v, " \t\n\r\0\x0B\x0C"), 'vV'), $m);
+        $parts = array_values(array_filter(explode('.', $m[0]), static fn(string $p): bool => $p !== ''));
+        return array_map(static function (string $p): int {
+            $d = ltrim($p, '0');
+            return $d === '' ? 0 : (strlen($d) > 10 || (int) $d > 2147483647 ? 0 : (int) $d);
+        }, $parts);
     }
 
     /** False when $appVersion is newer than the token's maxAppVersion (absent or not a version on either side: allowed). */

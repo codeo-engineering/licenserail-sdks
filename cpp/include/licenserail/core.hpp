@@ -44,8 +44,9 @@ struct Payload {
     std::optional<int64_t> grace_until_ms, borrowed_until_ms;
     std::optional<int> max_uses, uses;
     bool has_feature(const std::string& code) const;
-    /// A keyless trial (start_trial): valid until expires_at, never refreshed.
-    bool is_trial() const { return trial || kind == "trial"; }
+    /// A keyless trial (start_trial; the token's `trial: true`): valid until expires_at, never refreshed. A keyed license of kind
+    /// "trial" is not one: it refreshes and deactivates on the server like any license.
+    bool is_trial() const { return trial; }
     bool in_grace() const { return grace_until_ms.has_value(); }
 };
 
@@ -65,9 +66,10 @@ std::string hash_component(const std::string& vendor, const std::string& product
 Status evaluate(const std::optional<Payload>& payload, const std::string& product, const Fingerprint& machine, int64_t now_ms,
                 std::optional<int64_t> last_seen_ms, const std::string& app_version = "");
 
-/// "1.10.2" > "1.9"; missing parts are 0; a leading v and anything after the numbers (-beta, +build) are ignored. <0, 0, >0.
+/// "1.10.2" > "1.9"; missing parts are 0; a leading v and anything after the numbers (-beta, +build) are ignored; ASCII digits only,
+/// and a part above 2147483647 counts as 0, as on the server (test-vectors/versions.json). <0, 0, >0.
 int compare_versions(const std::string& a, const std::string& b);
-/// A version the server compares: starts with a digit, at most 50 characters.
+/// A version the server compares: after trimming, 1-50 characters and the first is an ASCII digit.
 bool is_version(const std::string& v);
 /// False when app_version is newer than max_version (either not a version: allowed).
 bool app_version_allowed(const std::string& max_version, const std::string& app_version);
@@ -78,16 +80,22 @@ std::optional<int64_t> parse_time(const std::string& iso);
 std::string format_time(int64_t ms);
 
 /// Virtual machine and container detection from what the OS reports (pure functions; detect_virtual_machine() in client.hpp reads them).
+/// The same rules in every SDK (docs/saas/license-rules.md, "Virtual machine detection").
 namespace vm {
-/// SMBIOS manufacturer and model naming a hypervisor or a cloud VM (VMware, VirtualBox, QEMU, KVM, Xen, Parallels, Hyper-V, EC2, GCE...).
+/// Manufacturer and model naming a hypervisor (case-insensitive whole words: VMware, VirtualBox, innotek, QEMU, KVM, Xen, HVM domU,
+/// Parallels, Bochs, bhyve), or "Virtual Machine" by "Microsoft Corporation" (Hyper-V guest). Cloud vendor names don't count.
 bool is_virtual_hardware(const std::string& manufacturer, const std::string& model);
 /// PowerShell output: Win32_ComputerSystem Manufacturer on the first line, Model on the second.
 bool from_windows(const std::string& output);
 /// /proc/cpuinfo has the "hypervisor" flag.
 bool has_hypervisor_flag(const std::string& cpuinfo);
-/// /.dockerenv or /run/.containerenv exists, or /proc/1/cgroup names a container runtime.
+/// /.dockerenv or /run/.containerenv exists, or /proc/1/cgroup contains docker, kubepods, containerd or lxc.
 bool is_container(bool marker_file, const std::string& cgroup);
-bool from_linux(const std::string& sys_vendor, const std::string& product_name, const std::string& cpuinfo, bool marker_file, const std::string& cgroup);
+/// /proc/sys/kernel/osrelease contains "microsoft" or "WSL": Windows' own Linux, never reported as virtual.
+bool is_wsl(const std::string& osrelease);
+/// Linux: false under WSL; otherwise a hypervisor name in DMI, the hypervisor CPU flag, or a container.
+bool from_linux(const std::string& sys_vendor, const std::string& product_name, const std::string& cpuinfo, bool marker_file, const std::string& cgroup,
+                const std::string& osrelease = "");
 /// `sysctl -n kern.hv_vmm_present`: 1 inside a virtual machine.
 bool from_sysctl(const std::string& output);
 }  // namespace vm

@@ -41,8 +41,18 @@ int main(int argc, char** argv) {
     for (const auto& c : load(dir, "match.json")["cases"])
         check(fp(c["registered"]).matches(fp(c["presented"])) == c["matches"].get<bool>(), "match " + c["name"].get<std::string>());
     for (const auto& c : load(dir, "match-strategies.json")["cases"])
-        check(fp(c["registered"]).matches(fp(c["presented"]), c["strategy"].get<std::string>()) == c["matches"].get<bool>(),
+        check(fp(c["registered"]).matches(fp(c["presented"]), c["strategy"].is_string() ? c["strategy"].get<std::string>() : "") == c["matches"].get<bool>(),
               "match-strategies " + c["name"].get<std::string>());
+
+    json versions = load(dir, "versions.json");
+    for (const auto& c : versions["isVersion"])
+        check(is_version(c["version"].get<std::string>()) == c["valid"].get<bool>(), "versions isVersion '" + c["version"].get<std::string>() + "'");
+    for (const auto& c : versions["compare"]) {
+        int sign = c["sign"].get<int>();
+        int got = compare_versions(c["a"], c["b"]), back = compare_versions(c["b"], c["a"]);
+        check((got > 0) - (got < 0) == sign && (back > 0) - (back < 0) == -sign,
+              "versions compare " + c["a"].get<std::string>() + " vs " + c["b"].get<std::string>());
+    }
 
     json ev = load(dir, "evaluate.json");
     for (const auto& c : ev["cases"]) {

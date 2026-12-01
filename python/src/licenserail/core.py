@@ -139,14 +139,18 @@ def parse_time(value: Optional[str]) -> Optional[datetime]:
     return dt if dt.tzinfo else dt.replace(tzinfo=timezone.utc)
 
 
-def _version_parts(v: str) -> list[int]:
-    core = re.match(r"[0-9.]*", v.strip().lstrip("vV")).group(0)
+def _version_parts(v: Optional[str]) -> list[int]:
+    """test-vectors/versions.json: the leading run of ASCII digits and dots after a 'v'; a part above 2147483647 counts as 0."""
+    core = re.match(r"[0-9.]*", (v or "").strip().lstrip("vV")).group(0)
     return [int(p) if int(p) <= 2147483647 else 0 for p in core.split(".") if p]
 
 
 def is_version(v: Optional[str]) -> bool:
-    """A dotted numeric version ("1.10.2", "2.0-beta"), as the server accepts it."""
-    return isinstance(v, str) and 0 < len(v) <= 50 and v.strip()[:1].isdigit() and bool(_version_parts(v))
+    """A version the server accepts: after trimming, 1-50 characters starting with an ASCII digit ("1.10.2", "2.0-beta")."""
+    if not isinstance(v, str):
+        return False
+    t = v.strip()
+    return 0 < len(t) <= 50 and "0" <= t[0] <= "9"
 
 
 def compare_versions(a: str, b: str) -> int:

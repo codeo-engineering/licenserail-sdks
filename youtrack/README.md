@@ -42,12 +42,25 @@ exports.httpHandler = {
 };
 ```
 
-`check(ctx)` returns `{ valid, status, summary }`; `summary` has `isTrial`, `expiresAt`, `entitlements`, `metadata`,
+`check(ctx)` returns `{ valid, status, summary }`; `summary` has `isTrial` (keyless trials only; a keyed license of kind
+`trial` is an ordinary license that refreshes and is released on the server), `expiresAt`, `entitlements`, `metadata`,
 `maxHostUsers`, `hostUserPolicy`, `hostUsersOverLimit`, `expired` (expired but kept working), `inGrace` / `graceUntil`,
 `maxAppVersion`, `maxUses` / `uses`, `borrowedUntil`, `overage` and `matching`. `status` is `AppVersionNotAllowed` when
 `appVersion` in `licenserail-config.js` is newer than the license's `maxAppVersion`. Requests carry the instance's clock
 (`clientTime`); the server refuses them when it is far off (`clock_offset`). The License page and its endpoints are for
 administrators only and never return the key or the token.
+
+### Use-limited licenses
+
+```js
+// in a handler that declares asyncFunctions: licenserail.asyncFunctions
+if (!licenserail.consume(ctx, 1)) { /* not sent: no license, or a count below 1 (see status(ctx).lastError) */ }
+```
+
+`consume(ctx, count = 1)` counts uses on the license server with async HTTP, like refresh. The answer arrives later:
+`status(ctx)` then shows the server's `uses` / `maxUses`, or `lastError` (`use_limit_reached` when they are used up). It
+returns false without a request for a count that isn't a whole number of at least 1 (`bad_request`) or when there is no
+license (`no_license`). Only a revoking code (for example `license_revoked`) removes the license; other refusals keep it.
 
 ## How it works
 
@@ -56,12 +69,19 @@ administrators only and never return the key or the token.
   ever changes (a move or a restore), activate again and release the old instance in LicenseRail.
 - **License key:** the administrator enters it in the app's settings (a secret setting). YouTrack sends it only as
   `Authorization: Bearer`; scripts never see it.
-- **Activation, trial, refresh, release:** async HTTP (`postAsync`); the answer is stored in app storage and the page
+- **Activation, trial, refresh, release, consume:** async HTTP (`postAsync`); the answer is stored in app storage and the page
   shows the result. The license is refreshed daily; network errors keep it working until its offline period ends.
 - **Users:** the instance's user count is sent with activations and refreshes; the license decides (block, warn or report).
 - **Trials:** one per YouTrack instance, reinstalls included; no key ships with the app. LicenseRail confirms the instance at its
   address first, so it must be reachable from the internet (self-hosted behind a firewall: give a trial key instead). Needs 0.1.2
   or later for trials started from your own code.
+
+## Changes
+
+- 2026-12-01: additions only, existing apps keep working. New: `consume(ctx, count)` and its async function
+  `licenserailUsed`; the `AppVersionNotAllowed` status (when `appVersion` is newer than the license's `maxAppVersion`). Changed
+  behaviour: `summary.isTrial` is true only for keyless trials, so a keyed license of kind `trial` is refreshed and released on
+  the server; versions compare like the server (a part above 2147483647 counts as 0).
 
 ## Marketplace listing
 

@@ -123,6 +123,37 @@ func TestMatchStrategies(t *testing.T) {
 	}
 }
 
+func TestVersionVectors(t *testing.T) {
+	var v struct {
+		IsVersion []struct {
+			Version string `json:"version"`
+			Valid   bool   `json:"valid"`
+		} `json:"isVersion"`
+		Compare []struct {
+			A    string `json:"a"`
+			B    string `json:"b"`
+			Sign int    `json:"sign"`
+		} `json:"compare"`
+	}
+	load(t, "versions.json", &v)
+	if len(v.IsVersion) == 0 || len(v.Compare) == 0 {
+		t.Fatal("no cases")
+	}
+	for _, c := range v.IsVersion {
+		if IsVersion(c.Version) != c.Valid {
+			t.Errorf("IsVersion(%q): want %v", c.Version, c.Valid)
+		}
+	}
+	for _, c := range v.Compare {
+		if got := CompareVersions(c.A, c.B); got != c.Sign {
+			t.Errorf("CompareVersions(%q, %q) = %d, want %d", c.A, c.B, got, c.Sign)
+		}
+		if got := CompareVersions(c.B, c.A); got != -c.Sign {
+			t.Errorf("CompareVersions(%q, %q) = %d, want %d", c.B, c.A, got, -c.Sign)
+		}
+	}
+}
+
 func TestEvaluate(t *testing.T) {
 	var v struct {
 		PublicKeyPem string `json:"publicKeyPem"`

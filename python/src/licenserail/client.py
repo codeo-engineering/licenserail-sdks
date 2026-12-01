@@ -21,7 +21,7 @@ from .core import (
     REVOKING_CODES, Fingerprint, decode_run_history, encode_run_history, evaluate, fingerprint_matches, hash_component, load_public_key, parse_time,
     verify_token,
 )
-from .virtualization import detect_virtual_machine
+from .virtualization import CREATE_NO_WINDOW, detect_virtual_machine
 
 MESSAGES = {
     "Valid": "The license is valid.",
@@ -83,8 +83,9 @@ class License:
     offline_until = property(lambda self: parse_time(self.payload["offlineUntil"]))
     is_test = property(lambda self: self.payload.get("test") is True)
     is_floating = property(lambda self: self.payload.get("floating") is True)
-    #: A trial: a keyless trial (`trial: true`) or a license of kind "trial".
-    is_trial = property(lambda self: self.payload.get("trial") is True or self.payload.get("kind") == "trial")
+    #: A keyless trial (the token's `trial: true`): never refreshed, removed only locally. A keyed license of kind "trial" is an
+    #: ordinary license (see kind).
+    is_trial = property(lambda self: self.payload.get("trial") is True)
     features = property(lambda self: list(self.payload.get("entitlements") or []))
     metadata = property(lambda self: dict(self.payload.get("metadata") or {}))
     #: Device matching applied offline: "default", "strict" or "loose".
@@ -142,7 +143,8 @@ def _iso_utc(at: datetime) -> str:
 
 def _run(cmd: list[str]) -> Optional[str]:
     try:
-        return subprocess.run(cmd, capture_output=True, text=True, timeout=5, check=False).stdout
+        return subprocess.run(cmd, capture_output=True, text=True, timeout=5, check=False, stdin=subprocess.DEVNULL,
+                              creationflags=CREATE_NO_WINDOW if os.name == "nt" else 0).stdout
     except (OSError, subprocess.SubprocessError):
         return None
 
@@ -330,6 +332,10 @@ class LicenseClient:
         token = self._read("license.lic")
         if not token:
             return ActivationResult(False, MESSAGES["Missing"], "no_license")
+        if (verify_token(token, self._key) or {}).get("floating") is not True:
+            return ActivationResult(False, ERROR_MESSAGES["borrow_not_allowed"], "borrow_not_allowed")
+        if not isinstance(hours, int) or isinstance(hours, bool) or hours < 1:  # the server enforces the license's maximum
+            return ActivationResult(False, "Borrow for at least one hour.", "bad_request")
         try:
             ok, data = self._post("/api/client/v2/floating/borrow",
                                   {"token": token, "fingerprint": self.fingerprint.to_json(), "hours": int(hours),
@@ -352,6 +358,8 @@ class LicenseClient:
         token = self._read("license.lic")
         if not token:
             return UseResult(False, MESSAGES["Missing"], "no_license")
+        if not isinstance(count, int) or isinstance(count, bool) or count < 1:
+            return UseResult(False, "count must be at least 1.", "bad_request")
         try:
             ok, data = self._post("/api/client/v2/use", {"token": token, "fingerprint": self.fingerprint.to_json(), "count": int(count)})
         except OSError:
@@ -390,7 +398,10 @@ class LicenseClient:
         token = self._read("license.lic")
         if not token:
             return
-        floating = (verify_token(token, self._key) or {}).get("floating") is True
+        payload = verify_token(token, self._key) or {}
+        if payload.get("trial") is True:
+            return  # a keyless trial is never refreshed: the server would refuse its token with invalid_token, a revoking code
+        floating = payload.get("floating") is True
         ok, data = self._post("/api/client/v2/floating/heartbeat" if floating else "/api/client/v2/refresh",
                               {"token": token, "fingerprint": self.fingerprint.to_json(), "appVersion": self.app_version, "anomalies": anomalies,
                                "clientTime": self._client_time()})

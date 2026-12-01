@@ -5,8 +5,8 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { test } from 'node:test'
 import {
-  appVersionAllowed, cgroupIsContainer, compareVersions, cpuInfoHasHypervisor, ERROR_CODES, evaluate, fingerprintMatches, isVirtualHardware,
-  isVirtualMachine, License, LicenseClient, sysctlSaysVirtual,
+  appVersionAllowed, cgroupIsContainer, compareVersions, cpuInfoHasHypervisor, detectVirtualMachine, ERROR_CODES, evaluate, fingerprintMatches,
+  isVersion, isVirtualHardware, isVirtualMachine, isWsl, License, LicenseClient, linuxIsVirtual, parseWindowsComputerSystem, sysctlSaysVirtual,
 } from '../dist/index.js'
 
 // License rules (license-rules.md): matching strategies, app versions, expiry flags, VM detection and the new requests.
@@ -39,6 +39,12 @@ test("the token's matching is applied offline", () => {
   assert.equal(evaluate(payload(), 'app', changed, t0, t0), 'Valid')
   assert.equal(evaluate(payload({ matching: 'strict' }), 'app', changed, t0, t0), 'WrongMachine')
   assert.equal(evaluate(payload({ matching: 'loose' }), 'app', { ...machine, machineId: 'x', diskId: 'y', boardId: 'z' }, t0, t0), 'Valid')
+})
+
+test('versions (shared vectors)', () => {
+  const v = load('versions.json')
+  for (const c of v.isVersion) assert.equal(isVersion(c.version), c.valid, `isVersion ${JSON.stringify(c.version)}`)
+  for (const c of v.compare) assert.equal(Math.sign(compareVersions(c.a, c.b)), c.sign, `compare ${c.a} ${c.b}`)
 })
 
 test('version comparison like the server', () => {
@@ -81,10 +87,12 @@ test('virtual machine detection parsers', () => {
   const vms = [
     ['VMware, Inc.', 'VMware Virtual Platform'], ['innotek GmbH', 'VirtualBox'], ['QEMU', 'Standard PC (Q35 + ICH9, 2009)'], ['Red Hat', 'KVM'],
     ['Xen', 'HVM domU'], ['Parallels International GmbH.', 'Parallels ARM Virtual Machine'], ['Microsoft Corporation', 'Virtual Machine'],
-    ['Amazon EC2', 'm5.large'], ['Google', 'Google Compute Engine'],
+    ['QEMU', 'KVM Virtual Machine'], ['Bochs', 'Bochs'], ['FreeBSD', 'BHYVE'],
   ]
   for (const [m, p] of vms) assert.equal(isVirtualHardware(m, p), true, `${m} / ${p}`)
-  for (const [m, p] of [['Microsoft Corporation', 'Surface Laptop 5'], ['LENOVO', '20KVM00XUS'], ['Dell Inc.', 'XPS 15 9520'], [null, null]])
+  for (const [m, p] of [['Microsoft Corporation', 'Surface Laptop 5'], ['LENOVO', '20KVM00XUS'], ['Dell Inc.', 'XPS 15 9520'], [null, null],
+    ['Amazon EC2', 'm5.large'], ['Amazon EC2', 'm5.metal'], ['Google', 'Google Compute Engine'], ['DigitalOcean', 'Droplet'], ['Hetzner', 'vServer'],
+    ['Dell Inc.', 'Virtual Machine'], ['Xenon Systems', 'Kvmax 3'], ['QEMUtech', 'VMwareless']])
     assert.equal(isVirtualHardware(m, p), false, `${m} / ${p}`)
   assert.equal(cpuInfoHasHypervisor('processor\t: 0\nflags\t\t: fpu vme de pse tsc msr hypervisor lahf_lm\n'), true)
   assert.equal(cpuInfoHasHypervisor('processor\t: 0\nflags\t\t: fpu vme lahf_lm\nmodel name\t: hypervisor-free\n'), false)
@@ -93,7 +101,37 @@ test('virtual machine detection parsers', () => {
   assert.equal(cgroupIsContainer('0::/init.scope\n'), false)
   assert.equal(sysctlSaysVirtual('1\n'), true)
   assert.equal(sysctlSaysVirtual('0\n'), false)
-  assert.equal(typeof isVirtualMachine(), 'boolean')   // runs on this machine without throwing
+  assert.equal(cgroupIsContainer('1:name=systemd:/lxc/ct101\n'), true)
+})
+
+test('virtual machine rules: WSL, Linux, Windows hosts and guests', () => {
+  const cpu = 'processor\t: 0\nflags\t\t: fpu vme hypervisor lahf_lm\n'
+  assert.equal(isWsl('5.15.167.4-microsoft-standard-WSL2\n'), true)
+  assert.equal(isWsl('4.4.0-19041-Microsoft'), true)
+  assert.equal(isWsl('6.8.0-45-generic'), false)
+  assert.equal(linuxIsVirtual({ osrelease: '5.15.167.4-microsoft-standard-WSL2', cpuinfo: cpu, containerFile: true, cgroup: '0::/docker/x' }), false)
+  assert.equal(linuxIsVirtual({ osrelease: '4.4.0-19041-Microsoft', cpuinfo: cpu }), false)
+  assert.equal(linuxIsVirtual({ osrelease: '6.8.0-45-generic', cpuinfo: cpu }), true)
+  assert.equal(linuxIsVirtual({ osrelease: '6.8.0-45-generic', sysVendor: 'QEMU', productName: 'Standard PC' }), true)
+  assert.equal(linuxIsVirtual({ osrelease: '6.8.0-45-generic', sysVendor: 'Dell Inc.', productName: 'PowerEdge R650', containerFile: true }), true)
+  assert.equal(linuxIsVirtual({ osrelease: '6.8.0-45-generic', sysVendor: 'Dell Inc.', productName: 'PowerEdge R650', cgroup: '0::/kubepods/pod1' }), true)
+  assert.equal(linuxIsVirtual({ osrelease: '6.8.0-45-generic', sysVendor: 'Dell Inc.', productName: 'PowerEdge R650', cpuinfo: 'flags\t: fpu\n', cgroup: '0::/init.scope' }), false)
+  assert.equal(linuxIsVirtual({ osrelease: '6.8.0-1015-aws', sysVendor: 'Amazon EC2', productName: 'm5.metal', cpuinfo: 'flags\t: fpu\n', cgroup: '0::/' }), false)
+
+  assert.equal(parseWindowsComputerSystem('Microsoft Corporation\r\nVirtual Machine\r\n'), true)   // Hyper-V guest
+  assert.equal(parseWindowsComputerSystem('VMware, Inc.\r\nVMware7,1\r\n'), true)
+  assert.equal(parseWindowsComputerSystem('Microsoft Corporation\r\nSurface Pro 9\r\n'), false)   // Hyper-V host
+  assert.equal(parseWindowsComputerSystem('LENOVO\r\n21CBCTO1WW\r\n'), false)                    // VBS host
+  assert.equal(parseWindowsComputerSystem(''), null)                                             // probe failed
+})
+
+test('detection is asynchronous and cached', async () => {
+  const first = detectVirtualMachine()
+  assert.ok(first instanceof Promise)
+  assert.equal(detectVirtualMachine(), first)
+  const v = await first
+  assert.ok(v === null || typeof v === 'boolean')
+  assert.equal(isVirtualMachine(), v === true)   // the sync form reuses the cached answer
 })
 
 test('error codes include the license rule codes', () => {
@@ -135,6 +173,7 @@ test('activate and refresh send virtualMachine and clientTime', async () => {
   assert.equal(h.sent[0].body.virtualMachine, true)
   assert.equal(h.sent[0].body.clientTime, t0.toISOString())
   assert.equal(h.client.isVirtualMachine(), true)
+  assert.equal(await h.client.isVirtualMachineAsync(), true)
   h.reply(payload())
   await h.client.refresh()
   assert.equal(h.sent[1].path, '/api/client/v2/refresh')
@@ -153,7 +192,13 @@ test('virtual machine override and detection off', async () => {
   await off.client.activate('KEY')
   assert.equal(off.sent[0].body.virtualMachine, null)
   assert.equal(off.client.isVirtualMachine(), false)
+  assert.equal(await off.client.isVirtualMachineAsync(), false)
   off.done()
+  const later = harness({ virtualMachine: async () => true })   // an asynchronous detector is awaited
+  later.reply(payload())
+  await later.client.activate('KEY')
+  assert.equal(later.sent[0].body.virtualMachine, true)
+  later.done()
 })
 
 test('startTrial: request, stored like a license, never refreshed', async () => {
@@ -219,7 +264,7 @@ test('floating: checkout, heartbeat, borrow, return early', async () => {
 
 test('borrow refusals keep the lease', async () => {
   const h = harness()
-  assert.equal((await h.client.borrow(8)).errorCode, 'borrow_not_allowed')   // nothing checked out
+  assert.equal((await h.client.borrow(8)).errorCode, 'no_license')   // nothing checked out
   h.reply(payload({ floating: true }))
   await h.client.activate('KEY')
   h.replyRaw(400, '{"code":"borrow_not_allowed","message":"Up to 24 hours."}')
@@ -246,6 +291,59 @@ test('consume: uses and use_limit_reached', async () => {
   assert.equal(refused.errorCode, 'use_limit_reached')
   assert.equal(h.sent[2].body.count, 1)
   assert.equal(h.client.evaluateLocal().valid, true)
+  h.done()
+})
+
+test('consume and borrow without a license or a count send nothing', async () => {
+  const h = harness()
+  assert.equal((await h.client.consume()).errorCode, 'no_license')
+  assert.equal((await h.client.borrow(8)).errorCode, 'no_license')
+  h.reply(payload())
+  await h.client.activate('KEY')
+  assert.equal((await h.client.consume(0)).errorCode, 'bad_request')
+  assert.equal((await h.client.consume(-3)).errorCode, 'bad_request')
+  assert.equal((await h.client.borrow(8)).errorCode, 'borrow_not_allowed')   // not floating
+  assert.equal(h.sent.length, 1)
+  h.done()
+})
+
+test('consume: a revoking code removes the license, others keep it', async () => {
+  const h = harness()
+  h.reply(payload({ maxUses: 10 }))
+  await h.client.activate('KEY')
+  h.replyRaw(429, '{"code":"rate_limited","message":"Slow down."}')
+  await h.client.consume()
+  assert.equal(h.client.evaluateLocal().valid, true)
+  h.replyRaw(403, '{"code":"license_revoked","message":"Revoked."}')
+  assert.equal((await h.client.consume()).errorCode, 'license_revoked')
+  assert.equal(h.client.evaluateLocal().status, 'Missing')
+  h.done()
+})
+
+test('returnBorrow releases the seat', async () => {
+  const h = harness()
+  h.reply(payload({ floating: true, borrowedUntil: at(24).toISOString(), offlineUntil: at(24).toISOString() }))
+  await h.client.activate('KEY')
+  h.replyRaw(204, '')
+  assert.equal((await h.client.returnBorrow()).success, true)
+  assert.equal(h.sent.at(-1).path, '/api/client/v2/floating/release')
+  assert.equal(h.client.evaluateLocal().status, 'Missing')
+  h.done()
+})
+
+test('a keyed license of kind trial is an ordinary license', async () => {
+  const h = harness()
+  const keyed = payload({ kind: 'trial', expiresAt: at(30 * 24).toISOString() })   // no trial: true
+  h.reply(keyed)
+  await h.client.activate('KEY')
+  assert.equal(h.client.license.isTrial, false)
+  h.setNow(at(48))   // refresh is due
+  h.reply(keyed)
+  await h.client.check()
+  assert.equal(h.sent.at(-1).path, '/api/client/v2/refresh')
+  h.replyRaw(204, '')
+  assert.equal((await h.client.deactivate()).success, true)
+  assert.equal(h.sent.at(-1).path, '/api/client/v2/deactivate')
   h.done()
 })
 

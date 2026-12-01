@@ -48,8 +48,11 @@ public sealed class License(LicensePayload payload)
     public DateTimeOffset OfflineUntil => Payload.OfflineUntil;
     public bool IsTest => Payload.Test == true;
     public bool IsFloating => Payload.Floating == true;
-    /// <summary>A keyless trial (<see cref="LicenseClient.StartTrialAsync"/>).</summary>
-    public bool IsTrial => Payload.Trial == true || Payload.Kind == LicenseKinds.Trial;
+    /// <summary>
+    /// A keyless trial (<see cref="LicenseClient.StartTrialAsync"/>): the token says <c>trial: true</c>. A keyed license of kind
+    /// "trial" is an ordinary license (see <see cref="Kind"/>): it refreshes and deactivates on the server.
+    /// </summary>
+    public bool IsTrial => Payload.Trial == true;
     public IReadOnlyList<string> Features => Payload.Entitlements ?? [];
     public System.Text.Json.Nodes.JsonObject? Metadata => Payload.Metadata;
     public bool HasFeature(string code) => Features.Contains(code);
@@ -93,7 +96,7 @@ public sealed class LicenseClient : IDisposable
     private readonly HttpClient _http;
     private readonly ECDsa _key;
     private readonly Lazy<MachineFingerprint> _fingerprint;
-    private readonly Func<bool> _detectVirtualMachine;
+    private readonly Func<Task<bool?>> _detectVirtualMachine;
     private readonly TimeProvider _clock;
     private readonly string _dir;
     private Timer? _heartbeat;
@@ -111,7 +114,7 @@ public sealed class LicenseClient : IDisposable
         _options = options;
         _key = LicenseToken.ImportKey(options.PublicKeyPem);
         _fingerprint = new(fingerprint ?? (() => Fingerprints.Collect(options.Vendor, options.Product)));
-        _detectVirtualMachine = virtualMachine ?? VirtualMachines.Detect;
+        _detectVirtualMachine = virtualMachine is null ? VirtualMachines.DetectAsync : () => Task.FromResult<bool?>(virtualMachine());
         _clock = clock ?? TimeProvider.System;
         _http = handler is null ? new HttpClient() : new HttpClient(handler, disposeHandler: false);
         _http.BaseAddress = options.ServerUrl;
@@ -124,12 +127,27 @@ public sealed class LicenseClient : IDisposable
 
     /// <summary>
     /// Whether the app runs in a virtual machine or container (best effort): <see cref="LicenseClientOptions.VirtualMachine"/> if set,
-    /// otherwise detected (false when detection is off). Sent with activations, floating checkouts and trials.
+    /// otherwise detected (false when detection is off or failed). Sent with activations, floating checkouts and trials. Blocks
+    /// until the probe ends (once per process, at most about 5 seconds); prefer <see cref="IsVirtualMachineAsync"/> on a UI thread.
     /// </summary>
-    public bool IsVirtualMachine() => VirtualMachineField == true;
+    public bool IsVirtualMachine() => VirtualMachineFieldAsync().GetAwaiter().GetResult() == true;
 
-    /// <summary>What the requests carry as <c>virtualMachine</c>: null when detection is off and no answer is set.</summary>
-    private bool? VirtualMachineField => _options.VirtualMachine ?? (_options.DetectVirtualMachine ? _detectVirtualMachine() : null);
+    /// <summary>Asynchronous form of <see cref="IsVirtualMachine"/>; the probe runs off the calling thread.</summary>
+    public async Task<bool> IsVirtualMachineAsync() => await VirtualMachineFieldAsync().ConfigureAwait(false) == true;
+
+    /// <summary>
+    /// What the requests carry as <c>virtualMachine</c>: null when detection is off (and no answer is set) or couldn't tell. The
+    /// probe runs once per process on a thread-pool thread with a 5-second limit.
+    /// </summary>
+    private async Task<bool?> VirtualMachineFieldAsync()
+    {
+        if (_options.VirtualMachine is { } set)
+            return set;
+        if (!_options.DetectVirtualMachine)
+            return null;
+        try { return await _detectVirtualMachine().ConfigureAwait(false); }
+        catch (Exception) { return null; }
+    }
 
     /// <summary>The device clock (UTC) sent as <c>clientTime</c>; the server refuses requests whose clock is too far off.</summary>
     private DateTimeOffset ClientTime => _clock.GetUtcNow().ToUniversalTime();
@@ -179,11 +197,12 @@ public sealed class LicenseClient : IDisposable
             return new(false, ErrorCodes.BadRequest, "Enter the license key.");
         if (!_fingerprint.Value.Matches(_fingerprint.Value)) // would only use up a seat
             return new(false, ErrorCodes.DeviceNotIdentified, "This device can't be identified, so a license can't be activated on it.");
+        bool? virtualMachine = await VirtualMachineFieldAsync().ConfigureAwait(false);
         var body = new
         {
             licenseKey = licenseKey.Trim(), product = _options.Product, fingerprint = _fingerprint.Value,
             machineName = machineName ?? _options.MachineName ?? Environment.MachineName, appVersion = _options.AppVersion,
-            virtualMachine = VirtualMachineField, clientTime = ClientTime,
+            virtualMachine, clientTime = ClientTime,
         };
         try
         {
@@ -217,11 +236,12 @@ public sealed class LicenseClient : IDisposable
             return new(false, ErrorCodes.BadRequest, "Set KeyId (the environment's signing key id) to start trials.");
         if (!_fingerprint.Value.Matches(_fingerprint.Value))
             return new(false, ErrorCodes.DeviceNotIdentified, "This device can't be identified, so a trial can't start on it.");
+        bool? virtualMachine = await VirtualMachineFieldAsync().ConfigureAwait(false);
         var body = new
         {
             keyId = _options.KeyId, product = _options.Product, fingerprint = _fingerprint.Value,
             machineName = _options.MachineName ?? Environment.MachineName, appVersion = _options.AppVersion,
-            virtualMachine = VirtualMachineField, clientTime = ClientTime,
+            virtualMachine, clientTime = ClientTime,
         };
         try
         {
@@ -241,14 +261,18 @@ public sealed class LicenseClient : IDisposable
 
     /// <summary>
     /// Floating: keeps this device's seat for offline use for <paramref name="hours"/> (up to the license's limit). Return it early
-    /// with <see cref="ReleaseAsync"/>.
+    /// with <see cref="ReturnBorrowAsync"/> (the same as <see cref="ReleaseAsync"/>). Refused without a request with
+    /// <see cref="ErrorCodes.NoLicense"/> when there is no license, and <see cref="ErrorCodes.BorrowNotAllowed"/> when it isn't a
+    /// checked-out floating license. The license file is removed only on a revoking code (or lease_expired); other refusals keep it.
     /// </summary>
     public async Task<ActivationResult> BorrowAsync(int hours, CancellationToken ct = default)
     {
         if (hours < 1)
             return new(false, ErrorCodes.BadRequest, "Borrow for at least one hour.");
         string? token = Read("license.lic");
-        if (token is null || LicenseToken.Verify(token, _key) is not { Floating: true })
+        if (token is null)
+            return new(false, ErrorCodes.NoLicense, "There is no license on this device.");
+        if (LicenseToken.Verify(token, _key) is not { Floating: true })
             return new(false, ErrorCodes.BorrowNotAllowed, "Only a checked-out floating license can be borrowed.");
         try
         {
@@ -256,11 +280,11 @@ public sealed class LicenseClient : IDisposable
                 new { token, fingerprint = _fingerprint.Value, hours, appVersion = _options.AppVersion, clientTime = ClientTime }, ct).ConfigureAwait(false);
             if (!ok)
             {
-                if (error is not null && (RevokingCodes.Contains(error.Code) || error.Code == ErrorCodes.LeaseExpired))
+                if (IsRevoking(error, leaseExpiredToo: true))
                 {
                     StopHeartbeat();
                     Delete("license.lic");
-                    LastServerMessage = error.Message;
+                    LastServerMessage = error!.Message;
                 }
                 return new(false, error?.Code, error?.Message ?? "Server error.");
             }
@@ -277,19 +301,31 @@ public sealed class LicenseClient : IDisposable
             : new(false, state.Status.ToString(), state.Status.ToString());
     }
 
-    /// <summary>Licenses with a use limit: consumes <paramref name="count"/> uses on the server; refused with use_limit_reached when used up.</summary>
+    /// <summary>
+    /// Licenses with a use limit: consumes <paramref name="count"/> uses on the server; refused with use_limit_reached when used up.
+    /// A count below 1 is refused with <see cref="ErrorCodes.BadRequest"/>, and no license with <see cref="ErrorCodes.NoLicense"/>,
+    /// both without a request. The license file is removed only on a revoking code; any other refusal keeps it.
+    /// </summary>
     public async Task<UseResult> ConsumeAsync(int count = 1, CancellationToken ct = default)
     {
         if (count < 1)
             return new(false, null, null, ErrorCodes.BadRequest, "Consume at least one use.");
         string? token = Read("license.lic");
         if (token is null)
-            return new(false, null, null, ErrorCodes.InvalidToken, "There is no license on this device.");
+            return new(false, null, null, ErrorCodes.NoLicense, "There is no license on this device.");
         try
         {
             var (ok, body, error) = await SendAsync("api/client/v2/use", new { token, fingerprint = _fingerprint.Value, count }, ct).ConfigureAwait(false);
             if (!ok)
+            {
+                if (IsRevoking(error, leaseExpiredToo: false))
+                {
+                    StopHeartbeat();
+                    Delete("license.lic");
+                    LastServerMessage = error!.Message;
+                }
                 return new(false, null, null, error?.Code, error?.Message ?? "Server error.");
+            }
             int? uses = IntProperty(body, "uses"), max = IntProperty(body, "maxUses");
             return new(true, uses, max, null, $"{uses} of {max} uses.");
         }
@@ -301,6 +337,9 @@ public sealed class LicenseClient : IDisposable
 
     /// <summary>Releases a floating seat (also returns a borrowed seat early).</summary>
     public Task<ActivationResult> ReleaseAsync(CancellationToken ct = default) => DeactivateAsync(ct);
+
+    /// <summary>Returns a borrowed floating seat early: the same as <see cref="ReleaseAsync"/> (the spec's <c>returnBorrow()</c>).</summary>
+    public Task<ActivationResult> ReturnBorrowAsync(CancellationToken ct = default) => DeactivateAsync(ct);
 
     public async Task<ActivationResult> DeactivateAsync(CancellationToken ct = default)
     {
@@ -345,10 +384,10 @@ public sealed class LicenseClient : IDisposable
             new { token, fingerprint = _fingerprint.Value, appVersion = _options.AppVersion, anomalies, clientTime = ClientTime }, ct).ConfigureAwait(false);
         if (ok)
             SaveIfValid(fresh!);
-        else if (error is not null && (RevokingCodes.Contains(error.Code) || error.Code == ErrorCodes.LeaseExpired))
+        else if (IsRevoking(error, leaseExpiredToo: true))
         {
             Delete("license.lic");
-            LastServerMessage = error.Message;
+            LastServerMessage = error!.Message;
         }
         else if (error is not null)
             LastServerMessage = error.Message; // e.g. clock_offset or app_version_not_allowed: the license stays
@@ -370,6 +409,9 @@ public sealed class LicenseClient : IDisposable
     }
 
     private sealed record ErrorBody(string Code, string Message);
+
+    private static bool IsRevoking(ErrorBody? error, bool leaseExpiredToo) =>
+        error is not null && (RevokingCodes.Contains(error.Code) || (leaseExpiredToo && error.Code == ErrorCodes.LeaseExpired));
 
     private static int? IntProperty(JsonElement? body, string name) =>
         body is { ValueKind: JsonValueKind.Object } b && b.TryGetProperty(name, out JsonElement v) && v.TryGetInt32(out int n) ? n : null;

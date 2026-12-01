@@ -1,6 +1,9 @@
 import { evaluate, summarize, type LicenseStatus, type LicenseSummary } from './evaluate.js'
 import { fingerprintMatches } from './fingerprint.js'
-import { activateRequest, deactivateRequest, readResponse, refreshDueAt, refreshRequest, trialRequest, type HttpRequestDescription, type TrialHost } from './protocol.js'
+import {
+  activateRequest, borrowRequest, consumeRequest, deactivateRequest, readResponse, readUseResponse, refreshDueAt, refreshRequest, trialRequest,
+  type HttpRequestDescription, type TrialHost,
+} from './protocol.js'
 import { verifyTokenAsync, type Fingerprint, type LicensePayload } from './token.js'
 
 // A ready client for hosts that can await HTTP calls (browser extensions, web apps, workers, Electron renderers).
@@ -43,6 +46,9 @@ export interface LicenseState {
 }
 
 export type ActionResult = { ok: true; state: LicenseState } | { ok: false; code: string; message: string; state: LicenseState }
+
+/** Result of consume(): the license's use counter after the use, or why it was refused. */
+export type ConsumeResult = { ok: true; uses: number | null; maxUses: number | null } | { ok: false; code: string; message: string }
 
 type FetchLike = (url: string, init: object) => Promise<{ status: number; text(): Promise<string> }>
 
@@ -96,7 +102,7 @@ export function createLicenseClient(o: ClientOptions) {
     return { ok: false, code: 'device_not_identified', message: "This device can't be identified, so a license can't be activated on it.", state: await state() }
   }
 
-  async function accept(response: { status: number; body: string }): Promise<ActionResult> {
+  async function accept(response: { status: number; body: string }, leaseExpiredRevokes = false): Promise<ActionResult> {
     const r = readResponse(response.status, response.body)
     if (r.ok && r.token) {
       const payload = await verifyTokenAsync(r.token, o.publicKeyPem)
@@ -106,10 +112,26 @@ export function createLicenseClient(o: ClientOptions) {
       return { ok: true, state: await state() }
     }
     if (!r.ok) {
-      if (r.revokesLocalLicense) await o.storage.remove(key('token'))
+      if (r.revokesLocalLicense || (leaseExpiredRevokes && r.code === 'lease_expired')) await o.storage.remove(key('token'))
       return { ok: false, code: r.code, message: r.message, state: await state() }
     }
     return { ok: true, state: await state() }
+  }
+
+  async function deactivate(): Promise<ActionResult> {
+    const { token } = await load()
+    const current = await state()
+    if (!token || !current.payload || current.payload.trial === true) {
+      await o.storage.remove(key('token'))
+      return { ok: true, state: await state() }
+    }
+    const res = await send(deactivateRequest({ ...target, token, floating: current.payload.floating === true }))
+    const r = readResponse(res.status, res.body)
+    if (r.ok || r.revokesLocalLicense) {
+      await o.storage.remove(key('token'))
+      return { ok: true, state: await state() }
+    }
+    return { ok: false, code: r.code, message: r.message, state: current }
   }
 
   return {
@@ -142,22 +164,44 @@ export function createLicenseClient(o: ClientOptions) {
       })))
     },
 
-    /** Releases the license on this device or installation and removes it locally. */
-    async deactivate(): Promise<ActionResult> {
+    /**
+     * Floating: keeps the checked-out seat for offline use for `hours` (up to the license's limit). Refused without a request
+     * with `no_license` when there is no license and `borrow_not_allowed` when it isn't a checked-out floating license. The
+     * license is removed only on a revoking code (or lease_expired); other refusals keep it.
+     */
+    async borrow(hours: number): Promise<ActionResult> {
       const { token } = await load()
       const current = await state()
-      if (!token || !current.payload || current.payload.trial) {
-        await o.storage.remove(key('token'))
-        return { ok: true, state: await state() }
-      }
-      const res = await send(deactivateRequest({ ...target, token, floating: current.payload.floating === true }))
-      const r = readResponse(res.status, res.body)
-      if (r.ok || r.revokesLocalLicense) {
-        await o.storage.remove(key('token'))
-        return { ok: true, state: await state() }
-      }
-      return { ok: false, code: r.code, message: r.message, state: current }
+      if (typeof hours !== 'number' || !Number.isInteger(hours) || hours < 1)
+        return { ok: false, code: 'bad_request', message: 'Borrow for a whole number of hours (at least 1).', state: current }
+      if (!token) return { ok: false, code: 'no_license', message: 'There is no license on this device.', state: current }
+      if (current.payload?.floating !== true)
+        return { ok: false, code: 'borrow_not_allowed', message: 'Only a checked-out floating license can be borrowed.', state: current }
+      return accept(await send(borrowRequest({ ...target, token, hours, appVersion: o.appVersion, clientTime: now() })), true)
     },
+
+    /** Returns a borrowed floating seat early: the same as deactivate(). */
+    returnBorrow: deactivate,
+
+    /**
+     * Licenses with a use limit: consumes `count` uses on the server (use_limit_reached when they are used up). A count below 1
+     * is refused with `bad_request` and no license with `no_license`, both without a request. The license is removed only on a
+     * revoking code; any other refusal keeps it.
+     */
+    async consume(count = 1): Promise<ConsumeResult> {
+      if (typeof count !== 'number' || !Number.isInteger(count) || count < 1)
+        return { ok: false, code: 'bad_request', message: 'Consume a whole number of uses (at least 1).' }
+      const { token } = await load()
+      if (!token) return { ok: false, code: 'no_license', message: 'There is no license on this device.' }
+      const res = await send(consumeRequest({ ...target, token, count }))
+      const r = readUseResponse(res.status, res.body)
+      if (r.ok) return r
+      if (r.revokesLocalLicense) await o.storage.remove(key('token'))
+      return { ok: false, code: r.code, message: r.message }
+    },
+
+    /** Releases the license on this device or installation and removes it locally. */
+    deactivate,
   }
 }
 

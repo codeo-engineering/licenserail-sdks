@@ -1,5 +1,11 @@
 // License rules (docs/saas/license-rules.md): virtual machine detection parsing, app versions, new token fields, and the request
-// bodies of trial, activate, borrow, use and refresh through a mock transport.
+// bodies of trial, activate, borrow, use, refresh and deactivate through a mock transport, with tokens signed by a test key.
+#include <mbedtls/ctr_drbg.h>
+#include <mbedtls/ecp.h>
+#include <mbedtls/entropy.h>
+#include <mbedtls/pk.h>
+#include <mbedtls/sha256.h>
+
 #include <chrono>
 #include <filesystem>
 #include <fstream>
@@ -10,6 +16,7 @@
 #include <vector>
 
 #include "licenserail/client.hpp"
+#include "licenserail/licenserail_c.h"
 
 using nlohmann::json;
 using namespace licenserail;
@@ -23,16 +30,22 @@ static void check(bool ok, const std::string& what) {
 static void detection() {
     check(vm::from_windows("VMware, Inc.\r\nVMware7,1\r\n"), "windows vmware");
     check(vm::from_windows("innotek GmbH\nVirtualBox\n"), "windows virtualbox");
-    check(vm::from_windows("Microsoft Corporation\nVirtual Machine\n"), "windows hyper-v");
-    check(!vm::from_windows("Microsoft Corporation\nSurface Laptop 5\n"), "windows surface");
-    check(!vm::from_windows("Dell Inc.\nXPS 15 9520\n"), "windows dell");
+    check(vm::from_windows("Microsoft Corporation\nVirtual Machine\n"), "windows hyper-v guest");
+    check(!vm::from_windows("Microsoft Corporation\nSurface Laptop 5\n"), "windows surface (hyper-v host)");
+    check(!vm::from_windows("Dell Inc.\nXPS 15 9520\n"), "windows dell (host with Hyper-V/VBS reports its own hardware)");
     check(vm::from_windows("QEMU\nStandard PC (Q35 + ICH9, 2009)"), "windows qemu");
     check(!vm::from_windows(""), "windows empty");
-    check(vm::is_virtual_hardware("Amazon EC2", "m5.large"), "amazon");
-    check(vm::is_virtual_hardware("Google", "Google Compute Engine"), "google");
+    check(!vm::is_virtual_hardware("Amazon EC2", "m5.metal"), "amazon: cloud vendor names don't count");
+    check(!vm::is_virtual_hardware("Google", "Google Compute Engine"), "google: cloud vendor names don't count");
+    check(!vm::is_virtual_hardware("DigitalOcean", "Droplet") && !vm::is_virtual_hardware("Hetzner", "vServer"), "digitalocean/hetzner");
+    check(vm::is_virtual_hardware("Amazon EC2", "KVM"), "amazon with a hypervisor name");
     check(vm::is_virtual_hardware("Xen", "HVM domU"), "xen");
     check(vm::is_virtual_hardware("Parallels International GmbH.", "Parallels ARM Virtual Machine"), "parallels");
-    check(!vm::is_virtual_hardware("LENOVO", "20XW0026GE"), "lenovo");
+    check(!vm::is_virtual_hardware("Contoso", "Virtual Machine"), "virtual machine without microsoft");
+    check(vm::is_virtual_hardware("microsoft corporation", "VIRTUAL MACHINE"), "hyper-v guest case-insensitive");
+    check(!vm::is_virtual_hardware("Xenon Systems", "Kvmax 3") && !vm::is_virtual_hardware("ACME", "QEMUX"), "whole words only");
+    check(vm::is_virtual_hardware("BOCHS", "bochs") && vm::is_virtual_hardware("FreeBSD", "BHYVE"), "bochs/bhyve");
+    check(!vm::is_virtual_hardware("LENOVO", "20XW0026GE") && !vm::is_virtual_hardware("", ""), "lenovo/empty");
     std::string host = "processor\t: 0\nvendor_id\t: GenuineIntel\nflags\t\t: fpu vme de pse tsc msr pae\n";
     std::string guest = "processor\t: 0\nflags\t\t: fpu vme de pse tsc hypervisor lahf_lm\n";
     check(!vm::has_hypervisor_flag(host), "cpuinfo host");
@@ -41,10 +54,16 @@ static void detection() {
     check(vm::is_container(true, ""), "dockerenv");
     check(vm::is_container(false, "12:memory:/docker/3f1a2b\n"), "cgroup docker");
     check(vm::is_container(false, "1:name=systemd:/kubepods/burstable/pod1\n"), "cgroup kubepods");
+    check(vm::is_container(false, "0::/system.slice/containerd.service\n") && vm::is_container(false, "5:cpu:/lxc/web\n"), "cgroup containerd/lxc");
     check(!vm::is_container(false, "0::/init.scope\n"), "cgroup host");
     check(vm::from_linux("QEMU", "Standard PC (i440FX + PIIX, 1996)", host, false, "0::/"), "linux qemu");
-    check(!vm::from_linux("Dell Inc.", "OptiPlex 7090", host, false, "0::/init.scope"), "linux host");
-    check(vm::from_linux("", "", guest, false, ""), "linux hypervisor flag only");
+    check(!vm::from_linux("Dell Inc.", "OptiPlex 7090", host, false, "0::/init.scope", "6.5.0-generic"), "linux host");
+    check(vm::from_linux("", "", guest, false, "", "6.5.0-generic"), "linux hypervisor flag only");
+    std::string wsl = "5.15.153.1-microsoft-standard-WSL2\n";
+    check(vm::is_wsl(wsl) && vm::is_wsl("4.4.0-19041-Microsoft") && !vm::is_wsl("6.5.0-generic"), "wsl osrelease");
+    check(!vm::from_linux("Microsoft Corporation", "Virtual Machine", guest, false, "0::/", wsl), "wsl2: not virtual (hypervisor flag)");
+    check(!vm::from_linux("", "", guest, true, "12:memory:/docker/1", wsl), "wsl2: not virtual (docker)");
+    check(vm::from_linux("Microsoft Corporation", "Virtual Machine", host, false, "0::/", "6.5.0-azure"), "linux hyper-v guest");
     check(vm::from_sysctl("1\n") && !vm::from_sysctl("0\n") && vm::from_sysctl("kern.hv_vmm_present: 1") && !vm::from_sysctl(""), "sysctl");
 }
 
@@ -54,10 +73,31 @@ static void versions() {
     check(compare_versions("v2.1", "2.1.0-beta") == 0, "v2.1 == 2.1.0-beta");
     check(compare_versions("2.0.1", "2.1") < 0, "2.0.1 < 2.1");
     check(is_version("3.4") && !is_version("beta") && !is_version(""), "is_version");
+    check(compare_versions("1.0\n", "\t1.0 ") == 0 && is_version("\n2.0\r\n"), "trims newlines and tabs");
+    check(compare_versions("1.0.2147483647", "1.0.2147483646") > 0 && compare_versions("1.0.2147483648", "1.0") == 0, "int32 edge");
+    check(compare_versions("1.000000000000000000002", "1.2") == 0, "leading zeros");
     check(app_version_allowed("2.0", "2.0.0") && !app_version_allowed("2.0", "2.0.1") && app_version_allowed("2.0", "") && app_version_allowed("", "9.9"),
           "app_version_allowed");
     check(format_time(*parse_time("2026-12-01T10:20:30.456+00:00")) == "2026-12-01T10:20:30Z", "format_time");
     check(format_time(0) == "1970-01-01T00:00:00Z", "format_time epoch");
+}
+
+static void vectors(const std::string& dir) {
+    auto load = [&](const char* name) { std::ifstream f(dir + "/" + name); return json::parse(f); };
+    auto fp = [](const json& j) {
+        return Fingerprint{j["machineId"], j["diskId"], j["hostName"], j["boardId"], j.contains("os") && j["os"].is_string() ? j["os"].get<std::string>() : ""};
+    };
+    for (const auto& c : load("match-strategies.json")["cases"])
+        check(fp(c["registered"]).matches(fp(c["presented"]), c["strategy"].is_string() ? c["strategy"].get<std::string>() : "") == c["matches"].get<bool>(),
+              "match-strategies " + c["name"].get<std::string>());
+    json v = load("versions.json");
+    for (const auto& c : v["isVersion"])
+        check(is_version(c["version"].get<std::string>()) == c["valid"].get<bool>(), "versions isVersion '" + c["version"].get<std::string>() + "'");
+    for (const auto& c : v["compare"]) {
+        int sign = c["sign"].get<int>(), got = compare_versions(c["a"], c["b"]), back = compare_versions(c["b"], c["a"]);
+        check((got > 0) - (got < 0) == sign && (back > 0) - (back < 0) == -sign,
+              "versions compare " + c["a"].get<std::string>() + " vs " + c["b"].get<std::string>());
+    }
 }
 
 static std::string payload_json(const json& extra) {
@@ -94,7 +134,81 @@ static void tokens() {
     check(extra && extra->borrowed_until_ms == parse_time("2026-12-01T08:00:00Z") && extra->max_uses == 10 && extra->uses == 4 && extra->overage,
           "borrowedUntil/maxUses/uses/overage");
     auto trial = parse_payload(payload_json({{"kind", "trial"}, {"trial", true}}));
-    check(trial && trial->is_trial(), "trial");
+    check(trial && trial->is_trial(), "keyless trial");
+    auto keyed = parse_payload(payload_json({{"kind", "trial"}}));
+    check(keyed && !keyed->is_trial() && keyed->kind == "trial", "keyed license of kind trial is not a keyless trial");
+}
+
+// ------------------------------------------------------------------ a test signing key
+
+struct Signer {
+    mbedtls_pk_context pk;
+    mbedtls_entropy_context entropy;
+    mbedtls_ctr_drbg_context drbg;
+    std::string pem;
+
+    Signer() {
+        mbedtls_pk_init(&pk);
+        mbedtls_entropy_init(&entropy);
+        mbedtls_ctr_drbg_init(&drbg);
+        mbedtls_ctr_drbg_seed(&drbg, mbedtls_entropy_func, &entropy, reinterpret_cast<const unsigned char*>("lr-rules"), 8);
+        mbedtls_pk_setup(&pk, mbedtls_pk_info_from_type(MBEDTLS_PK_ECKEY));
+        mbedtls_ecp_gen_key(MBEDTLS_ECP_DP_SECP256R1, mbedtls_pk_ec(pk), mbedtls_ctr_drbg_random, &drbg);
+        unsigned char buf[1024] = {0};
+        mbedtls_pk_write_pubkey_pem(&pk, buf, sizeof(buf));
+        pem = reinterpret_cast<const char*>(buf);
+    }
+    ~Signer() {
+        mbedtls_pk_free(&pk);
+        mbedtls_ctr_drbg_free(&drbg);
+        mbedtls_entropy_free(&entropy);
+    }
+
+    static std::string b64url(const std::string& in) {
+        static const char* chars = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+        std::string out;
+        int val = 0, bits = -6;
+        for (unsigned char c : in) {
+            val = (val << 8) + c;
+            bits += 8;
+            while (bits >= 0) { out.push_back(chars[(val >> bits) & 0x3F]); bits -= 6; }
+        }
+        if (bits > -6) out.push_back(chars[((val << 8) >> (bits + 8)) & 0x3F]);
+        return out;
+    }
+
+    /// DER ECDSA signature → IEEE P1363 r||s (32 + 32 bytes).
+    static std::string p1363(const unsigned char* der, size_t len) {
+        std::string out;
+        size_t i = 2;
+        if (len > 1 && (der[1] & 0x80)) i += der[1] & 0x7F;
+        for (int k = 0; k < 2 && i + 2 <= len; k++) {
+            size_t n = der[i + 1];
+            std::string v(reinterpret_cast<const char*>(der + i + 2), n);
+            while (v.size() > 32 && v[0] == '\0') v.erase(0, 1);
+            out += std::string(32 - v.size(), '\0') + v;
+            i += 2 + n;
+        }
+        return out;
+    }
+
+    std::string sign(const std::string& payload) {
+        std::string body = b64url(payload);
+        unsigned char hash[32], sig[MBEDTLS_PK_SIGNATURE_MAX_SIZE];
+        size_t len = 0;
+        mbedtls_sha256(reinterpret_cast<const unsigned char*>(body.data()), body.size(), hash, 0);
+        mbedtls_pk_sign(&pk, MBEDTLS_MD_SHA256, hash, 32, sig, sizeof(sig), &len, mbedtls_ctr_drbg_random, &drbg);
+        return body + "." + b64url(p1363(sig, len));
+    }
+};
+
+/// A payload valid now (the client uses the real clock).
+static std::string live_payload(json extra) {
+    auto now = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::system_clock::now().time_since_epoch()).count();
+    json base = {{"issuedAt", format_time(now - 60000)}, {"refreshAfter", format_time(now + 86400000LL)},
+                 {"offlineUntil", format_time(now + 30LL * 86400000LL)}};
+    for (auto it = extra.begin(); it != extra.end(); ++it) base[it.key()] = it.value();
+    return payload_json(base);
 }
 
 struct Call {
@@ -106,16 +220,20 @@ static bool is_client_time(const json& v) {
     return v.is_string() && std::regex_match(v.get<std::string>(), std::regex(R"(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z)"));
 }
 
+static bool ends_with(const std::string& s, const std::string& tail) { return s.size() >= tail.size() && s.compare(s.size() - tail.size(), tail.size(), tail) == 0; }
+
 static void client() {
+    Signer signer;
     std::vector<Call> calls;
     std::vector<HttpResponse> replies;
     auto dir = std::filesystem::temp_directory_path() /
                ("licenserail-rules-" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
+    auto token_reply = [&](json extra) { return HttpResponse{200, json{{"token", signer.sign(live_payload(std::move(extra)))}}.dump()}; };
     Options o;
     o.server_url = "https://licensing.test/";
     o.vendor = "ten_x";
     o.product = "app";
-    o.public_key_pem = "-----BEGIN PUBLIC KEY-----\n-----END PUBLIC KEY-----\n";
+    o.public_key_pem = signer.pem;
     o.app_version = "1.2.0";
     o.storage_dir = dir.string();
     o.fingerprint = Fingerprint{"m", "d", "h", "b", "linux"};
@@ -143,29 +261,35 @@ static void client() {
     check(!a.success && a.error_code == "device_banned", "device_banned surfaced");
     check(calls.back().body["virtualMachine"] == true && is_client_time(calls.back().body["clientTime"]), "activate virtualMachine/clientTime");
 
+    // No license / an unverifiable one: refused locally.
+    size_t n = calls.size();
+    check(c.borrow(2).error_code == "no_license" && c.consume().error_code == "no_license" && calls.size() == n, "no license: no_license, no request");
     std::filesystem::create_directories(dir);
     std::ofstream(dir / "license.lic") << "e30.e30";
+    check(c.borrow(2).error_code == "borrow_not_allowed" && calls.size() == n, "unverifiable token: borrow refused locally");
+
+    // Use counting (floating license).
+    replies.push_back(token_reply({{"floating", true}}));
+    check(c.activate("LR-TEST").success, "floating activated");
     replies.push_back({200, R"({"uses":3,"maxUses":10})"});
     auto u = c.consume(3);
     check(u.success && u.uses == 3 && u.max_uses == 10, "consume result");
-    check(calls.back().url.find("/api/client/v2/use") != std::string::npos && calls.back().body["count"] == 3 && calls.back().body["token"] == "e30.e30",
-          "use body");
+    check(ends_with(calls.back().url, "/api/client/v2/use") && calls.back().body["count"] == 3 && calls.back().body["token"].is_string(), "use body");
     replies.push_back({403, R"({"code":"use_limit_reached","message":"All uses of this license are used up."})"});
     auto full = c.consume();
-    check(!full.success && full.error_code == "use_limit_reached" && calls.back().body["count"] == 1, "use_limit_reached surfaced");
+    check(!full.success && full.error_code == "use_limit_reached" && calls.back().body["count"] == 1 && c.evaluate_local().license, "use_limit_reached keeps the license");
 
     replies.push_back({400, R"({"code":"borrow_not_allowed","message":"Up to 4 hours."})"});
     auto b = c.borrow(8);
     const json& bb = calls.back().body;
     check(!b.success && b.error_code == "borrow_not_allowed", "borrow_not_allowed surfaced");
-    check(calls.back().url.find("/api/client/v2/floating/borrow") != std::string::npos && bb["hours"] == 8 && bb["appVersion"] == "1.2.0" &&
-              is_client_time(bb["clientTime"]),
+    check(ends_with(calls.back().url, "/api/client/v2/floating/borrow") && bb["hours"] == 8 && bb["appVersion"] == "1.2.0" && is_client_time(bb["clientTime"]),
           "borrow body");
     check(std::filesystem::exists(dir / "license.lic"), "borrow refusal keeps the license");
 
     replies.push_back({403, R"({"code":"clock_offset","message":"Wrong clock."})"});
     c.refresh();
-    check(calls.back().url.find("/api/client/v2/refresh") != std::string::npos && is_client_time(calls.back().body["clientTime"]), "refresh clientTime");
+    check(ends_with(calls.back().url, "/api/client/v2/floating/heartbeat") && is_client_time(calls.back().body["clientTime"]), "heartbeat clientTime");
     check(c.last_error_code() == "clock_offset" && std::filesystem::exists(dir / "license.lic"), "clock_offset keeps the license");
 
     Options off = o;
@@ -176,15 +300,65 @@ static void client() {
     auto locked = d.activate("LR-TEST");
     check(locked.error_code == "license_locked" && !calls.back().body.contains("virtualMachine") && !d.virtual_machine(), "detection off");
 
+    // A keyed license of kind "trial" (no trial flag) is an ordinary license: it refreshes and deactivates on the server.
+    std::error_code ec;
+    std::filesystem::remove_all(dir, ec);
+    Options ko = off;
+    ko.refresh_on_startup = true;
+    Client k(ko);
+    replies.push_back(token_reply({{"kind", "trial"}}));
+    check(k.activate("LR-TRIAL").success && k.license() && !k.license()->is_trial(), "keyed trial: activated, not a keyless trial");
+    replies.push_back(token_reply({{"kind", "trial"}}));
+    n = calls.size();
+    check(k.check().valid() && calls.size() == n + 1 && ends_with(calls.back().url, "/api/client/v2/refresh"), "keyed trial: check() refreshes");
+    replies.push_back({403, R"({"code":"license_suspended","message":"Suspended."})"});
+    k.refresh();
+    check(!std::filesystem::exists(dir / "license.lic") && k.last_error_code() == "license_suspended", "keyed trial: refresh picks up a suspension");
+    replies.push_back(token_reply({{"kind", "trial"}}));
+    k.activate("LR-TRIAL");
+    replies.push_back({204, ""});
+    n = calls.size();
+    check(k.deactivate().success && calls.size() == n + 1 && ends_with(calls.back().url, "/api/client/v2/deactivate") &&
+              !std::filesystem::exists(dir / "license.lic"),
+          "keyed trial: deactivate frees the seat on the server");
+    // A keyless trial (trial: true) is removed locally only and never refreshed.
+    replies.push_back(token_reply({{"kind", "trial"}, {"trial", true}}));
+    k.activate("LR-TRIAL");
+    n = calls.size();
+    check(k.check().valid() && calls.size() == n, "keyless trial: check() never refreshes");
+    check(k.deactivate().success && calls.size() == n && !std::filesystem::exists(dir / "license.lic"), "keyless trial: deactivate is local");
+    std::filesystem::remove_all(dir, ec);
+}
+
+/// The C ABI sets licenserail_last_error_code on check and refresh refusals too (no server here: the transport is the default).
+static void c_api() {
+    auto dir = std::filesystem::temp_directory_path() /
+               ("licenserail-capi-" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
+    Signer signer;
+    licenserail_client* c = licenserail_create("http://127.0.0.1:9", "ten_x", "app", signer.pem.c_str(), "1.0", dir.string().c_str());
+    check(c != nullptr, "c api create");
+    licenserail_set_virtual_machine(c, -1);
+    check(licenserail_refresh(c) == 0 && std::string(licenserail_last_error_code(c)) == "no_license", "c api refresh without a license: no_license");
+    check(licenserail_check(c) == LICENSERAIL_MISSING && std::string(licenserail_last_error_code(c)).empty(), "c api check missing: no refresh, no code");
+    std::filesystem::create_directories(dir);
+    std::ofstream(dir / "license.lic") << "e30.e30";
+    // Nothing listens on port 9 (and without libcurl there is no transport): the refresh fails with "network".
+    check(licenserail_refresh(c) == 0 && std::string(licenserail_last_error_code(c)) == "network", "c api refresh offline: network");
+    // check() replaces the stale code with its own result (no refresh for an invalid signature: "").
+    check(licenserail_check(c) == LICENSERAIL_INVALID_SIGNATURE && std::string(licenserail_last_error_code(c)).empty(), "c api check sets the error code");
+    licenserail_destroy(c);
     std::error_code ec;
     std::filesystem::remove_all(dir, ec);
 }
 
-int main() {
+int main(int argc, char** argv) {
+    std::string dir = argc > 1 ? argv[1] : "../test-vectors";
     detection();
     versions();
+    vectors(dir);
     tokens();
     client();
+    c_api();
     std::cout << (failures == 0 ? "All " + std::to_string(checks) + " rule checks passed.\n"
                                 : std::to_string(failures) + " of " + std::to_string(checks) + " rule check(s) failed.\n");
     return failures == 0 ? 0 : 1;

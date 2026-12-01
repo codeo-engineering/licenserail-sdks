@@ -4,44 +4,85 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.List;
 import java.util.Locale;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.TimeUnit;
+import java.util.regex.Pattern;
 
 /**
- * Best-effort virtual machine and container detection (no admin rights): Windows Win32_ComputerSystem manufacturer/model,
- * Linux DMI vendor/product, the cpuinfo hypervisor flag and container markers, macOS kern.hv_vmm_present. The result is sent
- * as {@code virtualMachine} with activations and trials; vendors can refuse those on virtual machines.
+ * Best-effort virtual machine and container detection (no admin rights), the same rules in every LicenseRail SDK
+ * (docs/saas/license-rules.md, "Virtual machine detection"): Windows Win32_ComputerSystem manufacturer/model, Linux DMI vendor/product,
+ * the cpuinfo hypervisor flag and container markers (WSL is not virtual), macOS kern.hv_vmm_present. The result is sent as
+ * {@code virtualMachine} with activations and trials; vendors can refuse those on virtual machines. A false positive refuses a paying
+ * customer, so only hypervisor names count (cloud vendor names don't: they also sell bare metal).
  */
 public final class VirtualMachines {
     private VirtualMachines() {}
 
-    private static final List<String> VENDORS = List.of("vmware", "virtualbox", "innotek", "qemu", "kvm", "xen", "parallels", "bochs", "bhyve",
-        "amazon ec2", "google compute engine", "openstack", "hvm domu");
-    private static final List<String> CONTAINERS = List.of("docker", "kubepods", "containerd", "lxc", "libpod");
+    /** Hypervisor names, case-insensitive whole words. */
+    private static final Pattern HYPERVISOR = Pattern.compile("\\b(?:VMware|VirtualBox|innotek|QEMU|KVM|Xen|HVM domU|Parallels|Bochs|bhyve)\\b",
+        Pattern.CASE_INSENSITIVE);
+    private static final Pattern MICROSOFT = Pattern.compile("\\bMicrosoft Corporation\\b", Pattern.CASE_INSENSITIVE);
+    private static final Pattern VIRTUAL_MACHINE = Pattern.compile("\\bVirtual Machine\\b", Pattern.CASE_INSENSITIVE);
+    private static final List<String> CONTAINERS = List.of("docker", "kubepods", "containerd", "lxc");
 
-    /** Detects on this computer; false when nothing points to a virtual machine (or nothing can be read). */
-    public static boolean detect() {
+    private static volatile CompletableFuture<Boolean> probe;
+
+    /**
+     * Starts the probe on a background thread (once per process); {@link #detect()} then only waits for it. Called by
+     * {@code LicenseClient} when detection is on, so activations don't wait for PowerShell.
+     */
+    public static CompletableFuture<Boolean> start() {
+        CompletableFuture<Boolean> p = probe;
+        if (p == null) {
+            synchronized (VirtualMachines.class) {
+                if (probe == null) probe = CompletableFuture.supplyAsync(VirtualMachines::detectNow, r -> {
+                    Thread t = new Thread(r, "licenserail-vm-probe");
+                    t.setDaemon(true);
+                    t.start();
+                });
+                p = probe;
+            }
+        }
+        return p;
+    }
+
+    /**
+     * Whether this process runs in a virtual machine or a container (detected once per process, at most about 5 seconds); null when
+     * it can't be told (an error or a timeout), so nothing is sent.
+     */
+    public static Boolean detect() {
+        try { return start().get(6, TimeUnit.SECONDS); } catch (Exception e) { return null; }
+    }
+
+    private static Boolean detectNow() {
         String os = System.getProperty("os.name", "").toLowerCase(Locale.ROOT);
         try {
             if (os.contains("win")) {
-                String out = Fingerprints.run("powershell", "-NoProfile", "-Command",
+                // Java starts child processes with CREATE_NO_WINDOW, so no console flashes; Fingerprints.run kills it after 5 seconds.
+                String out = Fingerprints.run("powershell", "-NoProfile", "-NonInteractive", "-Command",
                     "$c = Get-CimInstance Win32_ComputerSystem; $c.Manufacturer; $c.Model");
-                return fromWindows(out);
+                return out == null ? null : fromWindows(out);
             }
-            if (os.contains("mac")) return fromSysctl(Fingerprints.run("sysctl", "-n", "kern.hv_vmm_present"));
+            if (os.contains("mac")) {
+                String out = Fingerprints.run("sysctl", "-n", "kern.hv_vmm_present");
+                return out == null ? null : fromSysctl(out);
+            }
             return fromLinux(file("/sys/class/dmi/id/sys_vendor"), file("/sys/class/dmi/id/product_name"), file("/proc/cpuinfo"),
-                Files.exists(Path.of("/.dockerenv")) || Files.exists(Path.of("/run/.containerenv")), file("/proc/1/cgroup"));
+                Files.exists(Path.of("/.dockerenv")) || Files.exists(Path.of("/run/.containerenv")), file("/proc/1/cgroup"),
+                file("/proc/sys/kernel/osrelease"));
         } catch (RuntimeException e) {
-            return false;
+            return null;
         }
     }
 
-    /** Hardware vendor and model strings (SMBIOS) that name a hypervisor or a cloud VM. */
+    /**
+     * Hardware manufacturer and model strings (Windows Win32_ComputerSystem; Linux sys_vendor and product_name) that name a hypervisor,
+     * or a Hyper-V guest ("Virtual Machine" by "Microsoft Corporation"; a Windows host with Hyper-V or VBS reports its own hardware).
+     */
     public static boolean isVirtualHardware(String manufacturer, String model) {
-        String m = manufacturer == null ? "" : manufacturer.toLowerCase(Locale.ROOT);
-        String p = model == null ? "" : model.toLowerCase(Locale.ROOT);
-        if (m.contains("microsoft") && p.contains("virtual machine")) return true;  // Hyper-V, Azure
-        String both = m + " " + p;
-        for (String v : VENDORS) if (both.contains(v)) return true;
-        return false;
+        String m = manufacturer == null ? "" : manufacturer.strip(), p = model == null ? "" : model.strip();
+        if (MICROSOFT.matcher(m).find() && VIRTUAL_MACHINE.matcher(p).find()) return true;
+        return HYPERVISOR.matcher(m).find() || HYPERVISOR.matcher(p).find();
     }
 
     /** PowerShell output: Manufacturer on the first line, Model on the second. */
@@ -55,12 +96,13 @@ public final class VirtualMachines {
     public static boolean hasHypervisorFlag(String cpuinfo) {
         if (cpuinfo == null) return false;
         for (String line : cpuinfo.split("\\R"))
-            if (line.toLowerCase(Locale.ROOT).startsWith("flags") && (" " + line.substring(line.indexOf(':') + 1).toLowerCase(Locale.ROOT) + " ").contains(" hypervisor "))
+            if (line.toLowerCase(Locale.ROOT).startsWith("flags") && line.indexOf(':') >= 0
+                && (" " + line.substring(line.indexOf(':') + 1).toLowerCase(Locale.ROOT).replace('\t', ' ') + " ").contains(" hypervisor "))
                 return true;
         return false;
     }
 
-    /** /.dockerenv or /run/.containerenv, or a container runtime in /proc/1/cgroup. */
+    /** /.dockerenv or /run/.containerenv, or docker, kubepods, containerd or lxc in /proc/1/cgroup. */
     public static boolean isContainer(boolean markerFile, String cgroup) {
         if (markerFile) return true;
         String c = cgroup == null ? "" : cgroup.toLowerCase(Locale.ROOT);
@@ -68,7 +110,20 @@ public final class VirtualMachines {
         return false;
     }
 
+    /** /proc/sys/kernel/osrelease of WSL (contains "microsoft" or "WSL"): Windows' own Linux, not a virtual machine. */
+    public static boolean isWsl(String osrelease) {
+        if (osrelease == null) return false;
+        String r = osrelease.toLowerCase(Locale.ROOT);
+        return r.contains("microsoft") || r.contains("wsl");
+    }
+
     public static boolean fromLinux(String sysVendor, String productName, String cpuinfo, boolean containerMarker, String cgroup) {
+        return fromLinux(sysVendor, productName, cpuinfo, containerMarker, cgroup, null);
+    }
+
+    /** Linux: false under WSL; otherwise a hypervisor name in DMI, the hypervisor CPU flag, or a container. */
+    public static boolean fromLinux(String sysVendor, String productName, String cpuinfo, boolean containerMarker, String cgroup, String osrelease) {
+        if (isWsl(osrelease)) return false;
         return isVirtualHardware(sysVendor, productName) || hasHypervisorFlag(cpuinfo) || isContainer(containerMarker, cgroup);
     }
 

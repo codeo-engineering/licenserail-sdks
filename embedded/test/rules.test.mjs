@@ -4,7 +4,7 @@ import { readFileSync } from 'node:fs'
 import { test } from 'node:test'
 import {
   appVersionAllowed, compareVersions, createLicenseClient, evaluate, fingerprintMatches, installationFingerprint, refreshRequest, summarize, trialRequest,
-  activateRequest,
+  activateRequest, borrowRequest, consumeRequest, deactivateRequest, isVersion, readUseResponse,
 } from '../dist/esm/index.js'
 
 // License rules (license-rules.md) where the embedded core evaluates tokens and builds requests.
@@ -41,6 +41,12 @@ test("the token's matching: computers follow it, installations always match exac
   assert.equal(evaluate(base({ matching: 'loose' }), 'yt-app', other, t0, t0), 'WrongMachine')
 })
 
+test('versions (shared vectors)', () => {
+  const v = load('versions.json')
+  for (const c of v.isVersion) assert.equal(isVersion(c.version), c.valid, `isVersion ${JSON.stringify(c.version)}`)
+  for (const c of v.compare) assert.equal(Math.sign(compareVersions(c.a, c.b)), c.sign, `compare ${c.a} ${c.b}`)
+})
+
 test('versions and maxAppVersion', () => {
   assert.equal(compareVersions('1.10.2', '1.9'), 1)
   assert.equal(compareVersions('2.0', '2.0.0'), 0)
@@ -75,6 +81,88 @@ test('requests carry clientTime: given, now by default, left out with null', () 
   assert.equal(JSON.parse(trialRequest({ ...common, keyId: 'k', clientTime: '2026-12-01T10:00:00.000Z' }).body).clientTime, '2026-12-01T10:00:00.000Z')
   assert.equal('clientTime' in JSON.parse(activateRequest({ ...common, clientTime: null }).body), false)
   assert.ok(JSON.parse(trialRequest({ ...common, keyId: 'k' }).body).clientTime)
+  // invalid input is left out instead of throwing
+  assert.equal('clientTime' in JSON.parse(activateRequest({ ...common, clientTime: new Date('nope') }).body), false)
+  assert.equal('clientTime' in JSON.parse(refreshRequest({ ...common, token: 't', clientTime: 'yesterday-ish' }).body), false)
+  assert.equal('clientTime' in JSON.parse(borrowRequest({ ...common, token: 't', hours: 2, clientTime: new Date(NaN) }).body), false)
+})
+
+test('borrow and consume request builders', () => {
+  const common = { apiUrl: 'https://api.example/', product: 'p', fingerprint: fp }
+  const b = borrowRequest({ ...common, token: 'tok', hours: 24, appVersion: '1.2', clientTime: t0 })
+  assert.equal(b.url, 'https://api.example/api/client/v2/floating/borrow')
+  assert.equal(b.method, 'POST')
+  assert.ok(b.headers['LicenseRail-Installation'])
+  assert.deepEqual(JSON.parse(b.body), { token: 'tok', fingerprint: fp, hours: 24, clientTime: t0.toISOString(), appVersion: '1.2' })
+  const c = consumeRequest({ ...common, token: 'tok', count: 3 })
+  assert.equal(c.url, 'https://api.example/api/client/v2/use')
+  assert.deepEqual(JSON.parse(c.body), { token: 'tok', fingerprint: fp, count: 3 })
+  assert.equal(deactivateRequest({ ...common, token: 'tok', floating: true }).url, 'https://api.example/api/client/v2/floating/release')
+  assert.deepEqual(readUseResponse(200, '{"uses":3,"maxUses":10}'), { ok: true, uses: 3, maxUses: 10 })
+  const limit = readUseResponse(403, '{"code":"use_limit_reached","message":"Used up."}')
+  assert.deepEqual([limit.ok, limit.code, limit.revokesLocalLicense], [false, 'use_limit_reached', false])
+  assert.equal(readUseResponse(403, '{"code":"license_revoked","message":"x"}').revokesLocalLicense, true)
+  assert.equal(readUseResponse(200, '<html>portal</html>').ok, false)
+})
+
+function harness(replies, over = {}) {
+  const m = new Map()
+  const storage = { get: (k) => m.get(k) ?? null, set: (k, v) => void m.set(k, v), remove: (k) => void m.delete(k) }
+  const sent = []
+  const client = createLicenseClient({
+    apiUrl: 'x', publicKeyPem: pem, product: 'yt-app', fingerprint: fp, storage, now: () => t0, appVersion: '2.0.0',
+    transport: async (r) => { sent.push({ url: r.url, body: JSON.parse(r.body) }); return replies.shift() }, ...over,
+  })
+  return { client, sent, m }
+}
+const ok = (p) => ({ status: 200, body: JSON.stringify({ token: token(p) }) })
+
+test('client: consume and borrow', async () => {
+  const h = harness([ok(base({ maxUses: 10 })), { status: 200, body: '{"uses":3,"maxUses":10}' },
+    { status: 403, body: '{"code":"use_limit_reached","message":"Used up."}' }, { status: 403, body: '{"code":"license_revoked","message":"Revoked."}' }])
+  assert.deepEqual(await h.client.consume(), { ok: false, code: 'no_license', message: 'There is no license on this device.' })
+  assert.equal((await h.client.borrow(4)).code, 'no_license')
+  await h.client.activate('KEY')
+  assert.equal((await h.client.consume(0)).code, 'bad_request')
+  assert.equal((await h.client.consume(1.5)).code, 'bad_request')
+  assert.equal((await h.client.borrow(4)).code, 'borrow_not_allowed')   // not floating
+  assert.equal(h.sent.length, 1)                                         // none of these were sent
+  assert.deepEqual(await h.client.consume(3), { ok: true, uses: 3, maxUses: 10 })
+  assert.deepEqual(h.sent[1].body.count, 3)
+  assert.equal((await h.client.consume()).code, 'use_limit_reached')
+  assert.equal((await h.client.state()).status, 'Valid')                // kept
+  assert.equal((await h.client.consume()).code, 'license_revoked')
+  assert.equal((await h.client.state()).status, 'Missing')              // removed
+
+  const lease = base({ floating: true })
+  const f = harness([ok(lease), { status: 400, body: '{"code":"borrow_not_allowed","message":"Up to 24 hours."}' },
+    ok({ ...lease, borrowedUntil: at(24).toISOString(), offlineUntil: at(24).toISOString() }), { status: 204, body: '' }])
+  await f.client.activate('KEY', true)
+  assert.equal((await f.client.borrow(0)).code, 'bad_request')
+  const refused = await f.client.borrow(48)
+  assert.equal(refused.code, 'borrow_not_allowed')
+  assert.equal(refused.state.status, 'Valid')                           // the lease stays
+  const borrowed = await f.client.borrow(24)
+  assert.equal(borrowed.ok, true)
+  assert.deepEqual(borrowed.state.summary.borrowedUntil, at(24))
+  assert.equal(f.sent[2].url, 'x/api/client/v2/floating/borrow')
+  assert.equal(f.sent[2].body.hours, 24)
+  assert.equal(f.sent[2].body.clientTime, t0.toISOString())
+  const { returnBorrow } = f.client                                     // works detached too
+  assert.equal((await returnBorrow()).ok, true)
+  assert.equal(f.sent[3].url, 'x/api/client/v2/floating/release')
+  assert.equal((await f.client.state()).status, 'Missing')
+})
+
+test('client: a keyed license of kind trial is an ordinary license', async () => {
+  const keyed = base({ kind: 'trial', expiresAt: at(30 * 24).toISOString() })   // no trial: true
+  assert.equal(summarize(keyed).isTrial, false)
+  const h = harness([ok(keyed), ok(keyed), { status: 204, body: '' }], { now: () => at(48) })
+  await h.client.activate('KEY')
+  await h.client.refresh()
+  assert.equal(h.sent[1].url, 'x/api/client/v2/refresh')
+  await h.client.deactivate()
+  assert.equal(h.sent[2].url, 'x/api/client/v2/deactivate')
 })
 
 test('client: sends its clock and checks maxAppVersion against appVersion', async () => {

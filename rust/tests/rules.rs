@@ -1,7 +1,9 @@
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine;
 use chrono::{DateTime, Duration, SecondsFormat, Utc};
-use licenserail::virtualization::{cgroup_is_container, cpuinfo_has_hypervisor, is_vm_vendor, parse_windows_system, sysctl_is_vm};
+use licenserail::virtualization::{
+    cgroup_is_container, cpuinfo_has_hypervisor, is_vm_vendor, is_wsl, linux_is_virtual, parse_windows_system, sysctl_is_vm,
+};
 use licenserail::{compare_versions, evaluate, evaluate_app, is_version, Fingerprint, LicenseClient, Options, Payload, Status, ERROR_MESSAGES};
 use p256::ecdsa::signature::Signer;
 use p256::ecdsa::{Signature, SigningKey};
@@ -62,12 +64,29 @@ fn detection_parsing() {
         ("Xen", "HVM domU"),
         ("Parallels Software International Inc.", "Parallels Virtual Platform"),
         ("Microsoft Corporation", "Virtual Machine"),
-        ("Amazon EC2", "t3.micro"),
-        ("Google", "Google Compute Engine"),
+        ("QEMU", "KVM Virtual Machine"),
+        ("BHYVE", "BHYVE"),
+        ("Bochs", "Bochs"),
+        ("vmware, inc.", "vmware7,1"),
     ] {
         assert!(is_vm_vendor(maker, model), "{maker} {model}");
     }
-    for (maker, model) in [("Dell Inc.", "XPS 15 9530"), ("Microsoft Corporation", "Surface Laptop 5"), ("LENOVO", "20XW"), ("", "")] {
+    for (maker, model) in [
+        ("Dell Inc.", "XPS 15 9530"),
+        ("Microsoft Corporation", "Surface Laptop 5"),
+        ("LENOVO", "20XW"),
+        ("", ""),
+        // Hyper-V / VBS hosts report their real hardware; cloud vendors also sell bare metal
+        ("Microsoft Corporation", "Surface Pro 9"),
+        ("ASUSTeK COMPUTER INC.", "ROG Strix"),
+        ("Amazon EC2", "m5.metal"),
+        ("Google", "Google Compute Engine"),
+        ("DigitalOcean", "Droplet"),
+        ("Hetzner", "AX41"),
+        ("Contoso", "Virtual Machine"),
+        ("Xenon Systems", "Kvmark 3"),
+        ("Fooqemu", "parallelsx"),
+    ] {
         assert!(!is_vm_vendor(maker, model), "{maker} {model}");
     }
     assert_eq!(parse_windows_system("\r\nMicrosoft Corporation|Virtual Machine\r\n"), ("Microsoft Corporation".to_string(), "Virtual Machine".to_string()));
@@ -76,9 +95,29 @@ fn detection_parsing() {
     assert!(cgroup_is_container("12:pids:/docker/3f2a\n"));
     assert!(cgroup_is_container("0::/kubepods/pod1"));
     assert!(!cgroup_is_container("0::/init.scope\n"));
+    assert!(cgroup_is_container("0::/system.slice/containerd.service"));
+    assert!(cgroup_is_container("0::/lxc.payload.c1"));
     assert!(sysctl_is_vm("1\n"));
     assert!(!sysctl_is_vm("0\n"));
     assert!(!sysctl_is_vm(""));
+}
+
+#[test]
+fn detection_linux_and_wsl() {
+    assert!(is_wsl("5.15.153.1-microsoft-standard-WSL2\n"));
+    assert!(is_wsl("4.4.0-19041-Microsoft"));
+    assert!(!is_wsl("6.8.0-45-generic"));
+    assert!(!is_wsl(""));
+    let wsl_cpu = "flags\t\t: fpu vme hypervisor\n";
+    let generic = "6.8.0-45-generic";
+    // WSL2 sets the hypervisor flag (and Docker in WSL a container marker), but it is not reported as virtual
+    assert!(!linux_is_virtual("5.15.153.1-microsoft-standard-WSL2", true, "0::/docker/1", "", "", wsl_cpu));
+    assert!(linux_is_virtual(generic, false, "0::/init.scope", "QEMU", "Standard PC", ""));
+    assert!(linux_is_virtual(generic, false, "0::/", "", "", wsl_cpu));
+    assert!(linux_is_virtual(generic, true, "0::/", "", "", ""));
+    assert!(linux_is_virtual(generic, false, "0::/kubepods/besteffort/pod1", "", "", ""));
+    assert!(!linux_is_virtual(generic, false, "0::/init.scope", "Dell Inc.", "PowerEdge R650", "flags\t: fpu vme\n"));
+    assert!(!linux_is_virtual("", false, "", "Amazon EC2", "m5.metal", ""));
 }
 
 #[test]
@@ -118,6 +157,7 @@ fn evaluate_rules() {
 
     let p = payload(now, json!({ "borrowedUntil": end, "maxUses": 10, "uses": 4, "overage": true, "kind": "trial", "trial": true }));
     assert!(p.is_borrowed() && p.has_overage() && p.is_trial());
+    assert!(!payload(now, json!({ "kind": "trial" })).is_trial(), "a keyed license of kind trial is an ordinary license");
     assert_eq!((p.max_uses, p.uses), (Some(10), Some(4)));
 }
 
@@ -300,14 +340,14 @@ fn start_trial() {
 fn refresh_borrow_and_use() {
     let now = Utc::now();
     let server = MockServer::start();
-    let token = sign(&payload_json(now, json!({})));
+    let token = sign(&payload_json(now, json!({ "floating": true })));
     server.respond("/api/client/v2/activate", 200, json!({ "token": token }));
     let mut c = client(&server, "borrow", |_| {});
     assert!(c.activate("K-1", None).success);
 
-    server.respond("/api/client/v2/refresh", 403, json!({ "code": "clock_offset", "message": "Wrong clock." }));
+    server.respond("/api/client/v2/floating/heartbeat", 403, json!({ "code": "clock_offset", "message": "Wrong clock." }));
     c.refresh(None).unwrap();
-    let b = server.last("/api/client/v2/refresh");
+    let b = server.last("/api/client/v2/floating/heartbeat");
     assert_client_time(&b["clientTime"]);
     assert_eq!(b["appVersion"], json!("1.2.0"));
     assert!(c.license().is_some(), "clock_offset keeps the license");
@@ -341,6 +381,59 @@ fn refresh_borrow_and_use() {
     let r = c.borrow(8);
     assert_eq!(r.error_code.as_deref(), Some("borrow_not_allowed"));
     assert_eq!(r.message, message("borrow_not_allowed"));
+}
+
+#[test]
+fn local_refusals() {
+    let now = Utc::now();
+    let server = MockServer::start();
+    let mut c = client(&server, "local", |_| {});
+    assert_eq!(c.borrow(8).error_code.as_deref(), Some("no_license"));
+    assert_eq!(c.consume(1).error_code.as_deref(), Some("no_license"));
+    server.respond("/api/client/v2/activate", 200, json!({ "token": sign(&payload_json(now, json!({}))) }));
+    assert!(c.activate("K-1", None).success);
+    assert_eq!(c.borrow(8).error_code.as_deref(), Some("borrow_not_allowed"), "not floating");
+
+    let server2 = MockServer::start();
+    server2.respond("/api/client/v2/activate", 200, json!({ "token": sign(&payload_json(now, json!({ "floating": true }))) }));
+    let mut c2 = client(&server2, "local-floating", |_| {});
+    assert!(c2.activate("K-1", None).success);
+    assert_eq!(c2.borrow(0).error_code.as_deref(), Some("bad_request"));
+    assert_eq!(c2.consume(0).error_code.as_deref(), Some("bad_request"));
+    assert_eq!((server.count(), server2.count()), (1, 1), "local refusals send no request");
+
+    server2.respond("/api/client/v2/floating/borrow", 403, json!({ "code": "borrow_not_allowed" }));
+    assert_eq!(c2.borrow(500).error_code.as_deref(), Some("borrow_not_allowed"), "the server enforces the maximum");
+    assert!(c2.license().is_some(), "not a revoking code");
+    server2.respond("/api/client/v2/use", 403, json!({ "code": "license_revoked", "message": "Revoked." }));
+    assert_eq!(c2.consume(1).error_code.as_deref(), Some("license_revoked"));
+    assert!(c2.license().is_none(), "a revoking code removes the license");
+}
+
+#[test]
+fn trial_refresh_is_local_and_keyed_trial_is_ordinary() {
+    let now = Utc::now();
+    let server = MockServer::start();
+    let trial = payload_json(now, json!({ "kind": "trial", "trial": true, "licenseKey": "" }));
+    server.respond("/api/client/v2/trial", 200, json!({ "token": sign(&trial) }));
+    let mut c = client(&server, "trial-refresh", |_| {});
+    assert!(c.start_trial(None).success);
+    c.refresh(None).unwrap();
+    assert_eq!(server.count(), 1, "a keyless trial is never sent to /refresh");
+    assert!(c.license().is_some());
+
+    let server = MockServer::start();
+    let keyed = sign(&payload_json(now, json!({ "kind": "trial" })));
+    server.respond("/api/client/v2/activate", 200, json!({ "token": keyed }));
+    server.respond("/api/client/v2/refresh", 200, json!({ "token": keyed }));
+    server.respond("/api/client/v2/deactivate", 200, json!({}));
+    let mut c = client(&server, "keyed-trial", |_| {});
+    assert!(c.activate("K-1", None).success);
+    c.refresh(None).unwrap();
+    assert!(c.deactivate().success);
+    assert_eq!(server.count(), 3, "a keyed trial license refreshes and deactivates on the server");
+    server.last("/api/client/v2/refresh");
+    server.last("/api/client/v2/deactivate");
 }
 
 #[test]

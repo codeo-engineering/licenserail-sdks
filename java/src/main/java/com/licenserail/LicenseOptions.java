@@ -9,6 +9,12 @@ public record LicenseOptions(String serverUrl, String vendor, String product, St
                              Duration timeout, String machineName, Supplier<Licensing.Fingerprint> fingerprint, String keyId, Boolean virtualMachine,
                              boolean detectVirtualMachine) {
 
+    /** The constructor of version 0.1.3 (before keyId and virtual machines): no keyId, virtual machines detected. */
+    public LicenseOptions(String serverUrl, String vendor, String product, String publicKeyPem, String appVersion, Path storageDir, boolean refreshOnStartup,
+                          Duration timeout, String machineName, Supplier<Licensing.Fingerprint> fingerprint) {
+        this(serverUrl, vendor, product, publicKeyPem, appVersion, storageDir, refreshOnStartup, timeout, machineName, fingerprint, null, null, true);
+    }
+
     public static Builder builder() { return new Builder(); }
 
     public static final class Builder {

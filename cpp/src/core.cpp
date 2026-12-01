@@ -61,17 +61,36 @@ bool Fingerprint::matches(const Fingerprint& p, const std::string& strategy) con
     return available(board_id) ? same(board_id, p.board_id) && n >= 1 : n >= 2;
 }
 
+static const char* kSpace = " \t\r\n\v\f";
+static bool ascii_digit(char c) { return c >= '0' && c <= '9'; }
+
+static std::string trim_space(std::string s) {
+    s.erase(0, s.find_first_not_of(kSpace));
+    auto last = s.find_last_not_of(kSpace);
+    s.erase(last == std::string::npos ? 0 : last + 1);
+    return s;
+}
+
+/// A digit run as the server's int.TryParse reads it: above 2147483647 it doesn't fit and counts as 0 (versions.json).
+static int version_part(const std::string& digits) {
+    size_t i = digits.find_first_not_of('0');
+    if (i == std::string::npos) return 0;
+    std::string d = digits.substr(i);
+    if (d.size() > 10) return 0;
+    long long v = std::stoll(d);
+    return v > 2147483647LL ? 0 : static_cast<int>(v);
+}
+
 static std::vector<int> version_parts(const std::string& v) {
-    std::string t = v;
-    t.erase(0, t.find_first_not_of(" \t\r\n"));
+    std::string t = trim_space(v);
     t.erase(0, t.find_first_not_of("vV"));
     size_t end = 0;
-    while (end < t.size() && (std::isdigit(static_cast<unsigned char>(t[end])) || t[end] == '.')) end++;
+    while (end < t.size() && (ascii_digit(t[end]) || t[end] == '.')) end++;
     std::vector<int> parts;
     std::string cur;
     for (size_t i = 0; i <= end; i++) {
         if (i == end || t[i] == '.') {
-            if (!cur.empty()) parts.push_back(cur.size() > 9 ? 0 : std::stoi(cur));
+            if (!cur.empty()) parts.push_back(version_part(cur));
             cur.clear();
         } else {
             cur += t[i];
@@ -90,8 +109,8 @@ int compare_versions(const std::string& a, const std::string& b) {
 }
 
 bool is_version(const std::string& v) {
-    auto first = v.find_first_not_of(" \t\r\n");
-    return !v.empty() && v.size() <= 50 && first != std::string::npos && std::isdigit(static_cast<unsigned char>(v[first])) && !version_parts(v).empty();
+    std::string t = trim_space(v);
+    return !t.empty() && t.size() <= 50 && ascii_digit(t[0]);
 }
 
 bool app_version_allowed(const std::string& max_version, const std::string& app_version) {
@@ -102,13 +121,24 @@ static bool contains(const std::string& haystack, const char* needle) { return h
 
 namespace vm {
 
+static bool word_char(char c) { return std::isalnum(static_cast<unsigned char>(c)) || c == '_'; }
+
+/// Case-insensitive whole-word search (ASCII), like the regex word in the other SDKs.
+static bool has_word(const std::string& text, const char* word) {
+    std::string t = lower(text), w = lower(word);
+    for (size_t at = t.find(w); at != std::string::npos; at = t.find(w, at + 1)) {
+        bool left = at == 0 || !word_char(t[at - 1]), right = at + w.size() >= t.size() || !word_char(t[at + w.size()]);
+        if (left && right) return true;
+    }
+    return false;
+}
+
 bool is_virtual_hardware(const std::string& manufacturer, const std::string& model) {
-    std::string m = lower(manufacturer), p = lower(model);
-    if (contains(m, "microsoft") && contains(p, "virtual machine")) return true;  // Hyper-V, Azure
-    std::string both = m + " " + p;
-    for (const char* v : {"vmware", "virtualbox", "innotek", "qemu", "kvm", "xen", "parallels", "bochs", "bhyve", "amazon ec2", "google compute engine",
-                          "openstack", "hvm domu"})
-        if (contains(both, v)) return true;
+    // Hyper-V guest; a Windows host with Hyper-V or VBS reports its own hardware.
+    if (has_word(manufacturer, "Microsoft Corporation") && has_word(model, "Virtual Machine")) return true;
+    // Hypervisor names only: cloud vendors (Amazon EC2, Google, DigitalOcean, Hetzner...) also sell bare metal.
+    for (const char* v : {"VMware", "VirtualBox", "innotek", "QEMU", "KVM", "Xen", "HVM domU", "Parallels", "Bochs", "bhyve"})
+        if (has_word(manufacturer, v) || has_word(model, v)) return true;
     return false;
 }
 
@@ -138,7 +168,7 @@ bool has_hypervisor_flag(const std::string& cpuinfo) {
     for (const auto& line : lines(cpuinfo)) {
         std::string l = lower(line);
         auto colon = l.find(':');
-        if (l.rfind("flags", 0) == 0 && colon != std::string::npos && contains(" " + l.substr(colon + 1) + " ", " hypervisor ")) return true;
+        if (l.rfind("flags", 0) == 0 && colon != std::string::npos && has_word(l.substr(colon + 1), "hypervisor")) return true;
     }
     return false;
 }
@@ -146,12 +176,19 @@ bool has_hypervisor_flag(const std::string& cpuinfo) {
 bool is_container(bool marker_file, const std::string& cgroup) {
     if (marker_file) return true;
     std::string c = lower(cgroup);
-    for (const char* v : {"docker", "kubepods", "containerd", "lxc", "libpod"})
+    for (const char* v : {"docker", "kubepods", "containerd", "lxc"})
         if (contains(c, v)) return true;
     return false;
 }
 
-bool from_linux(const std::string& sys_vendor, const std::string& product_name, const std::string& cpuinfo, bool marker_file, const std::string& cgroup) {
+bool is_wsl(const std::string& osrelease) {
+    std::string r = lower(osrelease);
+    return contains(r, "microsoft") || contains(r, "wsl");
+}
+
+bool from_linux(const std::string& sys_vendor, const std::string& product_name, const std::string& cpuinfo, bool marker_file, const std::string& cgroup,
+                const std::string& osrelease) {
+    if (is_wsl(osrelease)) return false;  // Windows' own Linux, not a virtual machine
     return is_virtual_hardware(sys_vendor, product_name) || has_hypervisor_flag(cpuinfo) || is_container(marker_file, cgroup);
 }
 

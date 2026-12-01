@@ -57,8 +57,9 @@ public struct LicensePayload {
     public var isTest: Bool { json["test"] as? Bool == true }
     public var isFloating: Bool { json["floating"] as? Bool == true }
     public func hasFeature(_ code: String) -> Bool { entitlements.contains(code) }
-    /// A keyless trial (startTrial): valid until expiresAt, never refreshed.
-    public var isTrial: Bool { json["trial"] as? Bool == true || kind == "trial" }
+    /// A keyless trial (startTrial; the token's `trial: true`): valid until expiresAt, never refreshed. A keyed license of kind
+    /// "trial" is not one: it refreshes and deactivates on the server like any license.
+    public var isTrial: Bool { json["trial"] as? Bool == true }
     /// Device matching applied offline: "strict", "loose" or nil (default).
     public var matching: String? { json["matching"] as? String }
     /// The newest app version this license may run (nil = any).
@@ -162,16 +163,21 @@ public enum Licensing {
         return 0
     }
 
-    /// A version the server compares: starts with a digit, at most 50 characters.
+    /// A version the server compares (versions.json): after trimming (spaces and newlines), 1-50 characters and the first is an
+    /// ASCII digit.
     public static func isVersion(_ v: String?) -> Bool {
-        guard let v, !v.isEmpty, v.count <= 50, let first = v.trimmingCharacters(in: .whitespaces).first, first.isASCII, first.isNumber else { return false }
-        return !versionParts(v).isEmpty
+        guard let t = v?.trimmingCharacters(in: .whitespacesAndNewlines), !t.isEmpty, t.count <= 50, let first = t.unicodeScalars.first else { return false }
+        return ("0"..."9").contains(first)
     }
 
+    /// The leading run of ASCII digits and dots, split on "."; a part above 2147483647 counts as 0, as on the server.
     static func versionParts(_ v: String) -> [Int] {
-        let t = v.trimmingCharacters(in: .whitespaces).drop(while: { $0 == "v" || $0 == "V" })
-        let core = t.prefix(while: { ($0.isASCII && $0.isNumber) || $0 == "." })
-        return core.split(separator: ".").map { Int($0) ?? 0 }
+        let t = v.trimmingCharacters(in: .whitespacesAndNewlines).unicodeScalars.drop(while: { $0 == "v" || $0 == "V" })
+        let core = String(String.UnicodeScalarView(t.prefix(while: { ("0"..."9").contains($0) || $0 == "." })))
+        return core.split(separator: ".").map { part in
+            guard let n = Int64(part), n <= Int64(Int32.max) else { return 0 }  // nil: more than Int64 holds
+            return Int(n)
+        }
     }
 
     /// False when `appVersion` is newer than `maxAppVersion` (either one missing or not a version: allowed).

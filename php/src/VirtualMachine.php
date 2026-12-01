@@ -5,39 +5,51 @@ declare(strict_types=1);
 namespace LicenseRail;
 
 /**
- * Best-effort virtual machine and container detection for the server PHP runs on (Linux; no shell commands): DMI vendor/product,
- * the cpuinfo hypervisor flag, /.dockerenv, /run/.containerenv and /proc/1/cgroup. Files that open_basedir or permissions hide
- * count as nothing found. Elsewhere it reports false.
+ * Best-effort virtual machine and container detection for the server PHP runs on (Linux; no shell commands), the same rules in every
+ * LicenseRail SDK (docs/saas/license-rules.md, "Virtual machine detection"): DMI vendor/product against hypervisor names, the cpuinfo
+ * hypervisor flag, /.dockerenv, /run/.containerenv and /proc/1/cgroup; WSL is not virtual. Files that open_basedir or permissions
+ * hide count as nothing found. Elsewhere it reports null (not detected).
+ *
+ * LicenseClient runs it only with the detectVirtualMachine option: almost every web host is a virtual machine or a container.
  */
 final class VirtualMachine
 {
-    private const VENDORS = ['vmware', 'virtualbox', 'innotek', 'qemu', 'kvm', 'xen', 'parallels', 'bochs', 'bhyve', 'amazon ec2',
-        'google compute engine', 'openstack', 'hvm domu'];
-    private const CONTAINERS = ['docker', 'kubepods', 'containerd', 'lxc', 'libpod'];
+    /** Hypervisor names, case-insensitive whole words. Cloud vendor names don't count: they also sell bare metal. */
+    private const HYPERVISOR = '/\b(?:VMware|VirtualBox|innotek|QEMU|KVM|Xen|HVM domU|Parallels|Bochs|bhyve)\b/i';
+    private const CONTAINERS = ['docker', 'kubepods', 'containerd', 'lxc'];
 
-    public static function detect(): bool
-    {
-        if (PHP_OS_FAMILY !== 'Linux') {
-            return false;
-        }
-        return self::fromLinux(self::file('/sys/class/dmi/id/sys_vendor'), self::file('/sys/class/dmi/id/product_name'), self::file('/proc/cpuinfo'),
-            self::exists('/.dockerenv') || self::exists('/run/.containerenv'), self::file('/proc/1/cgroup'));
-    }
+    private static bool $probed = false;
+    private static ?bool $result = null;
 
-    /** SMBIOS manufacturer and model naming a hypervisor or a cloud VM. */
-    public static function isVirtualHardware(?string $manufacturer, ?string $model): bool
+    /** Detected once per process; null when it can't be told (not Linux). */
+    public static function detect(): ?bool
     {
-        $m = strtolower((string) $manufacturer);
-        $p = strtolower((string) $model);
-        if (str_contains($m, 'microsoft') && str_contains($p, 'virtual machine')) {
-            return true; // Hyper-V, Azure
-        }
-        foreach (self::VENDORS as $v) {
-            if (str_contains("$m $p", $v)) {
-                return true;
+        if (!self::$probed) {
+            self::$probed = true;
+            try {
+                self::$result = PHP_OS_FAMILY !== 'Linux' ? null : self::fromLinux(self::file('/sys/class/dmi/id/sys_vendor'),
+                    self::file('/sys/class/dmi/id/product_name'), self::file('/proc/cpuinfo'),
+                    self::exists('/.dockerenv') || self::exists('/run/.containerenv'), self::file('/proc/1/cgroup'),
+                    self::file('/proc/sys/kernel/osrelease'));
+            } catch (\Throwable) {
+                self::$result = null;
             }
         }
-        return false;
+        return self::$result;
+    }
+
+    /**
+     * Manufacturer and model naming a hypervisor, or "Virtual Machine" by "Microsoft Corporation" (a Hyper-V guest; a Windows host
+     * with Hyper-V or VBS reports its own hardware).
+     */
+    public static function isVirtualHardware(?string $manufacturer, ?string $model): bool
+    {
+        $m = trim((string) $manufacturer);
+        $p = trim((string) $model);
+        if (preg_match('/\bMicrosoft Corporation\b/i', $m) === 1 && preg_match('/\bVirtual Machine\b/i', $p) === 1) {
+            return true;
+        }
+        return preg_match(self::HYPERVISOR, $m) === 1 || preg_match(self::HYPERVISOR, $p) === 1;
     }
 
     /** /proc/cpuinfo has the "hypervisor" CPU flag. */
@@ -46,14 +58,14 @@ final class VirtualMachine
         foreach (preg_split('/\R/', (string) $cpuinfo) as $line) {
             $l = strtolower($line);
             $colon = strpos($l, ':');
-            if (str_starts_with($l, 'flags') && $colon !== false && str_contains(' ' . substr($l, $colon + 1) . ' ', ' hypervisor ')) {
+            if (str_starts_with($l, 'flags') && $colon !== false && preg_match('/\bhypervisor\b/', substr($l, $colon + 1)) === 1) {
                 return true;
             }
         }
         return false;
     }
 
-    /** A container marker file, or a container runtime in /proc/1/cgroup. */
+    /** A container marker file, or docker, kubepods, containerd or lxc in /proc/1/cgroup. */
     public static function isContainer(bool $markerFile, ?string $cgroup): bool
     {
         if ($markerFile) {
@@ -68,8 +80,20 @@ final class VirtualMachine
         return false;
     }
 
-    public static function fromLinux(?string $sysVendor, ?string $productName, ?string $cpuinfo, bool $markerFile, ?string $cgroup): bool
+    /** /proc/sys/kernel/osrelease of WSL (contains "microsoft" or "WSL"): Windows' own Linux, not a virtual machine. */
+    public static function isWsl(?string $osrelease): bool
     {
+        $r = strtolower((string) $osrelease);
+        return str_contains($r, 'microsoft') || str_contains($r, 'wsl');
+    }
+
+    /** Linux: false under WSL; otherwise a hypervisor name in DMI, the hypervisor CPU flag, or a container. */
+    public static function fromLinux(?string $sysVendor, ?string $productName, ?string $cpuinfo, bool $markerFile, ?string $cgroup,
+        ?string $osrelease = null): bool
+    {
+        if (self::isWsl($osrelease)) {
+            return false;
+        }
         return self::isVirtualHardware($sysVendor, $productName) || self::hasHypervisorFlag($cpuinfo) || self::isContainer($markerFile, $cgroup);
     }
 

@@ -1,9 +1,5 @@
+use crate::virtualization::run_probe as run;
 use crate::{hash_component, Fingerprint};
-use std::process::Command;
-
-fn run(cmd: &str, args: &[&str]) -> Option<String> {
-    Command::new(cmd).args(args).output().ok().filter(|o| o.status.success()).map(|o| String::from_utf8_lossy(&o.stdout).to_string())
-}
 
 fn after<'a>(text: &'a str, marker: &str) -> Option<&'a str> {
     let rest = &text[text.find(marker)? + marker.len()..];

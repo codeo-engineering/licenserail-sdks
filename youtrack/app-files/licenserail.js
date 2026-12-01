@@ -25,6 +25,7 @@ const PLATFORM = 'youtrack';
 const REFRESH = 'licenserailRefresh';
 const RESPONSE = 'licenserailResponse';
 const RELEASED = 'licenserailReleased';
+const USED = 'licenserailUsed';
 const LAST_SEEN_WRITE_MS = 60 * 60 * 1000;   // store "last run" at most hourly: few writes, enough for the clock check
 
 function props(ctx) {
@@ -155,7 +156,7 @@ function refresh(ctx) {
   const t = target(ctx);
   if (!token || !t.fingerprint) return false;
   const payload = core.verifyToken(token, config.publicKeyPem);
-  if (!payload || payload.trial) return false;
+  if (!payload || payload.trial === true) return false;   // only keyless trials (trial: true) are never refreshed
   writeState(ctx, { pending: 'refresh', lastAttemptAt: new Date().toISOString() });
   send(ctx, core.refreshRequest(Object.assign(t, { token: token, appVersion: config.appVersion, hostUsers: hostUsers(), floating: payload.floating === true })), RESPONSE, false);
   return true;
@@ -165,13 +166,36 @@ function deactivate(ctx) {
   const token = props(ctx)[PROPERTY.token];
   const t = target(ctx);
   const payload = token ? core.verifyToken(token, config.publicKeyPem) : null;
-  if (!token || !t.fingerprint || !payload || payload.trial) {
+  if (!token || !t.fingerprint || !payload || payload.trial === true) {
     props(ctx)[PROPERTY.token] = null;
     writeState(ctx, { pending: null, lastError: null });
     return false;
   }
   writeState(ctx, { pending: 'deactivate', lastAttemptAt: new Date().toISOString() });
   send(ctx, core.deactivateRequest(Object.assign(t, { token: token, floating: payload.floating === true })), RELEASED, false);
+  return true;
+}
+
+/**
+ * Licenses with a use limit: consumes `count` uses (default 1) on the license server. Like refresh, the answer arrives later:
+ * `status(ctx)` then shows `uses` / `maxUses`, or `lastError` (`use_limit_reached` when they are used up). Returns false
+ * without a request when the count is not a whole number of at least 1 (`bad_request`) or there is no license
+ * (`no_license`); the reason is stored as `lastError`. The license is removed only on a revoking code.
+ */
+function consume(ctx, count) {
+  const n = count === undefined ? 1 : count;
+  if (typeof n !== 'number' || n < 1 || Math.floor(n) !== n) {
+    writeState(ctx, { lastError: { code: 'bad_request', message: 'Consume a whole number of uses (at least 1).' } });
+    return false;
+  }
+  const token = props(ctx)[PROPERTY.token];
+  const t = target(ctx);
+  if (!token || !t.fingerprint) {
+    writeState(ctx, { lastError: { code: 'no_license', message: 'There is no license on this YouTrack instance.' } });
+    return false;
+  }
+  writeState(ctx, { pending: 'consume', lastAttemptAt: new Date().toISOString() });
+  send(ctx, core.consumeRequest(Object.assign(t, { token: token, count: n })), USED, false);
   return true;
 }
 
@@ -195,8 +219,9 @@ function status(ctx) {
     graceUntil: s && s.graceUntil ? s.graceUntil.toISOString() : null,
     maxAppVersion: s ? s.maxAppVersion : null,
     appVersion: config.appVersion || null,
-    maxUses: s ? s.maxUses : null,
-    uses: s ? s.uses : null,
+    // After consume() the server's latest counter; otherwise the counter when the token was issued.
+    maxUses: typeof state.maxUses === 'number' ? state.maxUses : (s ? s.maxUses : null),
+    uses: typeof state.uses === 'number' ? state.uses : (s ? s.uses : null),
     installationKnown: !!installationId(ctx),
     keyConfigured: !!ctx.settings.licenseKey,
     pending: state.pending || null,
@@ -227,7 +252,8 @@ asyncFunctions[RESPONSE] = function (ctx) {
     }
     props(ctx)[PROPERTY.token] = r.token;
     props(ctx)[PROPERTY.lastSeen] = String(Date.now());
-    writeState(ctx, { pending: null, lastError: null, lastSuccessAt: new Date().toISOString() });
+    // The new token carries the current use counter.
+    writeState(ctx, { pending: null, lastError: null, lastSuccessAt: new Date().toISOString(), uses: null, maxUses: null });
     return;
   }
   if (!r.ok) {
@@ -247,6 +273,17 @@ asyncFunctions[RELEASED] = function (ctx) {
   }
 };
 
+asyncFunctions[USED] = function (ctx) {
+  const res = responseOf(ctx);
+  const r = core.readUseResponse(res.status, res.body);
+  if (r.ok) {
+    writeState(ctx, { pending: null, lastError: null, lastSuccessAt: new Date().toISOString(), uses: r.uses, maxUses: r.maxUses });
+    return;
+  }
+  if (r.revokesLocalLicense) props(ctx)[PROPERTY.token] = null;   // any other refusal keeps the license
+  writeState(ctx, { pending: null, lastError: { code: r.code, message: r.message } });
+};
+
 module.exports = {
   check: check,
   hasFeature: hasFeature,
@@ -255,6 +292,7 @@ module.exports = {
   startTrial: startTrial,
   refresh: refresh,
   deactivate: deactivate,
+  consume: consume,
   status: status,
   asyncFunctions: asyncFunctions,
 };

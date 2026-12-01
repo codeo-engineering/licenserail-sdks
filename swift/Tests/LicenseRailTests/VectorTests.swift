@@ -47,6 +47,18 @@ final class VectorTests: XCTestCase {
         }
     }
 
+    func testVersions() throws {
+        let v = try load("versions.json")
+        for case let c as [String: Any] in v["isVersion"] as! [Any] {
+            XCTAssertEqual(Licensing.isVersion(c["version"] as? String), c["valid"] as! Bool, "isVersion '\(c["version"] as! String)'")
+        }
+        for case let c as [String: Any] in v["compare"] as! [Any] {
+            let a = c["a"] as! String, b = c["b"] as! String, sign = c["sign"] as! Int
+            XCTAssertEqual(Licensing.compareVersions(a, b).signum(), sign, "\(a) vs \(b)")
+            XCTAssertEqual(Licensing.compareVersions(b, a).signum(), -sign, "\(b) vs \(a)")
+        }
+    }
+
     func testEvaluate() throws {
         let v = try load("evaluate.json")
         let key = try Licensing.publicKey(pem: v["publicKeyPem"] as! String)

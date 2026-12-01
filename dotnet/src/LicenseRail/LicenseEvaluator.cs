@@ -78,7 +78,10 @@ public static class LicenseEvaluator
     public static bool AppVersionAllowed(string? maxAppVersion, string? appVersion) =>
         !IsVersion(maxAppVersion) || !IsVersion(appVersion) || CompareVersions(appVersion!, maxAppVersion!) <= 0;
 
-    /// <summary>"1.10.2" &gt; "1.9"; missing parts are 0; anything after the numbers (-beta, +build) is ignored. Same as the server.</summary>
+    /// <summary>
+    /// "1.10.2" &gt; "1.9"; a leading v/V is ignored; missing parts are 0; anything after the leading run of ASCII digits and dots
+    /// (-beta, +build) is ignored; a part above 2147483647 counts as 0. Same as the server (test-vectors/versions.json).
+    /// </summary>
     public static int CompareVersions(string a, string b)
     {
         int[] x = VersionParts(a), y = VersionParts(b);
@@ -91,12 +94,14 @@ public static class LicenseEvaluator
         return 0;
     }
 
-    /// <summary>A dotted version the server compares (starts with a digit, at most 50 characters).</summary>
-    public static bool IsVersion(string? v) => v is { Length: > 0 and <= 50 } && v.Trim() is { Length: > 0 } t && char.IsDigit(t[0]) && VersionParts(v).Length > 0;
+    /// <summary>A version the server compares: after trimming whitespace, 1 to 50 characters and the first is an ASCII digit.</summary>
+    public static bool IsVersion(string? v) => v?.Trim() is { Length: > 0 and <= 50 } t && char.IsAsciiDigit(t[0]);
 
     private static int[] VersionParts(string v)
     {
-        string core = new(v.Trim().TrimStart('v', 'V').TakeWhile(c => char.IsDigit(c) || c == '.').ToArray());
-        return core.Split('.', StringSplitOptions.RemoveEmptyEntries).Select(p => int.TryParse(p, out int n) ? n : 0).ToArray();
+        string core = new(v.Trim().TrimStart('v', 'V').TakeWhile(c => char.IsAsciiDigit(c) || c == '.').ToArray());
+        return core.Split('.', StringSplitOptions.RemoveEmptyEntries)
+            .Select(p => int.TryParse(p, System.Globalization.NumberStyles.None, System.Globalization.CultureInfo.InvariantCulture, out int n) ? n : 0)
+            .ToArray();
     }
 }

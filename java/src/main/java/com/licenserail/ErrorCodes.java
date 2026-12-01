@@ -39,6 +39,8 @@ public final class ErrorCodes {
     public static final String SEAT_COOLING_DOWN = "seat_cooling_down";
     public static final String USE_LIMIT_REACHED = "use_limit_reached";
     public static final String VIRTUAL_MACHINE_NOT_ALLOWED = "virtual_machine_not_allowed";
+    /** SDK only: there is no license on this device (consume, borrow). */
+    public static final String NO_LICENSE = "no_license";
 
     private static final Map<String, String> MESSAGES = Map.ofEntries(
         Map.entry(NETWORK, "Could not connect to the license server."),
@@ -54,7 +56,8 @@ public final class ErrorCodes {
         Map.entry(BORROW_NOT_ALLOWED, "This license can't be borrowed for offline use, or not for that long."),
         Map.entry(SEAT_COOLING_DOWN, "A seat was released recently; try again in a few minutes."),
         Map.entry(USE_LIMIT_REACHED, "All uses of this license are used up."),
-        Map.entry(VIRTUAL_MACHINE_NOT_ALLOWED, "This license can't be used on a virtual machine."));
+        Map.entry(VIRTUAL_MACHINE_NOT_ALLOWED, "This license can't be used on a virtual machine."),
+        Map.entry(NO_LICENSE, "There is no license on this device."));
 
     /** A default English message for a code (null when there is none). */
     public static String message(String code) { return code == null ? null : MESSAGES.get(code); }

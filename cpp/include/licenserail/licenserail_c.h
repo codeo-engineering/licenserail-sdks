@@ -21,7 +21,12 @@ licenserail_client* licenserail_create(const char* server_url, const char* vendo
                                        const char* storage_dir);
 void licenserail_destroy(licenserail_client* client);
 
+/* Sets licenserail_last_error_code to the code of a refused refresh (e.g. "clock_offset", "license_suspended") or "network"; "" when
+   no refresh was needed or it worked. */
 licenserail_status licenserail_check(licenserail_client* client);
+/* Fresh token now (floating: a heartbeat). Returns 1 on success; otherwise licenserail_last_error_code says why (the server's code,
+   "network", "no_license"). */
+int licenserail_refresh(licenserail_client* client);
 /* Returns 1 on success. The message (UTF-8) stays valid until the next call on this client. */
 int licenserail_activate(licenserail_client* client, const char* license_key);
 int licenserail_deactivate(licenserail_client* client);

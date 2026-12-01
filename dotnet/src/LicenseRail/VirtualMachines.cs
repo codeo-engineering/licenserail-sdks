@@ -5,59 +5,94 @@ namespace LicenseRail;
 
 /// <summary>
 /// Best-effort detection of virtual machines and containers, without admin rights. Products can refuse new activations and
-/// trials on virtual machines; the SDK sends the result as <c>virtualMachine</c>. The parsers are public so they can be tested
-/// with sample text.
+/// trials on virtual machines; the SDK sends the result as <c>virtualMachine</c>. The rules are the same in every LicenseRail SDK
+/// (license-rules.md, "Virtual machine detection") and deliberately narrow: a false positive refuses a paying customer. The
+/// parsers are public so they can be tested with sample text.
 /// </summary>
 public static partial class VirtualMachines
 {
-    private static readonly Lazy<bool> Cached = new(DetectNow);
+    /// <summary>How long the probe (PowerShell on Windows, sysctl on macOS) may run before it is killed.</summary>
+    public static readonly TimeSpan ProbeTimeout = TimeSpan.FromSeconds(5);
 
-    /// <summary>Whether this process runs in a virtual machine or a container (detected once per process).</summary>
-    public static bool Detect() => Cached.Value;
+    private static readonly Lazy<Task<bool?>> Cached = new(() => Task.Run(DetectNowAsync), LazyThreadSafetyMode.ExecutionAndPublication);
 
-    private static bool DetectNow()
+    /// <summary>
+    /// Whether this process runs in a virtual machine or a container: detected once per process on a thread-pool thread, with a
+    /// 5-second limit. null when it couldn't be detected (error or timeout).
+    /// </summary>
+    public static Task<bool?> DetectAsync() => Cached.Value;
+
+    /// <summary>
+    /// Synchronous form of <see cref="DetectAsync"/> (false when not detected). Blocks the calling thread until the probe ends
+    /// (at most about 5 seconds, once per process); prefer <see cref="DetectAsync"/> on a UI thread.
+    /// </summary>
+    public static bool Detect() => DetectAsync().GetAwaiter().GetResult() == true;
+
+    private static async Task<bool?> DetectNowAsync()
     {
         try
         {
             if (OperatingSystem.IsWindows())
-            {
-                string? output = Run("powershell", "-NoProfile -Command \"$c = Get-CimInstance Win32_ComputerSystem; $c.Manufacturer; $c.Model\"");
-                string[] lines = (output ?? "").Split('\n', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
-                return IsVirtualHardware(lines.ElementAtOrDefault(0), lines.ElementAtOrDefault(1));
-            }
+                return ParseWindowsComputerSystem(await RunAsync("powershell.exe",
+                    "-NoProfile -NonInteractive -Command \"$c = Get-CimInstance Win32_ComputerSystem; $c.Manufacturer; $c.Model\"").ConfigureAwait(false));
             if (OperatingSystem.IsMacOS())
-                return SysctlSaysVirtual(Run("sysctl", "-n kern.hv_vmm_present"));
-            return IsVirtualHardware(ReadText("/sys/class/dmi/id/sys_vendor"), ReadText("/sys/class/dmi/id/product_name"))
-                || CpuInfoHasHypervisor(ReadText("/proc/cpuinfo"))
-                || File.Exists("/.dockerenv") || File.Exists("/run/.containerenv")
-                || CgroupIsContainer(ReadText("/proc/1/cgroup"));
+                return await RunAsync("sysctl", "-n kern.hv_vmm_present").ConfigureAwait(false) is { } output ? SysctlSaysVirtual(output) : null;
+            return LinuxIsVirtual(ReadText("/proc/sys/kernel/osrelease"), ReadText("/sys/class/dmi/id/sys_vendor"),
+                ReadText("/sys/class/dmi/id/product_name"), ReadText("/proc/cpuinfo"),
+                File.Exists("/.dockerenv") || File.Exists("/run/.containerenv"), ReadText("/proc/1/cgroup"));
         }
         catch (Exception)
         {
-            return false;
+            return null;
         }
     }
 
     /// <summary>
-    /// Whether a system manufacturer and model (Windows Win32_ComputerSystem; Linux sys_vendor and product_name) name a hypervisor
-    /// or a cloud VM.
+    /// Whether a system manufacturer and model (Windows Win32_ComputerSystem; Linux sys_vendor and product_name) name a hypervisor:
+    /// VMware, VirtualBox, innotek, QEMU, KVM, Xen, HVM domU, Parallels, Bochs or bhyve as whole words (case-insensitive), or
+    /// "Virtual Machine" made by "Microsoft Corporation" (a Hyper-V guest). Cloud vendor names are not on the list: they also sell
+    /// bare metal.
     /// </summary>
     public static bool IsVirtualHardware(string? manufacturer, string? model)
     {
         string m = (manufacturer ?? "").Trim(), p = (model ?? "").Trim();
         if (m.Length == 0 && p.Length == 0)
             return false;
-        if (m.Contains("Microsoft Corporation", StringComparison.OrdinalIgnoreCase) && p.Contains("Virtual Machine", StringComparison.OrdinalIgnoreCase))
+        if (string.Equals(m, "Microsoft Corporation", StringComparison.OrdinalIgnoreCase) && HyperVGuest().IsMatch(p))
             return true;
-        return VirtualVendor().IsMatch(m + " | " + p);
+        return HypervisorName().IsMatch(m) || HypervisorName().IsMatch(p);
     }
+
+    /// <summary>
+    /// The Windows probe's output (Win32_ComputerSystem Manufacturer, then Model, one per line). null when there is no output (the
+    /// probe failed). Windows hosts with Hyper-V or VBS enabled report their real maker and model, so they don't match.
+    /// </summary>
+    public static bool? ParseWindowsComputerSystem(string? output)
+    {
+        string[] lines = (output ?? "").Split('\n', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
+        return lines.Length == 0 ? null : IsVirtualHardware(lines.ElementAtOrDefault(0), lines.ElementAtOrDefault(1));
+    }
+
+    /// <summary>Whether /proc/sys/kernel/osrelease is a WSL kernel (contains "microsoft" or "WSL"). WSL is not a virtual machine.</summary>
+    public static bool IsWsl(string? osrelease) =>
+        osrelease is not null && (osrelease.Contains("microsoft", StringComparison.OrdinalIgnoreCase) || osrelease.Contains("WSL", StringComparison.OrdinalIgnoreCase));
+
+    /// <summary>
+    /// The Linux rule: false under WSL; otherwise true when the DMI vendor or product names a hypervisor, the CPU has the
+    /// <c>hypervisor</c> flag, or the process runs in a container (<paramref name="containerFile"/>: /.dockerenv or
+    /// /run/.containerenv exists; or /proc/1/cgroup names docker, kubepods, containerd or lxc).
+    /// </summary>
+    public static bool LinuxIsVirtual(string? osrelease, string? sysVendor, string? productName, string? cpuinfo, bool containerFile, string? cgroup) =>
+        !IsWsl(osrelease)
+        && (IsVirtualHardware(sysVendor, productName) || CpuInfoHasHypervisor(cpuinfo) || containerFile || CgroupIsContainer(cgroup));
 
     /// <summary>Whether /proc/cpuinfo lists the "hypervisor" CPU flag.</summary>
     public static bool CpuInfoHasHypervisor(string? cpuinfo) =>
-        cpuinfo is not null && cpuinfo.Split('\n').Any(l => l.StartsWith("flags", StringComparison.Ordinal) && Hypervisor().IsMatch(l));
+        cpuinfo is not null && cpuinfo.Split('\n').Any(l => l.StartsWith("flags", StringComparison.Ordinal) && HypervisorFlag().IsMatch(l));
 
-    /// <summary>Whether /proc/1/cgroup shows a container runtime (Docker, Kubernetes, containerd, LXC, Podman).</summary>
-    public static bool CgroupIsContainer(string? cgroup) => cgroup is not null && Container().IsMatch(cgroup);
+    /// <summary>Whether /proc/1/cgroup shows a container runtime (docker, kubepods, containerd or lxc).</summary>
+    public static bool CgroupIsContainer(string? cgroup) =>
+        cgroup is not null && new[] { "docker", "kubepods", "containerd", "lxc" }.Any(w => cgroup.Contains(w, StringComparison.OrdinalIgnoreCase));
 
     /// <summary>macOS <c>sysctl -n kern.hv_vmm_present</c>: "1" in a virtual machine.</summary>
     public static bool SysctlSaysVirtual(string? output) => output?.Trim() == "1";
@@ -68,27 +103,50 @@ public static partial class VirtualMachines
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { return null; }
     }
 
-    private static string? Run(string file, string args)
+    /// <summary>
+    /// Runs a probe without a console window, reading stdout and stderr asynchronously (so a full pipe can't deadlock it). On
+    /// timeout the process tree is killed and null is returned.
+    /// </summary>
+    private static async Task<string?> RunAsync(string file, string args)
     {
+        Process? p = null;
         try
         {
-            using var p = Process.Start(new ProcessStartInfo(file, args) { RedirectStandardOutput = true, RedirectStandardError = true, UseShellExecute = false, CreateNoWindow = true });
-            if (p is null) return null;
-            string output = p.StandardOutput.ReadToEnd();
-            return p.WaitForExit(5000) ? output : null;
+            p = Process.Start(new ProcessStartInfo(file, args)
+            {
+                RedirectStandardOutput = true, RedirectStandardError = true, RedirectStandardInput = true,
+                UseShellExecute = false, CreateNoWindow = true, WindowStyle = ProcessWindowStyle.Hidden,
+            });
+            if (p is null)
+                return null;
+            p.StandardInput.Close();
+            using var timeout = new CancellationTokenSource(ProbeTimeout);
+            Task<string> stdout = p.StandardOutput.ReadToEndAsync(timeout.Token);
+            Task<string> stderr = p.StandardError.ReadToEndAsync(timeout.Token);
+            await p.WaitForExitAsync(timeout.Token).ConfigureAwait(false);
+            string output = await stdout.ConfigureAwait(false);
+            try { await stderr.ConfigureAwait(false); } catch (Exception) { }
+            return p.ExitCode == 0 ? output : null;
         }
-        catch (Exception ex) when (ex is System.ComponentModel.Win32Exception or InvalidOperationException)
+        catch (Exception)
         {
+            // OperationCanceledException (timeout), Win32Exception (no such program), InvalidOperationException, IOException
+            if (p is not null)
+                try { if (!p.HasExited) p.Kill(entireProcessTree: true); } catch (Exception) { }
             return null;
+        }
+        finally
+        {
+            p?.Dispose();
         }
     }
 
-    [GeneratedRegex(@"vmware|virtualbox|innotek|\bqemu\b|\bkvm\b|\bxen\b|hvm domu|parallels|\bbochs\b|\bbhyve\b|amazon ec2|google compute engine|openstack|\bnutanix\b|cloud hypervisor", RegexOptions.IgnoreCase)]
-    private static partial Regex VirtualVendor();
+    [GeneratedRegex(@"\b(?:vmware|virtualbox|innotek|qemu|kvm|xen|hvm domu|parallels|bochs|bhyve)\b", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant)]
+    private static partial Regex HypervisorName();
+
+    [GeneratedRegex(@"\bvirtual machine\b", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant)]
+    private static partial Regex HyperVGuest();
 
     [GeneratedRegex(@"\bhypervisor\b")]
-    private static partial Regex Hypervisor();
-
-    [GeneratedRegex(@"docker|kubepods|containerd|\blxc\b|libpod|podman", RegexOptions.IgnoreCase)]
-    private static partial Regex Container();
+    private static partial Regex HypervisorFlag();
 }

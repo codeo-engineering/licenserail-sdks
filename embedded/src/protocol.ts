@@ -33,14 +33,15 @@ function headers(fingerprint: Fingerprint): Record<string, string> {
 
 /**
  * The device clock sent as `clientTime` (UTC, ISO 8601); the server refuses requests whose clock is too far from its own.
- * Undefined means now; null leaves it out.
+ * Undefined means now; null leaves it out, and so does an invalid Date or a string that isn't a date.
  */
 export type ClientTime = Date | string | null | undefined
 
 function clientTime(t: ClientTime): string | undefined {
   if (t === null) return undefined
-  if (typeof t === 'string') return t
-  return (t || new Date()).toISOString()
+  if (typeof t === 'string') return isNaN(Date.parse(t)) ? undefined : t
+  const d = t instanceof Date ? t : t === undefined ? new Date() : null
+  return d && !isNaN(d.getTime()) ? d.toISOString() : undefined
 }
 
 function clean<T extends object>(o: T): T {
@@ -111,6 +112,45 @@ export function deactivateRequest(o: Target & { token: string; floating?: boolea
   }
 }
 
+export interface BorrowOptions extends Target {
+  /** The checked-out floating token. */
+  token: string
+  /** Whole hours to keep the seat offline (up to the license's maxBorrowHours). */
+  hours: number
+  appVersion?: string
+  /** Default: now. */
+  clientTime?: ClientTime
+}
+
+/**
+ * Floating: keeps the checked-out seat for offline use for `hours`. The answer is a token (readResponse). Return the seat early
+ * with deactivateRequest({ ..., floating: true }).
+ */
+export function borrowRequest(o: BorrowOptions): HttpRequestDescription {
+  return {
+    method: 'POST',
+    url: url(o.apiUrl, '/floating/borrow'),
+    headers: headers(o.fingerprint),
+    body: JSON.stringify({ ...clean({ token: o.token, fingerprint: o.fingerprint, hours: o.hours, clientTime: clientTime(o.clientTime) }), appVersion: o.appVersion ?? null }),
+  }
+}
+
+export interface ConsumeOptions extends Target {
+  token: string
+  /** Uses to consume (a whole number, at least 1). */
+  count: number
+}
+
+/** Licenses with a use limit: consumes `count` uses. Read the answer with readUseResponse. */
+export function consumeRequest(o: ConsumeOptions): HttpRequestDescription {
+  return {
+    method: 'POST',
+    url: url(o.apiUrl, '/use'),
+    headers: headers(o.fingerprint),
+    body: JSON.stringify({ token: o.token, fingerprint: o.fingerprint, count: o.count }),
+  }
+}
+
 /**
  * The host installation a trial is for. The server asks it for its id before a trial starts (YouTrack: the uuid that
  * /api/config returns at baseUrls), so it must be reachable from the internet; otherwise the vendor gives a trial key.
@@ -154,15 +194,36 @@ export type ClientResponse =
   | { ok: true; token: null }   // 204 (deactivate)
   | { ok: false; code: string; message: string; revokesLocalLicense: boolean; retryLater: boolean }
 
+type ResponseBody = { token?: unknown; code?: unknown; message?: unknown; uses?: unknown; maxUses?: unknown } | null
+
+function parseBody(bodyText: string | null | undefined): ResponseBody {
+  try { return bodyText ? JSON.parse(bodyText) : null } catch { return null }
+}
+
 /** Reads a client API response. `status` 0 means the request failed before any response (network error, timeout). */
 export function readResponse(status: number, bodyText: string | null | undefined): ClientResponse {
-  let body: { token?: unknown; code?: unknown; message?: unknown } | null = null
-  try { body = bodyText ? JSON.parse(bodyText) : null } catch { body = null }
+  const body = parseBody(bodyText)
   if (status >= 200 && status < 300) {
     if (status === 204) return { ok: true, token: null }
     // Anything else without a token isn't our server's answer (a captive portal, a proxy): an error, so nothing is removed.
     if (body && typeof body.token === 'string') return { ok: true, token: body.token }
   }
+  return errorResponse(status, body)
+}
+
+export type UseResponse =
+  | { ok: true; uses: number | null; maxUses: number | null }
+  | { ok: false; code: string; message: string; revokesLocalLicense: boolean; retryLater: boolean }
+
+/** Reads the answer to consumeRequest: the license's use counter after the use, or an error (use_limit_reached when used up). */
+export function readUseResponse(status: number, bodyText: string | null | undefined): UseResponse {
+  const body = parseBody(bodyText)
+  if (status >= 200 && status < 300 && body && (typeof body.uses === 'number' || typeof body.maxUses === 'number'))
+    return { ok: true, uses: typeof body.uses === 'number' ? body.uses : null, maxUses: typeof body.maxUses === 'number' ? body.maxUses : null }
+  return errorResponse(status, body)
+}
+
+function errorResponse(status: number, body: ResponseBody): { ok: false; code: string; message: string; revokesLocalLicense: boolean; retryLater: boolean } {
   const code = body && typeof body.code === 'string' ? body.code : status === 0 ? 'network_error' : `http_${status}`
   const message = body && typeof body.message === 'string' ? body.message : status === 0 ? 'The license server could not be reached.' : 'Unexpected response from the license server.'
   return {

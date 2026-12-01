@@ -21,16 +21,25 @@ const canExport = client.license?.hasFeature('export')
 - `activate(key)` on the license screen; floating licenses are checked out and kept alive automatically where the platform allows.
 - `deactivate()` frees the seat (needs internet).
 - `startTrial()` starts this device's keyless trial (needs the `keyId` option, the environment's public signing key id) or gets
-  the running one back. The trial token is stored and checked like a license (`license.isTrial`); it is never refreshed.
-- `borrow(hours)` keeps a checked-out floating seat for offline use (up to the license's limit); `release()` returns it early.
+  the running one back. The trial token is stored and checked like a license (`license.isTrial`, true only when the token says
+  `trial: true`); it is never refreshed. A keyed license of kind `trial` is an ordinary license: it refreshes and deactivates.
+- `borrow(hours)` keeps a checked-out floating seat for offline use (up to the license's limit); `returnBorrow()` (the same as
+  `release()`) returns it early. Without a license it returns `no_license`, for a license that isn't a checked-out floating one
+  `borrow_not_allowed`, both without a request.
 - `consume(count = 1)` counts uses of a license with a use limit: `{ success, uses, maxUses }`, or `errorCode: 'use_limit_reached'`.
-- `isVirtualMachine()` (also exported as a function): best-effort VM/container detection without admin rights (Windows
-  Win32_ComputerSystem, Linux DMI, cpuinfo and cgroups, macOS `kern.hv_vmm_present`). Sent as `virtualMachine` with activations,
-  floating checkouts and trials; override with `virtualMachine: true | false | () => boolean`, or `detectVirtualMachine: false`
-  to not send it.
+  A count below 1 gives `bad_request` and no license `no_license`, without a request. Borrow and consume remove the local
+  license only on the revoking codes below; any other refusal keeps it.
+- `isVirtualMachineAsync()` (and the exported `detectVirtualMachine()`): best-effort VM/container detection without admin
+  rights, with the same narrow rules in every LicenseRail SDK: hypervisor names (VMware, VirtualBox, QEMU, KVM, Xen, Parallels,
+  ..., and a Microsoft "Virtual Machine") in Win32_ComputerSystem or Linux DMI, the Linux `hypervisor` CPU flag, containers,
+  macOS `kern.hv_vmm_present`. Cloud vendor names, Hyper-V/VBS hosts and WSL are not virtual. The probe never blocks: it runs
+  once per process as a hidden child process, is killed after 5 seconds (then `virtualMachine` is not sent), and requests await
+  the cached answer. Sent with activations, floating checkouts and trials; override with
+  `virtualMachine: true | false | () => boolean | Promise<boolean>`, or `detectVirtualMachine: false` to not send it. The
+  synchronous `isVirtualMachine()` still works but blocks until the probe ends the first time.
 - Every request carries the device clock (`clientTime`); the server answers `clock_offset` when it is far off.
 - Offline checks apply the token's `matching` (`default`, `strict`, `loose`) and `maxAppVersion` (status
-  `AppVersionNotAllowed` when `appVersion` is newer). `license` also shows `isExpired` (expired, but its strategy keeps it
+  `AppVersionNotAllowed` when `appVersion` is newer; versions compare like the server, `test-vectors/versions.json`). `license` also shows `isExpired` (expired, but its strategy keeps it
   working), `isInGrace` / `graceUntil`, `borrowedUntil`, `maxUses` / `uses`, `isOverage` and `matching`.
 - `ERROR_CODES` lists the server's codes, including `deactivation_limit_reached`, `device_banned`, `license_locked`,
   `clock_offset`, `app_version_not_allowed`, `location_not_allowed`, `borrow_not_allowed`, `seat_cooling_down`,
@@ -38,5 +47,15 @@ const canExport = client.license?.hasFeature('export')
 - On `license_not_found`, `license_suspended`, `license_revoked`, `license_expired`, `activation_revoked`, `wrong_machine` and
   `invalid_token` the local license is removed; other errors (network, `402`) keep it.
 - Get the public key with `licenserail public-key --pem` or `licenserail init typescript`.
+
+## Changes
+
+- 2026-12-01: additions only, existing calls keep working. New: the `AppVersionNotAllowed` status (an added member of
+  `LicenseStatus`: a `Record<LicenseStatus, ...>` or an exhaustive `switch` needs an entry for it), `ERROR_CODES.noLicense`,
+  `returnBorrow()`, `isVirtualMachineAsync()`, `detectVirtualMachine()`, `isWsl()`, `linuxIsVirtual()`,
+  `parseWindowsComputerSystem()`. Changed behaviour: `license.isTrial` is true only for keyless trials (`trial: true`), borrow
+  and consume without a license return `no_license`, consume removes the license on a revoking code, VM detection no longer
+  blocks the event loop, cloud vendor names no longer count as virtual machines, WSL is not virtual, and versions with a
+  10-digit part up to 2147483647 compare like the server.
 
 Source: [licenserail-sdks](https://github.com/codeo-engineering/licenserail-sdks) (`typescript/`). Tests (shared vectors in `../test-vectors`): `npm test`.

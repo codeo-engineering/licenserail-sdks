@@ -1,42 +1,58 @@
-"""Best-effort virtual machine and container detection (no admin rights). Sent as `virtualMachine` with activations and trials."""
+"""Best-effort virtual machine and container detection (no admin rights). Sent as `virtualMachine` with activations and trials.
+
+The rules are the same in every LicenseRail SDK (license-rules.md, "Virtual machine detection"): a false positive refuses a
+paying customer, so they are narrow. Cloud vendor names are not on the list (they also sell bare metal), and WSL is not virtual.
+"""
 from __future__ import annotations
 
 import os
 import platform
+import re
 import subprocess
+import threading
 from pathlib import Path
 from typing import Optional
 
-#: Manufacturer/model words of hypervisors and clouds (Win32_ComputerSystem, /sys/class/dmi/id/sys_vendor + product_name).
-VM_MARKERS = ("vmware", "virtualbox", "innotek", "qemu", "kvm", "xen", "parallels", "bochs", "bhyve", "amazon ec2",
-              "google compute engine", "openstack", "digitalocean", "hetzner", "nutanix", "cloudstack")
+#: Hypervisor names, matched case-insensitively as whole words against "manufacturer model".
+VM_NAMES = ("VMware", "VirtualBox", "innotek", "QEMU", "KVM", "Xen", "HVM domU", "Parallels", "Bochs", "bhyve")
 
 #: /proc/1/cgroup words of container runtimes.
-CONTAINER_MARKERS = ("docker", "kubepods", "containerd", "lxc", "libpod", "podman")
+CONTAINER_MARKERS = ("docker", "kubepods", "containerd", "lxc")
+
+_VM_NAME = re.compile(r"\b(?:" + "|".join(re.escape(n) for n in VM_NAMES) + r")\b", re.IGNORECASE | re.ASCII)
+_HYPER_V_MODEL = re.compile(r"\bvirtual machine\b", re.IGNORECASE | re.ASCII)
+
+#: Windows: don't flash a console window from a GUI app (CREATE_NO_WINDOW).
+CREATE_NO_WINDOW = 0x08000000
 
 
 def is_vm_vendor(manufacturer: Optional[str], model: Optional[str]) -> bool:
-    """True when a system manufacturer/model pair names a hypervisor or cloud VM (Hyper-V: Microsoft Corporation + Virtual Machine)."""
-    maker, mod = (manufacturer or "").strip().lower(), (model or "").strip().lower()
-    text = f"{maker} {mod}"
-    if any(m in text for m in VM_MARKERS):
+    """True when a system manufacturer/model pair names a hypervisor (Hyper-V guest: Microsoft Corporation + Virtual Machine)."""
+    maker, mod = (manufacturer or "").strip(), (model or "").strip()
+    if _VM_NAME.search(f"{maker} {mod}"):
         return True
-    return "microsoft" in maker and "virtual machine" in mod
+    return maker.lower() == "microsoft corporation" and bool(_HYPER_V_MODEL.search(mod))
 
 
 def cpuinfo_has_hypervisor(cpuinfo: Optional[str]) -> bool:
     """True when a /proc/cpuinfo "flags" line has the "hypervisor" flag (set by every hypervisor on x86)."""
     for line in (cpuinfo or "").splitlines():
         name, _, value = line.partition(":")
-        if name.strip().lower() in ("flags", "features") and "hypervisor" in value.split():
+        if name.strip().lower() == "flags" and "hypervisor" in value.split():
             return True
     return False
 
 
 def cgroup_is_container(cgroup: Optional[str]) -> bool:
-    """True when /proc/1/cgroup names a container runtime."""
+    """True when /proc/1/cgroup names a container runtime (docker, kubepods, containerd, lxc)."""
     text = (cgroup or "").lower()
     return any(m in text for m in CONTAINER_MARKERS)
+
+
+def is_wsl(osrelease: Optional[str]) -> bool:
+    """True when /proc/sys/kernel/osrelease is a WSL kernel ("microsoft" or "WSL"); WSL is not reported as virtual."""
+    text = (osrelease or "").lower()
+    return "microsoft" in text or "wsl" in text
 
 
 def sysctl_is_vm(value: Optional[str]) -> bool:
@@ -51,11 +67,20 @@ def parse_windows_system(output: Optional[str]) -> tuple[str, str]:
     return maker.strip(), model.strip()
 
 
+def linux_is_virtual(osrelease: Optional[str], container_file: bool, cgroup: Optional[str], sys_vendor: Optional[str],
+                     product_name: Optional[str], cpuinfo: Optional[str]) -> bool:
+    """The Linux rule on already-read files: WSL is never virtual; a container, a hypervisor name or the hypervisor flag is."""
+    if is_wsl(osrelease):
+        return False
+    return container_file or cgroup_is_container(cgroup) or is_vm_vendor(sys_vendor, product_name) or cpuinfo_has_hypervisor(cpuinfo)
+
+
 def _run(cmd: list[str]) -> Optional[str]:
-    try:
-        return subprocess.run(cmd, capture_output=True, text=True, timeout=5, check=False).stdout
-    except (OSError, subprocess.SubprocessError):
-        return None
+    """Runs a probe without a console window and with a 5-second timeout (the process is killed on timeout)."""
+    flags = CREATE_NO_WINDOW if os.name == "nt" else 0
+    result = subprocess.run(cmd, capture_output=True, text=True, timeout=5, check=False, creationflags=flags,
+                            stdin=subprocess.DEVNULL)
+    return result.stdout
 
 
 def _read(path: str) -> Optional[str]:
@@ -65,23 +90,39 @@ def _read(path: str) -> Optional[str]:
         return None
 
 
-def detect_virtual_machine() -> bool:
-    """True when this process runs in a virtual machine or a container (Windows, macOS, Linux). Never raises."""
+def _detect() -> Optional[bool]:
     try:
         system = platform.system()
         if system == "Windows":
-            out = _run(["powershell", "-NoProfile", "-Command",
+            out = _run(["powershell", "-NoProfile", "-NonInteractive", "-Command",
                         '$c = Get-CimInstance Win32_ComputerSystem; "{0}|{1}" -f $c.Manufacturer, $c.Model'])
-            return is_vm_vendor(*parse_windows_system(out))
+            maker, model = parse_windows_system(out)
+            if not maker and not model:
+                return None
+            return is_vm_vendor(maker, model)
         if system == "Darwin":
-            return sysctl_is_vm(_run(["sysctl", "-n", "kern.hv_vmm_present"]))
-        if os.path.exists("/.dockerenv") or os.path.exists("/run/.containerenv") or cgroup_is_container(_read("/proc/1/cgroup")):
-            return True
-        if is_vm_vendor(_read("/sys/class/dmi/id/sys_vendor"), _read("/sys/class/dmi/id/product_name")):
-            return True
-        return cpuinfo_has_hypervisor(_read("/proc/cpuinfo"))
-    except Exception:  # noqa: BLE001 - detection is best effort
-        return False
+            out = _run(["sysctl", "-n", "kern.hv_vmm_present"])
+            return sysctl_is_vm(out) if out and out.strip() else None
+        return linux_is_virtual(_read("/proc/sys/kernel/osrelease"),
+                                os.path.exists("/.dockerenv") or os.path.exists("/run/.containerenv"),
+                                _read("/proc/1/cgroup"), _read("/sys/class/dmi/id/sys_vendor"),
+                                _read("/sys/class/dmi/id/product_name"), _read("/proc/cpuinfo"))
+    except Exception:  # noqa: BLE001 - detection is best effort: an error or timeout means "not detected"
+        return None
 
 
-__all__ = ["cgroup_is_container", "cpuinfo_has_hypervisor", "detect_virtual_machine", "is_vm_vendor", "parse_windows_system", "sysctl_is_vm"]
+_lock = threading.Lock()
+_cached: list = []
+
+
+def detect_virtual_machine() -> Optional[bool]:
+    """True in a virtual machine or a container, False when not, None when it can't be told (error or timeout; then nothing is
+    sent). Runs once per process; never raises."""
+    with _lock:
+        if not _cached:
+            _cached.append(_detect())
+        return _cached[0]
+
+
+__all__ = ["cgroup_is_container", "cpuinfo_has_hypervisor", "detect_virtual_machine", "is_vm_vendor", "is_wsl", "linux_is_virtual",
+           "parse_windows_system", "sysctl_is_vm"]

@@ -17,6 +17,7 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode/utf8"
 )
 
 // Unavailable is sent for a fingerprint component that couldn't be read; it never matches.
@@ -101,8 +102,9 @@ type Payload struct {
 	Overage bool `json:"overage,omitempty"`
 }
 
-// IsTrial reports a keyless trial or a license of kind "trial".
-func (p *Payload) IsTrial() bool { return p.Trial || p.Kind == "trial" }
+// IsTrial reports a keyless trial (the token's trial: true): never refreshed, removed only locally. A keyed license of kind
+// "trial" is an ordinary license.
+func (p *Payload) IsTrial() bool { return p.Trial }
 
 // InGrace reports that the license expired and works until GraceUntil.
 func (p *Payload) InGrace() bool { return p.GraceUntil != nil }
@@ -253,10 +255,11 @@ func versionParts(v string) []int {
 	return parts
 }
 
-// IsVersion reports a dotted numeric version ("1.10.2", "2.0-beta") as the server accepts it.
+// IsVersion reports a version the server accepts (test-vectors/versions.json): after trimming, 1-50 characters starting
+// with an ASCII digit ("1.10.2", "2.0-beta").
 func IsVersion(v string) bool {
 	t := strings.TrimSpace(v)
-	return len(v) > 0 && len(v) <= 50 && t != "" && t[0] >= '0' && t[0] <= '9' && len(versionParts(v)) > 0
+	return len(t) > 0 && utf8.RuneCountInString(t) <= 50 && t[0] >= '0' && t[0] <= '9'
 }
 
 // CompareVersions returns -1, 0 or 1: "1.10.2" > "1.9"; missing parts are 0; anything after the numbers (-beta) is ignored.

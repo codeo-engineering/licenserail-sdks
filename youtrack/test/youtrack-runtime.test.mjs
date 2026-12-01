@@ -157,6 +157,57 @@ test('license rules: maxAppVersion refuses a newer app, expired and grace licens
   assert.deepEqual([grace.response.body.valid, grace.response.body.inGrace, grace.response.body.graceUntil], [true, true, graceUntil])
 })
 
+test('consume: uses are counted on the server; refusals without a request; only revoking codes remove the license', () => {
+  deliver(200, { token: token({ maxUses: 50, uses: 4 }) })
+  const before = calls.length
+  assert.equal(lr.consume(ctx(), 0), false)
+  assert.equal(lr.consume(ctx(), 1.5), false)
+  assert.equal(calls.length, before)   // nothing sent
+  const refused = ctx()
+  endpoint('status', 'GET').handle(refused)
+  assert.equal(refused.response.body.lastError.code, 'bad_request')
+
+  assert.equal(lr.consume(ctx(), 3), true)
+  const call = calls.at(-1)
+  assert.equal(call.base + call.uri, 'https://api.example/api/client/v2/use')
+  assert.equal(call.bearer, null)
+  assert.ok(call.headers['LicenseRail-Installation'].startsWith('youtrack:'))
+  const body = JSON.parse(call.payload)
+  assert.equal(body.count, 3)
+  assert.ok(body.token)
+  assert.equal(body.fingerprint.os, 'youtrack')
+  assert.equal(call.callback, 'licenserailUsed')
+  deliver(200, { uses: 7, maxUses: 50 })
+  const used = ctx()
+  endpoint('status', 'GET').handle(used)
+  assert.deepEqual([used.response.body.uses, used.response.body.maxUses, used.response.body.lastError, used.response.body.pending], [7, 50, null, null])
+
+  assert.equal(lr.consume(ctx()), true)
+  assert.equal(JSON.parse(calls.at(-1).payload).count, 1)
+  deliver(403, { code: 'use_limit_reached', message: 'All uses of this license are used up.' })
+  const limit = ctx()
+  endpoint('status', 'GET').handle(limit)
+  assert.equal(limit.response.body.valid, true)   // kept
+  assert.equal(limit.response.body.lastError.code, 'use_limit_reached')
+
+  lr.consume(ctx())
+  deliver(403, { code: 'license_revoked', message: 'The license has been revoked.' })
+  const revoked = ctx()
+  endpoint('status', 'GET').handle(revoked)
+  assert.equal(revoked.response.body.status, 'Missing')
+  assert.equal(lr.consume(ctx()), false)   // no license: nothing sent
+  const none = ctx()
+  endpoint('status', 'GET').handle(none)
+  assert.equal(none.response.body.lastError.code, 'no_license')
+
+  // Get the license back for the next test.
+  lr.activate(ctx())
+  deliver(200, { token: token() })
+  const back = ctx()
+  endpoint('status', 'GET').handle(back)
+  assert.equal(back.response.body.uses, null)   // the token's counter again
+})
+
 test('a revoked license is removed; a trial uses the key id and no key', () => {
   report.asyncFunctions.licenserailRefresh(ctx())
   deliver(403, { code: 'license_revoked', message: 'The license has been revoked.' })

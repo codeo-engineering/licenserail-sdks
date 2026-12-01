@@ -5,7 +5,20 @@ use serde_json::{json, Value};
 use std::path::PathBuf;
 use std::time::Duration;
 
-/// Client options. `server_url`, `product` and `public_key_pem` are required.
+/// Client options. `server_url`, `vendor`, `product` and `public_key_pem` are required.
+///
+/// New options are added in minor versions, so build it with `..Default::default()` (or `..Options::default()`) after the
+/// fields you set; a struct literal that lists every field stops compiling when one is added:
+///
+/// ```no_run
+/// let opts = licenserail::Options {
+///     server_url: "https://api.licenserail.com".into(),
+///     vendor: "ten_...".into(),
+///     product: "my-app".into(),
+///     public_key_pem: std::fs::read_to_string("public-key.pem").unwrap(),
+///     ..Default::default()
+/// };
+/// ```
 #[derive(Clone)]
 pub struct Options {
     pub server_url: String,
@@ -177,7 +190,7 @@ impl LicenseClient {
             return None;
         }
         if self.vm.is_none() {
-            self.vm = Some(crate::detect_virtual_machine());
+            self.vm = crate::virtualization::detect_cached();
         }
         self.vm
     }
@@ -273,8 +286,16 @@ impl LicenseClient {
     }
 
     /// Floating: keeps this device's seat for offline use for `hours` (up to the license's limit); stores the new token.
+    /// Checked locally first: no license gives `no_license`, a license that isn't floating `borrow_not_allowed`, 0 hours
+    /// `bad_request` (the server enforces the license's maximum).
     pub fn borrow(&mut self, hours: u32) -> ActivationResult {
         let Some(token) = self.read("license.lic") else { return fail("no_license", "No license is activated on this device.") };
+        if !verify_token(&token, &self.key).map_or(false, |p| p.is_floating()) {
+            return fail("borrow_not_allowed", &error_message("borrow_not_allowed", None));
+        }
+        if hours < 1 {
+            return fail("bad_request", "Borrow for at least one hour.");
+        }
         let body = json!({ "token": token, "fingerprint": self.fingerprint(), "hours": hours, "appVersion": self.opts.app_version,
             "clientTime": client_time() });
         match self.post("/api/client/v2/floating/borrow", &body) {
@@ -298,10 +319,14 @@ impl LicenseClient {
         self.deactivate()
     }
 
-    /// Use counting: records `count` uses of the license; error code `use_limit_reached` when they're used up.
+    /// Use counting: records `count` uses of the license; error code `use_limit_reached` when they're used up, `bad_request`
+    /// (without a request) for a count of 0. Only revoking codes remove the local license.
     pub fn consume(&mut self, count: u32) -> UseResult {
         let Some(token) = self.read("license.lic") else { return use_fail("no_license", "No license is activated on this device.") };
-        let body = json!({ "token": token, "fingerprint": self.fingerprint(), "count": count.max(1) });
+        if count < 1 {
+            return use_fail("bad_request", "count must be at least 1.");
+        }
+        let body = json!({ "token": token, "fingerprint": self.fingerprint(), "count": count });
         match self.post("/api/client/v2/use", &body) {
             Err(_) => use_fail("network", "Could not connect to the license server."),
             Ok((false, v)) => {
@@ -351,7 +376,12 @@ impl LicenseClient {
     /// Fresh token now (floating: a heartbeat; call every lease/2 while the app runs).
     pub fn refresh(&mut self, anomalies: Option<Vec<&str>>) -> Result<(), String> {
         let Some(token) = self.read("license.lic") else { return Ok(()) };
-        let floating = verify_token(&token, &self.key).map_or(false, |p| p.is_floating());
+        let payload = verify_token(&token, &self.key);
+        if payload.as_ref().map_or(false, |p| p.trial == Some(true)) {
+            // A keyless trial is never refreshed: the server would refuse its token with invalid_token, a revoking code.
+            return Ok(());
+        }
+        let floating = payload.map_or(false, |p| p.is_floating());
         let path = if floating { "/api/client/v2/floating/heartbeat" } else { "/api/client/v2/refresh" };
         let body = json!({ "token": token, "fingerprint": self.fingerprint(), "appVersion": self.opts.app_version, "anomalies": anomalies,
             "clientTime": client_time() });

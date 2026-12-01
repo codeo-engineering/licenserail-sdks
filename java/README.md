@@ -20,15 +20,20 @@ boolean canExport = client.license() != null && client.license().hasFeature("exp
 - `activate(key)` on the license screen; floating licenses are checked out and kept alive automatically where the platform allows.
 - `deactivate()` frees the seat (needs internet).
 - `startTrial()` starts (or gets back) this device's keyless trial; set `.keyId(...)` (the environment's public key id). The trial
-  token is stored and checked like a license: `license().isTrial()`, valid until `expiresAt`, never refreshed.
+  token is stored and checked like a license: `license().isTrial()` (the token says `trial: true`), valid until `expiresAt`, never
+  refreshed. A keyed license of kind `trial` is an ordinary license: it refreshes and `deactivate()` frees its seat on the server.
 - Floating: `borrow(hours)` keeps the seat for offline use (`license().borrowedUntil()`); `deactivate()` returns it early.
-- Use counts: `consume(count)` returns `UseResult(uses, maxUses)`; `use_limit_reached` once they're used up.
+- Use counts: `consume(count)` returns `UseResult(uses, maxUses)`; `use_limit_reached` once they're used up. Without a license
+  `consume` and `borrow` return `no_license`.
 - Offline the token's `matching` (strict/loose) and `maxAppVersion` are applied (a newer `appVersion` gives
   `Status.AppVersionNotAllowed`). `license().isExpired()` (expired but kept working), `isInGrace()`/`graceUntil()`, `maxUses()`/`uses()`
   and `isOverage()` tell the app what to show.
-- Virtual machines and containers are detected (best effort, no admin rights) and sent as `virtualMachine` with activations,
+- Virtual machines and containers are detected (best effort, no admin rights; hypervisor names only, not cloud vendors; WSL is not
+  virtual; once per process on a background thread, PowerShell killed after 5 s) and sent as `virtualMachine` with activations,
   checkouts and trials (`client.virtualMachine()`); `.virtualMachine(true|false)` overrides it, `.detectVirtualMachine(false)` turns it
   off. Every call sends the device clock as `clientTime`.
+- New in this version: `Licensing.Status.AppVersionNotAllowed`; an exhaustive `switch` over `Status` needs a case for it. The
+  0.1.3 `LicenseOptions` constructor (10 parameters) still works; prefer `LicenseOptions.builder()`.
 - Server refusals come back as `errorCode` (constants in `ErrorCodes`, e.g. `device_banned`, `license_locked`, `clock_offset`,
   `app_version_not_allowed`, `location_not_allowed`, `seat_cooling_down`, `deactivation_limit_reached`, `virtual_machine_not_allowed`,
   `ip_blocked`); they keep the local license. `lastErrorCode()` holds the last refused refresh.

@@ -17,7 +17,7 @@ from cryptography.hazmat.primitives.asymmetric.utils import decode_dss_signature
 from licenserail import License, LicenseClient  # noqa: E402
 from licenserail.core import Fingerprint, compare_versions, evaluate, is_version  # noqa: E402
 from licenserail.virtualization import (  # noqa: E402
-    cgroup_is_container, cpuinfo_has_hypervisor, is_vm_vendor, parse_windows_system, sysctl_is_vm,
+    cgroup_is_container, cpuinfo_has_hypervisor, is_vm_vendor, is_wsl, linux_is_virtual, parse_windows_system, sysctl_is_vm,
 )
 
 NOW = datetime(2026, 12, 1, 12, 0, tzinfo=timezone.utc)
@@ -36,9 +36,14 @@ class Detection(unittest.TestCase):
     def test_vendors(self):
         for maker, model in [("VMware, Inc.", "VMware Virtual Platform"), ("innotek GmbH", "VirtualBox"), ("QEMU", "Standard PC (Q35 + ICH9, 2009)"),
                              ("Red Hat", "KVM"), ("Xen", "HVM domU"), ("Parallels Software International Inc.", "Parallels Virtual Platform"),
-                             ("Microsoft Corporation", "Virtual Machine"), ("Amazon EC2", "t3.micro"), ("Google", "Google Compute Engine")]:
+                             ("Microsoft Corporation", "Virtual Machine"), ("QEMU", "KVM Virtual Machine"), ("BHYVE", "BHYVE"),
+                             ("Bochs", "Bochs"), ("vmware, inc.", "vmware7,1")]:
             self.assertTrue(is_vm_vendor(maker, model), (maker, model))
-        for maker, model in [("Dell Inc.", "XPS 15 9530"), ("Microsoft Corporation", "Surface Laptop 5"), ("LENOVO", "20XW"), ("", ""), (None, None)]:
+        for maker, model in [("Dell Inc.", "XPS 15 9530"), ("Microsoft Corporation", "Surface Laptop 5"), ("LENOVO", "20XW"), ("", ""), (None, None),
+                             # Hyper-V / VBS hosts report their real hardware; cloud vendors also sell bare metal
+                             ("Microsoft Corporation", "Surface Pro 9"), ("ASUSTeK COMPUTER INC.", "ROG Strix"),
+                             ("Amazon EC2", "m5.metal"), ("Google", "Google Compute Engine"), ("DigitalOcean", "Droplet"),
+                             ("Hetzner", "AX41"), ("Contoso", "Virtual Machine"), ("Xenon Systems", "Kvmark 3"), ("Fooqemu", "parallelsx")]:
             self.assertFalse(is_vm_vendor(maker, model), (maker, model))
 
     def test_windows_output(self):
@@ -53,7 +58,24 @@ class Detection(unittest.TestCase):
     def test_cgroup(self):
         self.assertTrue(cgroup_is_container("12:pids:/docker/3f2a\n"))
         self.assertTrue(cgroup_is_container("0::/kubepods/besteffort/pod1\n"))
+        self.assertTrue(cgroup_is_container("0::/system.slice/containerd.service\n"))
+        self.assertTrue(cgroup_is_container("0::/lxc.payload.c1\n"))
         self.assertFalse(cgroup_is_container("0::/init.scope\n"))
+
+    def test_wsl(self):
+        self.assertTrue(is_wsl("5.15.153.1-microsoft-standard-WSL2\n"))
+        self.assertTrue(is_wsl("4.4.0-19041-Microsoft"))
+        self.assertFalse(is_wsl("6.8.0-45-generic"))
+        self.assertFalse(is_wsl(None))
+        wsl_cpu = "flags\t\t: fpu vme hypervisor\n"
+        # WSL2 sets the hypervisor flag (and Docker in WSL a container marker), but it is not reported as virtual
+        self.assertFalse(linux_is_virtual("5.15.153.1-microsoft-standard-WSL2", True, "0::/docker/1", "", "", wsl_cpu))
+        self.assertTrue(linux_is_virtual("6.8.0-45-generic", False, "0::/init.scope", "QEMU", "Standard PC", ""))
+        self.assertTrue(linux_is_virtual("6.8.0-45-generic", False, "0::/", "", "", wsl_cpu))
+        self.assertTrue(linux_is_virtual("6.8.0-45-generic", True, "0::/", None, None, None))
+        self.assertTrue(linux_is_virtual("6.8.0-45-generic", False, "0::/kubepods/besteffort/pod1", None, None, None))
+        self.assertFalse(linux_is_virtual("6.8.0-45-generic", False, "0::/init.scope", "Dell Inc.", "PowerEdge R650", "flags\t: fpu vme\n"))
+        self.assertFalse(linux_is_virtual(None, False, None, "Amazon EC2", "m5.metal", None))
 
     def test_sysctl(self):
         self.assertTrue(sysctl_is_vm("1\n"))
@@ -101,6 +123,7 @@ class Rules(unittest.TestCase):
         self.assertEqual((lic.max_uses, lic.uses, lic.overage, lic.matching), (10, 4, True, "loose"))
         self.assertEqual(License(payload()).matching, "default")
         self.assertTrue(License(payload(kind="trial", trial=True)).is_trial)
+        self.assertFalse(License(payload(kind="trial")).is_trial)  # a keyed trial license is an ordinary license
 
 
 # ------------------------------------------------------------------ requests against a local server
@@ -242,6 +265,45 @@ class Requests(unittest.TestCase):
         self.server.responses["/api/client/v2/floating/borrow"] = (403, {"code": "borrow_not_allowed"})
         r = c.borrow(8)
         self.assertEqual((r.success, r.error_code, r.message), (False, "borrow_not_allowed", "This license can't be borrowed for offline use."))
+        self.assertFalse(any(p == "/api/client/v2/floating/borrow" for p, _ in self.server.requests))  # refused locally: not floating
+
+    def test_local_refusals(self):
+        c = self.client()
+        self.assertEqual(c.borrow(8).error_code, "no_license")
+        self.assertEqual(c.consume().error_code, "no_license")
+        self.server.responses["/api/client/v2/activate"] = (200, {"token": sign(payload(floating=True))})
+        c.activate("K-1")
+        c._stop_heartbeat()
+        self.assertEqual(c.borrow(0).error_code, "bad_request")
+        self.assertEqual(c.consume(0).error_code, "bad_request")
+        self.assertEqual(c.consume(-2).error_code, "bad_request")
+        self.assertEqual([p for p, _ in self.server.requests], ["/api/client/v2/activate"])
+        self.server.responses["/api/client/v2/floating/borrow"] = (403, {"code": "borrow_not_allowed"})
+        self.assertEqual(c.borrow(500).error_code, "borrow_not_allowed")  # the server enforces the maximum
+        self.assertIsNotNone(c.license)  # not a revoking code
+        self.server.responses["/api/client/v2/use"] = (403, {"code": "license_revoked", "message": "Revoked."})
+        self.assertEqual(c.consume().error_code, "license_revoked")
+        self.assertIsNone(c.license)  # a revoking code removes it
+
+    def test_trial_refresh_is_local(self):
+        self.server.responses["/api/client/v2/trial"] = (200, {"token": sign(payload(kind="trial", trial=True, licenseKey=""))})
+        c = self.client()
+        self.assertTrue(c.start_trial().success)
+        c.refresh()
+        self.assertEqual([p for p, _ in self.server.requests], ["/api/client/v2/trial"])
+        self.assertIsNotNone(c.license)
+
+    def test_keyed_trial_is_ordinary(self):
+        keyed = sign(payload(kind="trial"))
+        self.server.responses["/api/client/v2/activate"] = (200, {"token": keyed})
+        self.server.responses["/api/client/v2/refresh"] = (200, {"token": keyed})
+        self.server.responses["/api/client/v2/deactivate"] = (200, {})
+        c = self.client()
+        self.assertTrue(c.activate("K-1").success)
+        c.refresh()
+        self.assertTrue(c.deactivate().success)
+        self.assertEqual([p for p, _ in self.server.requests],
+                         ["/api/client/v2/activate", "/api/client/v2/refresh", "/api/client/v2/deactivate"])
 
     def test_refresh_body(self):
         self.server.responses["/api/client/v2/activate"] = (200, {"token": sign(payload())})

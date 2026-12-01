@@ -1,5 +1,6 @@
 use chrono::{DateTime, Utc};
-use licenserail::{evaluate, hash_component, parse_public_key, verify_token, Fingerprint};
+use licenserail::{compare_versions, evaluate, hash_component, is_version, parse_public_key, verify_token, Fingerprint};
+use std::cmp::Ordering;
 use serde_json::Value;
 
 fn load(name: &str) -> Value {
@@ -55,6 +56,28 @@ fn matching_strategies() {
         let r: Fingerprint = serde_json::from_value(c["registered"].clone()).unwrap();
         let p: Fingerprint = serde_json::from_value(c["presented"].clone()).unwrap();
         assert_eq!(r.matches_with(&p, c["strategy"].as_str()), c["matches"].as_bool().unwrap(), "{}", c["name"]);
+    }
+}
+
+#[test]
+fn versions() {
+    let v = load("versions.json");
+    let valid = v["isVersion"].as_array().unwrap();
+    let compare = v["compare"].as_array().unwrap();
+    assert!(!valid.is_empty() && !compare.is_empty());
+    for c in valid {
+        let version = c["version"].as_str().unwrap();
+        assert_eq!(is_version(version), c["valid"].as_bool().unwrap(), "isVersion({version:?})");
+    }
+    let sign = |o: Ordering| match o {
+        Ordering::Less => -1,
+        Ordering::Equal => 0,
+        Ordering::Greater => 1,
+    };
+    for c in compare {
+        let (a, b, want) = (c["a"].as_str().unwrap(), c["b"].as_str().unwrap(), c["sign"].as_i64().unwrap());
+        assert_eq!(sign(compare_versions(a, b)), want, "compare({a:?}, {b:?})");
+        assert_eq!(sign(compare_versions(b, a)), -want, "compare({b:?}, {a:?})");
     }
 }
 

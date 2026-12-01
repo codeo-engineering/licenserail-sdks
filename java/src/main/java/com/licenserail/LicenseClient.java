@@ -49,8 +49,11 @@ public final class LicenseClient {
         public boolean hasFeature(String code) { return features().contains(code); }
         /** "full" or "trial". */
         public String kind() { return (String) payload.get("kind"); }
-        /** A keyless trial (startTrial): valid until expiresAt, never refreshed. */
-        public boolean isTrial() { return Boolean.TRUE.equals(payload.get("trial")) || "trial".equals(payload.get("kind")); }
+        /**
+         * A keyless trial (startTrial; the token's {@code trial: true}): valid until expiresAt, never refreshed. A keyed license of
+         * kind "trial" is not one: it refreshes and deactivates on the server like any license.
+         */
+        public boolean isTrial() { return Boolean.TRUE.equals(payload.get("trial")); }
         /** Device matching applied offline: "strict", "loose" or null (default). */
         public String matching() { return (String) payload.get("matching"); }
         /** The newest app version this license may run (null = any). */
@@ -86,6 +89,7 @@ public final class LicenseClient {
         this.dir = options.storageDir() != null ? options.storageDir()
             : Path.of(System.getProperty("user.home"), ".licenserail", options.product());
         this.fingerprintSupplier = options.fingerprint() != null ? options.fingerprint() : () -> Fingerprints.collect(options.vendor(), options.product());
+        if (options.virtualMachine() == null && options.detectVirtualMachine()) VirtualMachines.start(); // off this thread, once per process
     }
 
     private Licensing.Fingerprint fingerprint() { if (fp == null) fp = fingerprintSupplier.get(); return fp; }
@@ -251,6 +255,7 @@ public final class LicenseClient {
      */
     public ActivationResult borrow(int hours) {
         String token = read("license.lic");
+        if (token == null) return new ActivationResult(false, ErrorCodes.NO_LICENSE, "There is no license on this device.");
         Map<String, Object> p = Licensing.verifyToken(token, key);
         if (p == null || !Boolean.TRUE.equals(p.get("floating")))
             return new ActivationResult(false, ErrorCodes.BORROW_NOT_ALLOWED, "Only a floating license can be borrowed.");
@@ -276,7 +281,7 @@ public final class LicenseClient {
     /** Licenses with a use limit: counts {@code count} uses on the server; use_limit_reached once they're used up. */
     public UseResult consume(int count) {
         String token = read("license.lic");
-        if (token == null) return new UseResult(false, null, null, "no_license", "There is no license on this device.");
+        if (token == null) return new UseResult(false, null, null, ErrorCodes.NO_LICENSE, "There is no license on this device.");
         Map<String, Object> body = new LinkedHashMap<>();
         body.put("token", token);
         body.put("fingerprint", fingerprint().toMap());

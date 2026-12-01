@@ -5,7 +5,9 @@ import unittest
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1] / "src"))
 
-from licenserail.core import Fingerprint, evaluate, fingerprint_matches, hash_component, parse_time, verify_token  # noqa: E402
+from licenserail.core import (  # noqa: E402
+    Fingerprint, compare_versions, evaluate, fingerprint_matches, hash_component, is_version, parse_time, verify_token,
+)
 
 VECTORS = pathlib.Path(__file__).resolve().parents[2] / "test-vectors"
 
@@ -35,6 +37,14 @@ class Vectors(unittest.TestCase):
         for c in load("match-strategies.json")["cases"]:
             got = fingerprint_matches(Fingerprint.from_json(c["registered"]), Fingerprint.from_json(c["presented"]), c["strategy"])
             self.assertEqual(got, c["matches"], c["name"])
+
+    def test_versions(self):
+        v = load("versions.json")
+        for c in v["isVersion"]:
+            self.assertEqual(is_version(c["version"]), c["valid"], repr(c["version"]))
+        for c in v["compare"]:
+            self.assertEqual(compare_versions(c["a"], c["b"]), c["sign"], c)
+            self.assertEqual(compare_versions(c["b"], c["a"]), -c["sign"], c)
 
     def test_evaluate(self):
         v = load("evaluate.json")

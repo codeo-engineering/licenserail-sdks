@@ -1,5 +1,5 @@
 {
-  "description": "registered.Matches(presented, strategy), the token's 'matching' field (absent = default). default: as match.json. strict: every part the registered fingerprint has (not 'none'/empty) must be equal, and it must have at least one. loose: any one part equal. os: when both sides have one they must be equal (case-insensitive). Host installations (os youtrack) always match exactly: same platform and machineId, whatever the strategy.",
+  "description": "registered.Matches(presented, strategy), the token's 'matching' field (absent = default). default: as match.json. strict: every part the registered fingerprint has (not 'none'/empty) must be equal, and it must have at least one. loose: any one part equal. os: when both sides have one they must be equal (case-insensitive). Host installations (os youtrack) always match exactly: same platform and machineId, whatever the strategy. A null or unknown strategy is default. Empty strings count like 'none'. When either side is a host installation, the host rule applies (exact match of platform and machineId).",
   "cases": [
     {
       "name": "strict: identical",
@@ -245,6 +245,120 @@
         "hostName": "none",
         "boardId": "none",
         "os": "youtrack"
+      },
+      "matches": false
+    },
+    {
+      "name": "null strategy = default",
+      "strategy": null,
+      "registered": {
+        "machineId": "a",
+        "diskId": "b",
+        "hostName": "c",
+        "boardId": "d",
+        "os": "windows"
+      },
+      "presented": {
+        "machineId": "x",
+        "diskId": "y",
+        "hostName": "c",
+        "boardId": "d",
+        "os": "windows"
+      },
+      "matches": true
+    },
+    {
+      "name": "unknown strategy = default",
+      "strategy": "fuzzy",
+      "registered": {
+        "machineId": "a",
+        "diskId": "b",
+        "hostName": "c",
+        "boardId": "d",
+        "os": "windows"
+      },
+      "presented": {
+        "machineId": "x",
+        "diskId": "y",
+        "hostName": "z",
+        "boardId": "d",
+        "os": "windows"
+      },
+      "matches": false
+    },
+    {
+      "name": "strict: host on one side only (registered computer)",
+      "strategy": "strict",
+      "registered": {
+        "machineId": "a",
+        "diskId": "b",
+        "hostName": "c",
+        "boardId": "d",
+        "os": "windows"
+      },
+      "presented": {
+        "machineId": "a",
+        "diskId": "none",
+        "hostName": "none",
+        "boardId": "none",
+        "os": "youtrack"
+      },
+      "matches": false
+    },
+    {
+      "name": "strict: host on one side only (registered host)",
+      "strategy": "strict",
+      "registered": {
+        "machineId": "a",
+        "diskId": "none",
+        "hostName": "none",
+        "boardId": "none",
+        "os": "youtrack"
+      },
+      "presented": {
+        "machineId": "a",
+        "diskId": "b",
+        "hostName": "c",
+        "boardId": "d",
+        "os": "windows"
+      },
+      "matches": false
+    },
+    {
+      "name": "strict: empty parts are not required",
+      "strategy": "strict",
+      "registered": {
+        "machineId": "a",
+        "diskId": "b",
+        "hostName": "",
+        "boardId": "d",
+        "os": "windows"
+      },
+      "presented": {
+        "machineId": "a",
+        "diskId": "b",
+        "hostName": "zz",
+        "boardId": "d",
+        "os": "windows"
+      },
+      "matches": true
+    },
+    {
+      "name": "loose: empty never matches",
+      "strategy": "loose",
+      "registered": {
+        "machineId": "",
+        "diskId": "b",
+        "hostName": "c",
+        "boardId": "d",
+        "os": "windows"
+      },
+      "presented": {
+        "machineId": "",
+        "diskId": "x",
+        "hostName": "y",
+        "boardId": "z",
+        "os": "windows"
       },
       "matches": false
     }
