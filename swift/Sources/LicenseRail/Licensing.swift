@@ -1,8 +1,3 @@
-#if canImport(CryptoKit)
-import CryptoKit
-#else
-import Crypto  // swift-crypto (Linux): the same API as CryptoKit
-#endif
 import Foundation
 
 /// Hashed device components.
@@ -139,16 +134,16 @@ public enum Licensing {
         return Data(base64Encoded: t)
     }
 
-    public static func publicKey(pem: String) throws -> P256.Signing.PublicKey {
-        try P256.Signing.PublicKey(pemRepresentation: pem)
+    /// Throws `LicenseRailError.signingUnavailable` on platforms without CryptoKit or swift-crypto (see Signing.swift).
+    public static func publicKey(pem: String) throws -> LicensePublicKey {
+        try Signing.publicKey(pem: pem)
     }
 
     /// Verifies ECDSA P-256 / SHA-256 (IEEE P1363 r||s) over the ASCII encoded body; returns the payload or nil.
-    public static func verify(token: String, key: P256.Signing.PublicKey) -> LicensePayload? {
+    public static func verify(token: String, key: LicensePublicKey) -> LicensePayload? {
         let parts = token.trimmingCharacters(in: .whitespacesAndNewlines).split(separator: ".", omittingEmptySubsequences: false)
         guard parts.count == 2, let sigData = base64url(parts[1]), sigData.count == 64, let body = base64url(parts[0]),
-              let sig = try? P256.Signing.ECDSASignature(rawRepresentation: sigData),
-              key.isValidSignature(sig, for: Data(parts[0].utf8)) else { return nil }
+              Signing.isValid(signature: sigData, message: Data(parts[0].utf8), key: key) else { return nil }
         return LicensePayload(data: body)
     }
 
@@ -156,7 +151,7 @@ public enum Licensing {
     /// `vendor` is the organization ID (ten_..., never changes).
     public static func hashComponent(vendor: String, product: String, part: String, raw: String?) -> String {
         guard let t = raw?.trimmingCharacters(in: .whitespacesAndNewlines), !t.isEmpty else { return unavailable }
-        let digest = SHA256.hash(data: Data("\(vendor):\(product):\(part):\(t.uppercased(with: Locale(identifier: "en_US_POSIX")))".utf8))
+        let digest = Signing.sha256(Data("\(vendor):\(product):\(part):\(t.uppercased(with: Locale(identifier: "en_US_POSIX")))".utf8))
         return digest.map { String(format: "%02x", $0) }.joined()
     }
 
@@ -228,8 +223,8 @@ public enum Licensing {
     }
 
     static func historyMac(_ ms: String, vendor: String, product: String, machine: Fingerprint) -> String {
-        let key = SymmetricKey(data: SHA256.hash(data: Data("\(vendor):run-history:\(product):\(machine.machineId):\(machine.boardId)".utf8)))
-        let mac = HMAC<SHA256>.authenticationCode(for: Data(ms.utf8), using: key)
+        let key = Signing.sha256(Data("\(vendor):run-history:\(product):\(machine.machineId):\(machine.boardId)".utf8))
+        let mac = Signing.hmacSHA256(key: key, data: Data(ms.utf8))
         return String(mac.map { String(format: "%02X", $0) }.joined().prefix(32))
     }
 }

@@ -1,5 +1,5 @@
 {
-  "description": "The server's app version rules (LicenseRules). isVersion(v): after trimming whitespace, 1-50 characters and the first character is an ASCII digit 0-9. compare(a, b): strip leading 'v'/'V' after trimming, keep the leading run of ASCII digits and dots, split on '.', drop empty parts; each part is parsed as a signed 32-bit integer, and a part that doesn't fit (more than 2147483647) counts as 0; missing parts are 0; compare part by part. Anything after the run (-beta, +build) is ignored. sign(compare) is -1, 0 or 1. Trimming removes Unicode whitespace (incl. U+00A0 no-break space, tabs, newlines); the 50-character limit counts UTF-16 code units of the trimmed text.",
+  "description": "The server's app version rules (LicenseRules). isVersion(v): after trimming whitespace, 1-50 characters and the first character is an ASCII digit 0-9. compare(a, b): strip leading 'v'/'V' after trimming, keep the leading run of ASCII digits and dots, split on '.', drop empty parts; each part is parsed as a signed 32-bit integer, and a part that doesn't fit (more than 2147483647) counts as 0; missing parts are 0; compare part by part. Anything after the run (-beta, +build) is ignored. sign(compare) is -1, 0 or 1. Trimming removes Unicode whitespace (incl. U+00A0 no-break space, tabs, newlines); the 50-character limit counts UTF-16 code units of the trimmed text. A character outside the Basic Multilingual Plane (e.g. an emoji) counts as 2. U+FEFF is not whitespace (not trimmed).",
   "isVersion": [
     {
       "version": "2.4",
@@ -46,16 +46,24 @@
       "valid": true
     },
     {
-      "version": "111111111111111111111111111111111111111111111111111",
-      "valid": false
-    },
-    {
       "version": " 2.0 ",
       "valid": true
     },
     {
       "version": "\t3.1\n",
       "valid": true
+    },
+    {
+      "version": "1😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀",
+      "valid": true
+    },
+    {
+      "version": "1😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀",
+      "valid": false
+    },
+    {
+      "version": "﻿1.0",
+      "valid": false
     }
   ],
   "compare": [

@@ -170,10 +170,7 @@ impl LicenseClient {
             base.join("licenserail").join(&opts.product)
         });
         let agent = ureq::AgentBuilder::new().timeout(opts.timeout).build();
-        if opts.virtual_machine.is_none() && opts.detect_virtual_machine {
-            // Off the caller's thread, once per process; activation and trial wait for it at most until its 5-second timeout.
-            crate::virtualization::start_probe();
-        }
+        // The virtual machine probe is not started here (never at app start): see warm_up_virtual_machine_detection.
         Ok(LicenseClient { fp: opts.fingerprint.clone(), opts, key, dir, agent, last_server_message: None })
     }
 
@@ -184,7 +181,18 @@ impl LicenseClient {
         self.fp.clone().unwrap()
     }
 
-    /// Whether this device is a virtual machine or container, as sent with activations and trials (None: not sent).
+    /// Starts virtual machine detection on a background thread now and returns at once. `LicenseClient::new` never starts
+    /// it; without this call it starts at the first activation (or floating checkout) or trial, which then wait for it (at
+    /// most until its 5-second timeout). Call it when the app is about to ask for a key or start a trial. Once per process;
+    /// does nothing when detection is off or `Options::virtual_machine` fixes the answer.
+    pub fn warm_up_virtual_machine_detection(&self) {
+        if self.opts.virtual_machine.is_none() && self.opts.detect_virtual_machine {
+            crate::virtualization::start_probe();
+        }
+    }
+
+    /// Whether this device is a virtual machine or container, as sent with activations and trials (None: not sent). Starts
+    /// the once-per-process probe if needed and waits for it at most until its 5-second timeout.
     pub fn virtual_machine(&mut self) -> Option<bool> {
         if self.opts.virtual_machine.is_some() {
             return self.opts.virtual_machine;

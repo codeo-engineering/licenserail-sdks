@@ -82,8 +82,9 @@ public final class LicenseClient {
     private final Supplier<Licensing.Fingerprint> fingerprintSupplier;
     private Licensing.Fingerprint fp;
     private String lastServerMessage, lastErrorCode;
-    private Boolean virtualMachine;
-    private boolean virtualMachineChecked;
+    // Written once (after the probe), read without a lock: waiting for the probe never blocks another call.
+    private volatile Boolean virtualMachine;
+    private volatile boolean virtualMachineChecked;
 
     public LicenseClient(LicenseOptions options) {
         this.options = options;
@@ -92,7 +93,8 @@ public final class LicenseClient {
         this.dir = options.storageDir() != null ? options.storageDir()
             : Path.of(System.getProperty("user.home"), ".licenserail", options.product());
         this.fingerprintSupplier = options.fingerprint() != null ? options.fingerprint() : () -> Fingerprints.collect(options.vendor(), options.product());
-        // The virtual machine probe starts the first time virtualMachine() is needed (activate, checkout, trial), once per process.
+        // Never probes here (docs/saas/license-rules.md, "When"): the virtual machine probe starts the first time virtualMachine() is
+        // needed (activate, checkout, trial) or at warmUpVirtualMachineDetection(), once per process.
     }
 
     private Licensing.Fingerprint fingerprint() { if (fp == null) fp = fingerprintSupplier.get(); return fp; }
@@ -103,15 +105,24 @@ public final class LicenseClient {
     /**
      * Whether the app runs on a virtual machine or in a container (detected once, best effort), as sent with activations, floating
      * checkouts and trials. The options' virtualMachine wins; null when detection is turned off or can't tell (then nothing is sent).
-     * The first call may wait up to about 5 seconds for the probe (once per process).
+     * The first call may wait up to about 5 seconds for the probe (once per process); it holds no lock while it waits.
      */
-    public synchronized Boolean virtualMachine() {
-        if (!virtualMachineChecked) {
-            virtualMachine = options.virtualMachine() != null ? options.virtualMachine()
-                : options.detectVirtualMachine() ? VirtualMachines.tryDetect().orElse(null) : null;
-            virtualMachineChecked = true;
-        }
-        return virtualMachine;
+    public Boolean virtualMachine() {
+        if (virtualMachineChecked) return virtualMachine;
+        Boolean v = options.virtualMachine() != null ? options.virtualMachine()
+            : options.detectVirtualMachine() ? VirtualMachines.tryDetect().orElse(null) : null;
+        virtualMachine = v; // concurrent first calls all wait for the same probe and store the same answer
+        virtualMachineChecked = true;
+        return v;
+    }
+
+    /**
+     * Starts virtual machine detection in the background now (e.g. when the license screen opens), so the first activation, checkout
+     * or trial doesn't wait for it. Returns at once; does nothing when detection is off or the options set the answer, or when the
+     * probe already ran or is running (once per process).
+     */
+    public void warmUpVirtualMachineDetection() {
+        if (options.virtualMachine() == null && options.detectVirtualMachine()) VirtualMachines.start();
     }
 
     /** The device clock as the server checks it: UTC, ISO 8601, whole seconds. */

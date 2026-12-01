@@ -214,6 +214,7 @@ public class RuleTests
         public readonly FixedClock Clock = new(T0);
         public readonly string Dir = Path.Combine(Path.GetTempPath(), "lr-dotnet-" + Guid.NewGuid().ToString("N"));
         public readonly LicenseClient Client;
+        public int Probes;
 
         public Harness(bool? vmOverride = null, bool detect = true, bool detected = true, string? keyId = "kid-1")
         {
@@ -221,7 +222,7 @@ public class RuleTests
             {
                 ServerUrl = new Uri("https://api.example/"), Vendor = "ten_x", Product = "app", PublicKeyPem = Key.ExportSubjectPublicKeyInfoPem(),
                 KeyId = keyId, StorageDirectory = Dir, AppVersion = "2.0.0", MachineName = "PC", VirtualMachine = vmOverride, DetectVirtualMachine = detect,
-            }, () => Machine, Clock, Server, () => detected);
+            }, () => Machine, Clock, Server, () => { Probes++; return detected; });
         }
 
         public string Token(LicensePayload p) => LicenseToken.Sign(p, Key);
@@ -270,6 +271,29 @@ public class RuleTests
         await off.Client.ActivateAsync("KEY");
         Assert.Null(off.Server.Requests[0].Body["virtualMachine"]);
         Assert.False(off.Client.IsVirtualMachine());
+    }
+
+    [Fact]
+    public async Task VirtualMachineProbeStartsOnlyWhenNeededOrWarmedUp()
+    {
+        using var lazy = new Harness();
+        Assert.Equal(0, lazy.Probes); // never in the constructor
+        lazy.Client.EvaluateLocal();
+        await lazy.Client.CheckAsync();
+        Assert.Equal(0, lazy.Probes); // nor at app start
+        lazy.Reply(Payload());
+        await lazy.Client.ActivateAsync("KEY");
+        Assert.Equal(1, lazy.Probes);
+
+        using var warm = new Harness();
+        warm.Client.WarmUpVirtualMachineDetection();
+        Assert.Equal(1, warm.Probes);
+
+        using var off = new Harness(detect: false);
+        off.Client.WarmUpVirtualMachineDetection();
+        using var fixedAnswer = new Harness(vmOverride: true);
+        fixedAnswer.Client.WarmUpVirtualMachineDetection();
+        Assert.Equal(0, off.Probes + fixedAnswer.Probes);
     }
 
     [Fact]
@@ -525,6 +549,12 @@ public class RuleTests
         ActivationResult r = await h.Client.ActivateAsync("KEY");
         Assert.False(r.Success);
         Assert.Equal(nameof(LicenseStatus.AppVersionNotAllowed), r.ErrorCode);
+
+        // an app updated before expiry: check() refreshes online at once (refreshAfter isn't due) and gets a new cap
+        h.Reply(Payload(p => p with { MaxAppVersion = "2.0.0" }));
+        LicenseState state = await h.Client.CheckAsync();
+        Assert.Equal("/api/client/v2/refresh", h.Server.Requests[^1].Path);
+        Assert.Equal(LicenseStatus.Valid, state.Status);
     }
 
     [Theory]

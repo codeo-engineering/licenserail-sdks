@@ -140,11 +140,8 @@ func NewClient(o Options) (*Client, error) {
 		}
 		dir = filepath.Join(base, "licenserail", o.Product)
 	}
-	c := &Client{opts: o, key: key, http: &http.Client{Timeout: o.Timeout}, dir: dir, probe: processProbe}
-	if o.VirtualMachine == nil && !o.DisableVirtualMachineDetection {
-		c.probe.start() // in the background, once per process: activations and trials wait for it at most 5 seconds
-	}
-	return c, nil
+	// The virtual machine probe is not started here (never at app start): see WarmUpVirtualMachineDetection.
+	return &Client{opts: o, key: key, http: &http.Client{Timeout: o.Timeout}, dir: dir, probe: processProbe}, nil
 }
 
 func (c *Client) now() time.Time {
@@ -166,8 +163,8 @@ func (c *Client) fingerprint() Fingerprint {
 }
 
 // VirtualMachine reports whether this device is a virtual machine or container, as sent with activations and trials
-// (nil: not sent). The probe starts in the background when the client is created and runs once per process; this waits for
-// it at most 5 seconds (nil when it hasn't finished by then).
+// (nil: not sent). The probe runs once per process in the background; this starts it if needed and waits for it at most
+// 5 seconds (nil when it hasn't finished by then). Activate and StartTrial call it, holding no lock.
 func (c *Client) VirtualMachine() *bool {
 	if c.opts.VirtualMachine != nil {
 		return c.opts.VirtualMachine
@@ -176,6 +173,16 @@ func (c *Client) VirtualMachine() *bool {
 		return nil
 	}
 	return c.probe.wait(vmProbeTimeout)
+}
+
+// WarmUpVirtualMachineDetection starts virtual machine detection in the background now and returns at once. NewClient never
+// starts it; without this call it starts at the first Activate (or floating checkout) or StartTrial, which then wait for it
+// (at most 5 seconds). Call it when the app is about to ask for a key or start a trial. Once per process; it does nothing when
+// detection is disabled or Options.VirtualMachine fixes the answer.
+func (c *Client) WarmUpVirtualMachineDetection() {
+	if c.opts.VirtualMachine == nil && !c.opts.DisableVirtualMachineDetection {
+		c.probe.start()
+	}
 }
 
 func (c *Client) clientTime() string { return c.now().UTC().Format("2006-01-02T15:04:05.000Z") }

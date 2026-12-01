@@ -18,6 +18,7 @@ import java.util.Deque;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Objects;
 
 /**
  * License rules (docs/saas/license-rules.md): matching strategies (shared vectors), virtual machine detection parsing, app versions,
@@ -136,8 +137,6 @@ public final class RulesTests {
         String fifty = "1" + "é".repeat(49);
         check(Licensing.isVersion(fifty) && !Licensing.isVersion(fifty + "x") && !Licensing.isVersion("1" + "😀".repeat(25)),
             "50 UTF-16 code units (a surrogate pair counts 2)");
-        check(VirtualMachines.detect() != null && VirtualMachines.tryDetect().isPresent() == (VirtualMachines.tryDetect().orElse(null) != null),
-            "detect() never null; tryDetect() empty when unknown");
     }
 
     // ------------------------------------------------------------------ signed tokens
@@ -407,6 +406,45 @@ public final class RulesTests {
             // The 0.1.3 constructor (10 parameters) still works.
             LicenseOptions old = new LicenseOptions(url, "ten_x", "app", pem, "1.0", storage3, false, Duration.ofSeconds(5), null, () -> DEVICE);
             check(old.keyId() == null && old.virtualMachine() == null && old.detectVirtualMachine(), "LicenseOptions 10-parameter constructor");
+
+            // An app update refused offline (AppVersionNotAllowed, e.g. a maintain license capped at the version it ran): check()
+            // refreshes online at once, though the refresh isn't due yet.
+            Path storage4 = Files.createTempDirectory("licenserail-rules");
+            LicenseClient v12 = new LicenseClient(LicenseOptions.builder().serverUrl(url).vendor("ten_x").product("app").publicKeyPem(pem)
+                .appVersion("1.2").detectVirtualMachine(false).storageDir(storage4).fingerprint(() -> DEVICE).build());
+            reply(200, Map.of("token", sign(payload(Map.of("maxAppVersion", "1.2")))));
+            check(v12.activate("LR-TEST").success(), "maintain: activated at 1.2");
+            LicenseClient v13 = new LicenseClient(LicenseOptions.builder().serverUrl(url).vendor("ten_x").product("app").publicKeyPem(pem)
+                .appVersion("1.3").detectVirtualMachine(false).storageDir(storage4).fingerprint(() -> DEVICE).build());
+            check(v13.evaluateLocal().status() == Licensing.Status.AppVersionNotAllowed, "maintain: 1.3 refused offline");
+            reply(200, Map.of("token", sign(payload(Map.of("maxAppVersion", "1.3")))));
+            n = calls.size();
+            check(v13.check().isValid() && calls.size() == n + 1 && last().path().equals("/api/client/v2/refresh"),
+                "AppVersionNotAllowed: check() refreshes at once and gets the new cap");
+
+            // Virtual machine detection never starts in the constructor, nor from the warm-up when detection is off or the answer is set.
+            check(!VirtualMachines.started(), "no probe started by constructors or by clients with detection off / a fixed answer");
+            d.warmUpVirtualMachineDetection();
+            c.warmUpVirtualMachineDetection();
+            check(!VirtualMachines.started(), "warm-up: no-op when detection is off or virtualMachine is set");
+            LicenseClient w = new LicenseClient(LicenseOptions.builder().serverUrl(url).vendor("ten_x").product("app").publicKeyPem(pem)
+                .storageDir(storage4).fingerprint(() -> DEVICE).build());
+            check(!VirtualMachines.started(), "constructor with detection on: no probe yet");
+            long t0 = System.nanoTime();
+            w.warmUpVirtualMachineDetection();
+            w.warmUpVirtualMachineDetection();
+            check(VirtualMachines.started() && System.nanoTime() - t0 < 1_000_000_000L, "warm-up starts the probe in the background and returns at once");
+            Boolean[] fromOther = new Boolean[1];
+            Thread waiter = new Thread(() -> fromOther[0] = w.virtualMachine());
+            waiter.start();
+            Thread.sleep(20);
+            long t1 = System.nanoTime();
+            w.lastErrorCode(); w.license(); // other calls never wait behind the probe
+            check(System.nanoTime() - t1 < 1_000_000_000L, "other calls don't wait for the probe");
+            waiter.join(7000);
+            check(!waiter.isAlive() && Objects.equals(fromOther[0], w.virtualMachine()), "virtualMachine() gets the probe's answer");
+            check(VirtualMachines.detect() != null && VirtualMachines.tryDetect().isPresent() == (VirtualMachines.tryDetect().orElse(null) != null),
+                "detect() never null; tryDetect() empty when unknown");
         } finally {
             server.stop(0);
         }

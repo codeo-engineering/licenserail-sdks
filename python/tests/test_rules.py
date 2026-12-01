@@ -399,6 +399,15 @@ class Requests(unittest.TestCase):
         self.assertEqual(self.server.last("/api/client/v2/refresh")["clientTime"], "2026-12-01T12:00:00.000Z")
         self.assertIsNotNone(c.license)  # clock_offset keeps the license
 
+    def test_check_refreshes_at_once_on_app_version_not_allowed(self):
+        self.server.responses["/api/client/v2/activate"] = (200, {"token": sign(payload(maxAppVersion="1.1"))})
+        c = self.client()
+        c.activate("K-1")
+        self.server.responses["/api/client/v2/refresh"] = (200, {"token": sign(payload(maxAppVersion="1.2.0"))})
+        r = c.check()  # refreshAfter is not due: the refresh is for the version cap (T-S1)
+        self.assertEqual(r.status, "Valid")
+        self.assertTrue(any(p == "/api/client/v2/refresh" for p, _ in self.server.requests))
+
     def test_newer_app_version(self):
         self.server.responses["/api/client/v2/activate"] = (200, {"token": sign(payload(maxAppVersion="1.1"))})
         r = self.client().activate("K-1")
@@ -406,7 +415,8 @@ class Requests(unittest.TestCase):
 
 
 class BackgroundProbe(unittest.TestCase):
-    """N-S10: the probe starts on a background thread when the client is created; activation waits for it at most 5 s."""
+    """T-S2: the probe starts at the first activation or trial, or at warm_up_virtual_machine_detection(); never in the
+    constructor. It runs on a background thread; activation waits for it at most 5 s."""
 
     def setUp(self):
         self.saved = (virtualization._probe, virtualization._detect, virtualization.PROBE_TIMEOUT)
@@ -433,15 +443,29 @@ class BackgroundProbe(unittest.TestCase):
     def client(self):
         return LicenseClient(self.server.url, "ten_x", "app", PEM, storage_dir=self.dir.name, fingerprint=lambda: FP, now=lambda: NOW)
 
-    def test_starts_at_creation_and_runs_once(self):
+    def test_not_started_at_creation(self):
         self.client()
-        self.assertIsNotNone(virtualization._probe.thread)  # started without any call
-        self.client()
+        self.assertIsNone(virtualization._probe.thread)  # T-S2: never at app start or in the constructor
+
+    def test_started_by_activate_and_runs_once(self):
         self.release.set()
-        self.assertTrue(virtualization._probe.done.wait(2))
-        self.assertEqual(self.calls, 1)
         self.server.responses["/api/client/v2/activate"] = (200, {"token": sign(payload())})
         self.assertTrue(self.client().activate("K-1").success)
+        self.assertEqual(self.server.last("/api/client/v2/activate")["virtualMachine"], True)
+        self.assertTrue(self.client().activate("K-1").success)
+        self.assertEqual(self.calls, 1)
+
+    def test_warm_up_starts_it_and_returns_at_once(self):
+        c = self.client()
+        started = time.monotonic()
+        c.warm_up_virtual_machine_detection()
+        c.warm_up_virtual_machine_detection()
+        self.assertLess(time.monotonic() - started, 1)  # the probe is still blocked: warm-up didn't wait
+        self.assertIsNotNone(virtualization._probe.thread)
+        self.release.set()
+        self.assertTrue(virtualization._probe.done.wait(2))
+        self.server.responses["/api/client/v2/activate"] = (200, {"token": sign(payload())})
+        self.assertTrue(c.activate("K-1").success)
         self.assertEqual(self.server.last("/api/client/v2/activate")["virtualMachine"], True)
         self.assertEqual(self.calls, 1)
 
@@ -456,8 +480,10 @@ class BackgroundProbe(unittest.TestCase):
         self.assertEqual(virtualization.PROBE_TIMEOUT, 0.3)
 
     def test_not_started_when_overridden_or_disabled(self):
-        LicenseClient(self.server.url, "ten_x", "app", PEM, storage_dir=self.dir.name, fingerprint=lambda: FP, virtual_machine=False)
-        LicenseClient(self.server.url, "ten_x", "app", PEM, storage_dir=self.dir.name, fingerprint=lambda: FP, detect_virtual_machine=False)
+        LicenseClient(self.server.url, "ten_x", "app", PEM, storage_dir=self.dir.name, fingerprint=lambda: FP,
+                      virtual_machine=False).warm_up_virtual_machine_detection()
+        LicenseClient(self.server.url, "ten_x", "app", PEM, storage_dir=self.dir.name, fingerprint=lambda: FP,
+                      detect_virtual_machine=False).warm_up_virtual_machine_detection()
         self.assertIsNone(virtualization._probe.thread)
 
 

@@ -183,6 +183,17 @@ export class LicenseClient {
   }
 
   /**
+   * Starts virtual machine detection in the background and returns at once, so the first activate, checkout or trial doesn't
+   * wait for it. Optional: without it the probe starts at the first activate, checkout or trial (which then waits for it, at
+   * most the 5-second probe limit). It never runs at app start or in the constructor. Runs once per process; does nothing when
+   * detection is off or the `virtualMachine` option gives the answer.
+   */
+  warmUpVirtualMachineDetection(): void {
+    if (this.options.virtualMachine !== undefined || this.options.detectVirtualMachine === false) return
+    void detectVirtualMachine().catch(() => null)
+  }
+
+  /**
    * Whether the app runs in a virtual machine or container (best effort): the `virtualMachine` option if set, otherwise
    * detected (false when detection is off or failed). Sent with activations, floating checkouts and trials.
    */

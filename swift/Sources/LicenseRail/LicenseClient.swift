@@ -1,8 +1,3 @@
-#if canImport(CryptoKit)
-import CryptoKit
-#else
-import Crypto  // swift-crypto (Linux): the same API as CryptoKit
-#endif
 import Foundation
 #if canImport(FoundationNetworking)
 import FoundationNetworking
@@ -69,7 +64,7 @@ public final class LicenseClient {
     }
 
     private let options: Options
-    private let key: P256.Signing.PublicKey
+    private let key: LicensePublicKey
     private let dir: URL
     private lazy var fp: Fingerprint = options.fingerprint ?? LicenseClient.collectFingerprint(vendor: options.vendor, product: options.product)
     public private(set) var lastServerMessage: String?
@@ -77,7 +72,21 @@ public final class LicenseClient {
     public private(set) var lastErrorCode: String?
     /// Whether the app runs on a virtual machine (macOS), in a container (Linux) or in the simulator (iOS), detected once per process,
     /// as sent to the server. The options' `virtualMachine` wins; nil when detection is turned off or nothing could be read.
-    public private(set) lazy var virtualMachine: Bool? = options.virtualMachine ?? (options.detectVirtualMachine ? VirtualMachine.detect() : nil)
+    /// Synchronous: runs the probe on the calling thread if it hasn't run yet (activations, checkouts and trials don't use this).
+    public var virtualMachine: Bool? { options.virtualMachine ?? (options.detectVirtualMachine ? VirtualMachine.detect() : nil) }
+
+    /// Starts virtual machine detection in the background and returns at once (once per process; nothing when the options set
+    /// `virtualMachine` or turn detection off). Optional: the probe never runs at app start or in `init`, but the first activation,
+    /// checkout or trial waits for it (at most 5 seconds); call this earlier, e.g. when the activation screen opens, to avoid that.
+    public func warmUpVirtualMachineDetection() {
+        if options.virtualMachine == nil && options.detectVirtualMachine { VirtualMachine.warmUp() }
+    }
+
+    /// What activations, checkouts and trials send as `virtualMachine`: the probe runs off the caller's thread, at most 5 seconds.
+    private func virtualMachineField() async -> Bool? {
+        if let set = options.virtualMachine { return set }
+        return options.detectVirtualMachine ? await VirtualMachine.detectAsync() : nil
+    }
 
     /// The device clock as the server checks it: UTC, ISO 8601, whole seconds.
     static func clientTime(_ date: Date = Date()) -> String {
@@ -134,7 +143,7 @@ public final class LicenseClient {
         var body: [String: Any] = ["licenseKey": k, "product": options.product, "fingerprint": fpJSON(),
                                    "machineName": machineName ?? ProcessInfo.processInfo.hostName]
         body["appVersion"] = options.appVersion
-        body["virtualMachine"] = virtualMachine
+        body["virtualMachine"] = await virtualMachineField()
         body["clientTime"] = LicenseClient.clientTime()
         do {
             var (ok, data) = try await post("/api/client/v2/activate", body)
@@ -216,7 +225,7 @@ public final class LicenseClient {
         var body: [String: Any] = ["keyId": keyId, "product": options.product, "fingerprint": fpJSON(), "machineName": ProcessInfo.processInfo.hostName,
                                    "clientTime": LicenseClient.clientTime()]
         body["appVersion"] = options.appVersion
-        body["virtualMachine"] = virtualMachine
+        body["virtualMachine"] = await virtualMachineField()
         do {
             let (ok, data) = try await post("/api/client/v2/trial", body)
             guard ok else { return ActivationResult(success: false, errorCode: data["code"] as? String, message: data["message"] as? String ?? "Server error.") }

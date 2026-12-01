@@ -110,6 +110,10 @@ int licenserail_virtual_machine(licenserail_client* c) {
     return v ? (*v ? 1 : 0) : -1;
 }
 
+void licenserail_warm_up_virtual_machine_detection(licenserail_client* c) {
+    if (c) c->client.warm_up_virtual_machine_detection();
+}
+
 void licenserail_set_virtual_machine(licenserail_client* c, int value) {
     if (c) c->client.set_virtual_machine(value < 0 ? std::nullopt : std::optional<bool>(value != 0));
 }

@@ -372,7 +372,61 @@ static void client() {
     n = calls.size();
     check(k.return_borrow().error_code == "borrow_not_allowed" && calls.size() == n && std::filesystem::exists(dir / "license.lic"),
           "return_borrow on a node-locked license: refused, no request");
+
+    // An app update refused offline (AppVersionNotAllowed, e.g. a maintain license capped at the version it ran): check() refreshes
+    // online at once, though the refresh isn't due yet.
     std::filesystem::remove_all(dir, ec);
+    Options vo = off;
+    vo.app_version = "1.2";
+    Client v12(vo);
+    replies.push_back(token_reply({{"maxAppVersion", "1.2"}}));
+    check(v12.activate("LR-TEST").success, "maintain: activated at 1.2");
+    vo.app_version = "1.3";
+    Client v13(vo);
+    check(v13.evaluate_local().status == Status::AppVersionNotAllowed, "maintain: 1.3 refused offline");
+    replies.push_back(token_reply({{"maxAppVersion", "1.3"}}));
+    n = calls.size();
+    check(v13.check().valid() && calls.size() == n + 1 && ends_with(calls.back().url, "/api/client/v2/refresh"),
+          "AppVersionNotAllowed: check() refreshes at once and gets the new cap");
+    std::filesystem::remove_all(dir, ec);
+}
+
+/// Virtual machine detection never starts at construction; the warm-up starts it in the background and returns at once.
+static void warm_up() {
+    check(!virtual_machine_detection_started(), "no probe started by constructors, fixed answers or detection off");
+    Signer signer;
+    Options o;
+    o.server_url = "https://licensing.test/";
+    o.vendor = "ten_x";
+    o.product = "app";
+    o.public_key_pem = signer.pem;
+    o.storage_dir = (std::filesystem::temp_directory_path() / "licenserail-warm-up").string();
+    o.fingerprint = Fingerprint{"m", "d", "h", "b", "linux"};
+    o.virtual_machine = false;
+    Client fixed(o);
+    fixed.warm_up_virtual_machine_detection();
+    o.virtual_machine.reset();
+    o.detect_virtual_machine = false;
+    Client off(o);
+    off.warm_up_virtual_machine_detection();
+    licenserail_client* c = licenserail_create("http://127.0.0.1:9", "ten_x", "app", signer.pem.c_str(), "1.0", o.storage_dir.c_str());
+    licenserail_set_virtual_machine(c, 0);
+    licenserail_warm_up_virtual_machine_detection(c);
+    check(!virtual_machine_detection_started(), "warm-up: no-op when detection is off or the answer is set");
+    o.detect_virtual_machine = true;
+    Client on(o);
+    check(!virtual_machine_detection_started(), "constructor with detection on: no probe yet");
+    auto t0 = std::chrono::steady_clock::now();
+    on.warm_up_virtual_machine_detection();
+    on.warm_up_virtual_machine_detection();
+    licenserail_client* c2 = licenserail_create("http://127.0.0.1:9", "ten_x", "app", signer.pem.c_str(), "1.0", o.storage_dir.c_str());
+    licenserail_warm_up_virtual_machine_detection(c2);
+    check(virtual_machine_detection_started() && std::chrono::steady_clock::now() - t0 < std::chrono::seconds(1),
+          "warm-up starts the probe in the background and returns at once");
+    auto v = on.virtual_machine();
+    check(std::chrono::steady_clock::now() - t0 < std::chrono::seconds(7) && v == detect_virtual_machine(), "virtual_machine() gets the probe's answer");
+    licenserail_destroy(c);
+    licenserail_destroy(c2);
 }
 
 /// The C ABI sets licenserail_last_error_code on check and refresh refusals too (no server here: the transport is the default).
@@ -408,6 +462,7 @@ int main(int argc, char** argv) {
     tokens();
     client();
     c_api();
+    warm_up();
     std::cout << (failures == 0 ? "All " + std::to_string(checks) + " rule checks passed.\n"
                                 : std::to_string(failures) + " of " + std::to_string(checks) + " rule check(s) failed.\n");
     return failures == 0 ? 0 : 1;

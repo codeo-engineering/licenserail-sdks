@@ -46,8 +46,9 @@ expiration strategy keeps the license working), `licenseExpiresAt` (the license'
 never enforced), `entitlements`, `metadata`, `maxHostUsers`, `hostUserPolicy`,
 `hostUsersOverLimit`, `expired` (expired, but its expiration strategy keeps it working), `inGrace` / `graceUntil`,
 `maxAppVersion`, `maxUses` / `uses`, `borrowedUntil`, `overage` and `matching`. Pass `hostUsers: () => count` when the license
-is priced per host user. `state()` checks `appVersion` against the license's `maxAppVersion` (status `AppVersionNotAllowed`)
-and applies the token's `matching` (installations always match exactly). Every request carries the device clock as
+is priced per host user. `state()` checks `appVersion` against the license's `maxAppVersion` (status `AppVersionNotAllowed`;
+`refresh()` then asks the server at once instead of waiting for `refreshAfter`, so an app updated before the license expires
+gets a new cap; a keyless trial is not refreshed) and applies the token's `matching` (installations always match exactly). Every request carries the device clock as
 `clientTime`; the server refuses requests when it is far off (`clock_offset`). `consume(count)` and `borrow(hours)` refuse a
 count or hours below 1 (`bad_request`) and a missing license (`no_license`) without a request; `borrow` also refuses a license
 that isn't a checked-out floating one (`borrow_not_allowed`). Refresh, consume and borrow remove the local license only on a

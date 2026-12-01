@@ -48,6 +48,9 @@ public final class VirtualMachines {
         return p;
     }
 
+    /** For tests: whether the probe has been started in this process. */
+    static boolean started() { return probe != null; }
+
     /**
      * Whether this process runs in a virtual machine or a container (detected once per process, at most about 5 seconds). Empty when
      * it can't be told (an error or a timeout): send nothing then. {@code tryDetect().orElse(null)} gives the value to send.

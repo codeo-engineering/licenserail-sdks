@@ -443,6 +443,10 @@ fn newer_app_version() {
     server.respond("/api/client/v2/activate", 200, json!({ "token": sign(&payload_json(now, json!({ "maxAppVersion": "1.1" }))) }));
     let mut c = client(&server, "newer", |_| {});
     assert_eq!(c.activate("K-1", None).error_code.as_deref(), Some("AppVersionNotAllowed"));
+    // T-S1: check() refreshes at once on AppVersionNotAllowed (refreshAfter isn't due), and the new cap clears it
+    server.respond("/api/client/v2/refresh", 200, json!({ "token": sign(&payload_json(now, json!({ "maxAppVersion": "1.2.0" }))) }));
+    assert_eq!(c.check().status, Status::Valid);
+    server.last("/api/client/v2/refresh");
 }
 
 #[test]
@@ -558,11 +562,25 @@ fn version_length_and_whitespace() {
 }
 
 #[test]
-fn vm_probe_starts_with_the_client_and_is_cached() {
+fn vm_probe_is_lazy_warmed_up_and_cached() {
+    // The only test that lets the client detect (the probe is once per process), so the order below is deterministic.
+    let now = Utc::now();
     let server = MockServer::start();
+    server.respond("/api/client/v2/activate", 200, json!({ "token": sign(&payload_json(now, json!({}))) }));
+    let fixed = client(&server, "vm-fixed", |_| {});
+    fixed.warm_up_virtual_machine_detection();
+    let off = client(&server, "vm-off", |o| {
+        o.virtual_machine = None;
+        o.detect_virtual_machine = false;
+    });
+    off.warm_up_virtual_machine_detection();
     let mut c = client(&server, "vm-probe", |o| o.virtual_machine = None);
-    assert!(licenserail::virtualization::probe_started(), "LicenseClient::new starts the probe in the background");
+    assert!(!licenserail::virtualization::probe_started(), "neither the constructor nor a fixed/disabled warm-up starts it");
     let started = std::time::Instant::now();
+    c.warm_up_virtual_machine_detection();
+    c.warm_up_virtual_machine_detection();
+    assert!(started.elapsed() < std::time::Duration::from_millis(500), "warm-up returns at once");
+    assert!(licenserail::virtualization::probe_started(), "warm-up starts the probe");
     let first = c.virtual_machine();
     assert!(started.elapsed() < std::time::Duration::from_millis(6000), "waits at most until the probe's timeout");
     let again = std::time::Instant::now();
@@ -570,6 +588,8 @@ fn vm_probe_starts_with_the_client_and_is_cached() {
     if licenserail::virtualization::probe_finished() {
         assert!(again.elapsed() < std::time::Duration::from_millis(100), "cached once per process");
     }
+    assert!(c.activate("K-1", None).success);
+    assert_eq!(server.last("/api/client/v2/activate").get("virtualMachine").and_then(|v| v.as_bool()), first, "activation sends the probe's answer");
     let mut c2 = client(&server, "vm-probe-2", |o| o.virtual_machine = None);
     assert_eq!(c2.virtual_machine(), first);
 }

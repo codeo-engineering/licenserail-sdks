@@ -116,7 +116,8 @@ PROBE_TIMEOUT = 5.0
 
 
 class _Probe:
-    """One background detection per process: started by start_detection() (the client does it when it's created), awaited by
+    """One background detection per process: started by start_detection() (the client's
+    warm_up_virtual_machine_detection()) or by the first detect_virtual_machine() (activate, checkout, trial), awaited by
     detect_virtual_machine() for at most PROBE_TIMEOUT."""
 
     def __init__(self) -> None:

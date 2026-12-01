@@ -27,6 +27,7 @@ const RESPONSE = 'licenserailResponse';
 const RELEASED = 'licenserailReleased';
 const USED = 'licenserailUsed';
 const LAST_SEEN_WRITE_MS = 60 * 60 * 1000;   // store "last run" at most hourly: few writes, enough for the clock check
+const VERSION_RETRY_MS = 5 * 60 * 1000;      // AppVersionNotAllowed: refresh at once, but not more often than every 5 minutes
 
 function props(ctx) {
   return ctx.globalStorage.extensionProperties;
@@ -76,7 +77,9 @@ function send(ctx, request, callback, withKey) {
 /**
  * The license, checked offline from app storage (no network). `valid` is true for a valid license or trial.
  * Schedules the daily refresh when the token asks for it (needs `asyncFunctions: licenserail.asyncFunctions` in the
- * calling handler).
+ * calling handler). When the app version is refused offline (AppVersionNotAllowed: the app was updated past the token's
+ * maxAppVersion) it schedules a refresh at once (at most every 5 minutes), so an app updated before the license expires gets a
+ * new cap without waiting a day. A keyless trial is never refreshed.
  */
 function check(ctx) {
   return inspect(ctx, true);
@@ -94,12 +97,22 @@ function inspect(ctx, scheduleRefresh) {
   const status = core.evaluate(payload, config.product, fp, now, lastSeen, config.appVersion);
   if (status === 'Valid' && (!lastSeen || now.getTime() - lastSeen.getTime() > LAST_SEEN_WRITE_MS)) props(ctx)[PROPERTY.lastSeen] = String(now.getTime());
   if (payload) {
-    const due = core.refreshDueAt(payload);
-    if (scheduleRefresh && due && due.getTime() <= now.getTime() && typeof ctx.invokeAsync === 'function') {
-      try { ctx.invokeAsync(REFRESH, 0, 'licenserail-refresh'); } catch (e) { /* the calling handler doesn't declare the async functions */ }
+    const due = core.refreshDueAt(payload);   // null for a keyless trial: never refreshed
+    const versionRefused = status === 'AppVersionNotAllowed' && due !== null && !versionRefreshedRecently(ctx, now);
+    if (scheduleRefresh && due && (due.getTime() <= now.getTime() || versionRefused) && typeof ctx.invokeAsync === 'function') {
+      try {
+        ctx.invokeAsync(REFRESH, 0, 'licenserail-refresh');
+        if (versionRefused) writeState(ctx, { versionRefreshAt: now.toISOString() });
+      } catch (e) { /* the calling handler doesn't declare the async functions */ }
     }
   }
   return { valid: status === 'Valid', status: status, summary: payload ? core.summarize(payload, hostUsers()) : null };
+}
+
+/** Whether a refused version already scheduled a refresh in the last few minutes (so it isn't sent on every check). */
+function versionRefreshedRecently(ctx, now) {
+  const at = Date.parse(readState(ctx).versionRefreshAt || '');
+  return !isNaN(at) && now.getTime() - at >= 0 && now.getTime() - at < VERSION_RETRY_MS;
 }
 
 /** Feature flag from the license (entitlements set in LicenseRail). */
@@ -208,11 +221,15 @@ function consume(ctx, count) {
 /**
  * Returns a borrowed floating seat early (releases the seat; the answer arrives later, like deactivate). On a node-locked license
  * or a keyless trial it sends nothing, stores `borrow_not_allowed` as `lastError` and returns false, so it can never use up a
- * deactivation. Without a license it returns false and sends nothing.
+ * deactivation. Without a license there is nothing to return: it succeeds (returns true, clears `lastError`) and sends nothing,
+ * like the other SDKs.
  */
 function returnBorrow(ctx) {
   const token = props(ctx)[PROPERTY.token];
-  if (!token) return false;
+  if (!token) {
+    writeState(ctx, { lastError: null });
+    return true;
+  }
   const payload = core.verifyToken(token, config.publicKeyPem);
   if (!payload || payload.floating !== true || payload.trial === true) {
     writeState(ctx, { lastError: { code: 'borrow_not_allowed', message: 'Only a floating license can be borrowed and returned.' } });

@@ -38,8 +38,10 @@ if client.license and client.license.has_feature("export"):
 - Virtual machines and containers are detected (Windows `Win32_ComputerSystem`, Linux DMI / cpuinfo / cgroup, macOS
   `kern.hv_vmm_present`; `detect_virtual_machine()`) and sent as `virtualMachine` with activations, checkouts and trials.
   Hypervisor names only (cloud vendor names are not on the list), WSL is not virtual, and the probe runs once per process on a
-  background thread started when the client is created, without a console window and with a 5-second timeout; activation and
-  trials wait for it at most 5 seconds, and when it can't tell, nothing is sent.
+  background thread, without a console window and with a 5-second timeout. It never starts when the client is created: it starts
+  at the first activation, checkout or trial (which wait for it at most 5 seconds), or earlier when you call
+  `client.warm_up_virtual_machine_detection()` (returns at once; call it when the app is about to ask for a key or start a trial).
+  When it can't tell, nothing is sent.
   Override with `virtual_machine=True|False`, or pass `detect_virtual_machine=False` to send nothing.
 - Every activate, refresh, heartbeat, trial and borrow sends `clientTime` (UTC); a wrong device clock gives `clock_offset`.
 - Error codes are in `ActivationResult.error_code`; `error_message(code)` / `ERROR_MESSAGES` have fallback texts (for example

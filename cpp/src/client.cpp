@@ -205,28 +205,35 @@ static std::optional<bool> detect_now() {
 }
 
 namespace {
-/// The probe, once per process: its thread is joined (never detached), by the first caller that gets the answer and at the latest
-/// when the library is unloaded, so no probe code runs after a plugin DLL is gone.
+/// The probe, once per process.
+/// - Its state lives in a heap object that is intentionally never destroyed (leaked at exit): no static destructor ever waits for
+///   the thread. Joining a still-running thread from a static destructor deadlocks in a DLL, where static destruction runs under
+///   the loader lock.
+/// - The first caller that gets the answer in time joins the thread (it has set the answer and is about to return). After the
+///   give-up (no answer in 6 s) the thread is detached and finishes on its own; the process never waits for it. It touches only
+///   memory it owns (the shared promise), so a late finish is safe.
+/// - On Windows the give-up also pins the module that holds this code (GET_MODULE_HANDLE_EX_FLAG_PIN), so a plugin DLL unloaded
+///   while the detached thread still runs stays mapped until the process ends. The pin happens only in that rare case.
 struct Probe {
     std::once_flag once;
     std::mutex mutex;
     std::thread thread;
+    std::atomic<bool> started{false};
+    std::atomic<bool> gave_up{false};
     std::shared_future<std::optional<bool>> result;
-    void join() {
-        std::lock_guard<std::mutex> lock(mutex);
-        if (thread.joinable()) thread.join();
-    }
-    ~Probe() { join(); }
 };
 
-Probe& probe() {
-    static Probe p;
-    return p;
-}
-}  // namespace
+#ifdef _WIN32
+/// Any address inside this module, to find the module (a data address: casting a function pointer is not portable).
+const char module_marker = 0;
+#endif
 
-std::optional<bool> detect_virtual_machine() {
-    Probe& p = probe();
+Probe& probe() {
+    static Probe* p = new Probe;  // never deleted: see above
+    return *p;
+}
+
+void start_probe(Probe& p) {
     std::call_once(p.once, [&p] {
         auto promise = std::make_shared<std::promise<std::optional<bool>>>();
         p.result = promise->get_future().share();
@@ -239,10 +246,35 @@ std::optional<bool> detect_virtual_machine() {
         } catch (...) {
             promise->set_value(std::nullopt);
         }
+        p.started = true;
     });
-    // run() kills PowerShell after 5 s, so the answer is there by then; the extra second is only a guard.
-    if (p.result.wait_for(std::chrono::seconds(6)) != std::future_status::ready) return std::nullopt;
-    p.join();
+}
+}  // namespace
+
+void warm_up_virtual_machine_detection() { start_probe(probe()); }
+
+bool virtual_machine_detection_started() { return probe().started; }
+
+std::optional<bool> detect_virtual_machine() {
+    Probe& p = probe();
+    start_probe(p);
+    // run() kills PowerShell after 5 s, so the answer is there by then; the extra second is only a guard. After a give-up later
+    // callers don't wait again.
+    bool ready = p.result.wait_for(p.gave_up ? std::chrono::seconds(0) : std::chrono::seconds(6)) == std::future_status::ready;
+    std::lock_guard<std::mutex> lock(p.mutex);
+    if (!ready) {
+        if (p.thread.joinable()) {
+            p.gave_up = true;
+            p.thread.detach();
+#ifdef _WIN32
+            HMODULE self = nullptr;
+            GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_PIN,
+                               reinterpret_cast<LPCWSTR>(&module_marker), &self);
+#endif
+        }
+        return std::nullopt;
+    }
+    if (p.thread.joinable()) p.thread.join();  // the answer is set: the thread is returning
     return p.result.get();
 }
 
@@ -292,7 +324,12 @@ Client::Client(Options o) : options_(std::move(o)) {
         dir_ = (fs::path(base ? base : ".") / ".licenserail" / options_.product).string();
     }
     fp_ = options_.fingerprint;
-    // The virtual machine probe starts the first time virtual_machine() is needed (activate, checkout, trial), once per process.
+    // Never probes here (docs/saas/license-rules.md, "When"): the virtual machine probe starts the first time virtual_machine() is
+    // needed (activate, checkout, trial) or at warm_up_virtual_machine_detection(), once per process.
+}
+
+void Client::warm_up_virtual_machine_detection() {
+    if (!virtual_machine_checked_ && !options_.virtual_machine && options_.detect_virtual_machine) licenserail::warm_up_virtual_machine_detection();
 }
 
 std::optional<bool> Client::virtual_machine() {

@@ -51,7 +51,9 @@ bool canExport = client.Current.License?.HasFeature("export") == true;
   QEMU, KVM, Xen, Parallels, ..., and a Microsoft "Virtual Machine") in Win32_ComputerSystem or Linux DMI, the Linux
   `hypervisor` CPU flag, containers, macOS `kern.hv_vmm_present`. Cloud vendor names, Hyper-V/VBS hosts and WSL are not
   virtual. The probe runs once per process on a thread-pool thread, without a console window, and is killed after 5 seconds
-  (then `virtualMachine` is not sent). Sent with activations, floating checkouts and trials; override with
+  (then `virtualMachine` is not sent). It never runs at app start or in the constructor: it starts the first time an activation,
+  floating checkout or trial needs it (those wait for it, at most about 5 seconds), or earlier when the app calls
+  `WarmUpVirtualMachineDetection()` (returns at once). Sent with activations, floating checkouts and trials; override with
   `VirtualMachine = true/false`, or `DetectVirtualMachine = false` to not send it.
 - Every request carries the device clock (`clientTime`); the server answers `clock_offset` when it is far off.
 - Offline checks apply the token's `matching` (`default`, `strict`, `loose`) and `maxAppVersion`

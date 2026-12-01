@@ -232,8 +232,6 @@ class LicenseClient:
         #: True/False overrides virtual machine detection; None detects it (unless detect_virtual_machine is False: not sent).
         self._vm_override = virtual_machine
         self._detect_vm = detect_virtual_machine
-        if virtual_machine is None and detect_virtual_machine:
-            start_detection()  # in the background: activate() and start_trial() wait for it at most 5 s
         self.last_server_message: Optional[str] = None
         self._heartbeat: Optional[threading.Timer] = None
         self._warned_test = False
@@ -253,7 +251,15 @@ class LicenseClient:
             return self._vm_override
         if not self._detect_vm:
             return None
-        return detect_virtual_machine()  # once per process, started when the client was created
+        return detect_virtual_machine()  # once per process; started here unless warm_up_virtual_machine_detection() did it
+
+    def warm_up_virtual_machine_detection(self) -> None:
+        """Starts virtual machine detection in the background now and returns at once. The client never starts it when it's
+        created; without this call it starts at the first activate(), checkout or start_trial(), which then wait for it (at most
+        5 s). Call it when the app is about to ask for a key or start a trial. Once per process; no-op when detection is off or the
+        answer is fixed with virtual_machine=."""
+        if self._vm_override is None and self._detect_vm:
+            start_detection()
 
     @property
     def license(self) -> Optional[License]:

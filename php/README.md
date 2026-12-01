@@ -35,7 +35,9 @@ $canExport = $client->license()?->hasFeature('export');
   container, so a product that refuses virtual machines would refuse nearly every site. `'detectVirtualMachine' => true` turns it
   on: on Linux the server is checked (DMI hypervisor names, the cpuinfo hypervisor flag, container markers; WSL is not virtual) and
   `virtualMachine` is sent with activations, checkouts and trials (`$client->virtualMachine()`). `'virtualMachine' => true|false`
-  sends a value of your own. Every call sends the server's clock as `clientTime`.
+  sends a value of your own. Detection never runs in the constructor: the first activation, checkout or trial runs it (a few file
+  reads, no shell command, so there is no warm-up method: nothing would run in the background in PHP). Every call sends the
+  server's clock as `clientTime`. `check()` refreshes online at once when the offline check gives `AppVersionNotAllowed`.
 - Server refusals come back as `errorCode` (constants in `ErrorCodes`, e.g. `device_banned`, `license_locked`, `clock_offset`,
   `app_version_not_allowed`, `location_not_allowed`, `seat_cooling_down`, `deactivation_limit_reached`, `virtual_machine_not_allowed`,
   `ip_blocked`); they keep the local license. `$client->lastErrorCode` holds the last refused refresh.

@@ -140,6 +140,20 @@ public sealed class LicenseClient : IDisposable
     public async Task<bool> IsVirtualMachineAsync() => await VirtualMachineFieldAsync().ConfigureAwait(false) == true;
 
     /// <summary>
+    /// Starts virtual machine detection in the background and returns at once, so a later activation, floating checkout or trial
+    /// doesn't wait for it. Optional: without it the probe starts the first time one of those calls needs it, never at app start
+    /// or in the constructor. Does nothing when detection is off or <see cref="LicenseClientOptions.VirtualMachine"/> is set; the
+    /// probe runs once per process however often this is called.
+    /// </summary>
+    public void WarmUpVirtualMachineDetection()
+    {
+        if (_options.VirtualMachine is not null || !_options.DetectVirtualMachine)
+            return;
+        try { VirtualMachines.Observe(_detectVirtualMachine()); }
+        catch (Exception) { } // detection errors mean "not detected"; the call that needs the answer handles them
+    }
+
+    /// <summary>
     /// What the requests carry as <c>virtualMachine</c>: null when detection is off (and no answer is set) or couldn't tell. The
     /// probe runs once per process on a thread-pool thread with a 5-second limit.
     /// </summary>

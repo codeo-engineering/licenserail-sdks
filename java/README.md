@@ -28,12 +28,13 @@ boolean canExport = client.license() != null && client.license().hasFeature("exp
   `consume` and `borrow` return `no_license`; `consume(count < 1)`, `borrow(hours < 1)` and both during a keyless trial return
   `bad_request` without a request. `refresh()` leaves a keyless trial as it is.
 - Offline the token's `matching` (strict/loose) and `maxAppVersion` are applied (a newer `appVersion` gives
-  `Status.AppVersionNotAllowed`). `license().isExpired()` (expired but kept working), `isInGrace()`/`graceUntil()`, `maxUses()`/`uses()`
+  `Status.AppVersionNotAllowed`; `check()` then refreshes online at once, so an updated app gets its new cap). `license().isExpired()` (expired but kept working), `isInGrace()`/`graceUntil()`, `maxUses()`/`uses()`
   and `isOverage()` tell the app what to show. `license().licenseExpiresAt()` is the license's own expiry for display (null =
   perpetual); `expiresAt()` is what the offline check enforces (the end of grace; null when the license keeps working).
 - Virtual machines and containers are detected (best effort, no admin rights; hypervisor names only, not cloud vendors; WSL is not
-  virtual; once per process on a background thread, started the first time an activation, checkout or trial needs it, PowerShell
-  killed after 5 s) and sent as `virtualMachine` with activations, checkouts and trials (`client.virtualMachine()`);
+  virtual; once per process on a background thread, never at startup or in the constructor: started the first time an activation,
+  checkout or trial needs it, which then waits at most about 5 s without blocking other calls, or earlier by
+  `client.warmUpVirtualMachineDetection()`, which returns at once; PowerShell killed after 5 s) and sent as `virtualMachine` with activations, checkouts and trials (`client.virtualMachine()`);
   `.virtualMachine(true|false)` overrides it, `.detectVirtualMachine(false)` turns it off. `VirtualMachines.tryDetect()` returns
   `Optional<Boolean>` (empty = unknown); `VirtualMachines.detect()` never returns null (false when unknown). Every call sends the
   device clock as `clientTime`.

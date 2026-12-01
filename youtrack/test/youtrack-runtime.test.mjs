@@ -144,7 +144,17 @@ test('license rules: maxAppVersion refuses a newer app, expired and grace licens
   endpoint('status', 'GET').handle(tooNew)
   assert.equal(tooNew.response.body.status, 'AppVersionNotAllowed')
   assert.equal(tooNew.response.body.maxAppVersion, '0.9')
-  assert.equal(lr.check(ctx()).valid, false)
+  // The app was updated past the cap: check() refreshes at once (not after refreshAfter), and not again on every check.
+  const refused = ctx()
+  assert.equal(lr.check(refused).valid, false)
+  assert.deepEqual(refused.invoked, [{ name: 'licenserailRefresh', delay: 0, key: 'licenserail-refresh' }])
+  const again = ctx()
+  lr.check(again)
+  assert.deepEqual(again.invoked, [])
+  report.asyncFunctions.licenserailRefresh(ctx())
+  assert.equal(calls.at(-1).uri, '/api/client/v2/refresh')
+  deliver(200, { token: token({ maxAppVersion: '1.0.0' }) })
+  assert.equal(lr.check(ctx()).valid, true)
 
   const graceUntil = new Date(Date.now() + 3 * 86400000).toISOString()
   deliver(200, { token: token({ expired: true, maxUses: 50, uses: 4 }) })
@@ -198,6 +208,7 @@ test('consume: uses are counted on the server; refusals without a request; only 
   assert.equal(limit.response.body.lastError.code, 'use_limit_reached')
 
   // returnBorrow on a node-locked license: nothing sent, the license stays
+  lr.consume(ctx(), 0)   // leaves a lastError
   const sentBefore = calls.length
   assert.equal(lr.returnBorrow(ctx()), false)
   assert.equal(calls.length, sentBefore)
@@ -219,6 +230,13 @@ test('consume: uses are counted on the server; refusals without a request; only 
   const none = ctx()
   endpoint('status', 'GET').handle(none)
   assert.equal(none.response.body.lastError.code, 'no_license')
+  // returnBorrow without a license: nothing to return, success without a request, lastError cleared (like the other SDKs)
+  const sentNone = calls.length
+  assert.equal(lr.returnBorrow(ctx()), true)
+  assert.equal(calls.length, sentNone)
+  const cleared = ctx()
+  endpoint('status', 'GET').handle(cleared)
+  assert.equal(cleared.response.body.lastError, null)
 
   // Get the license back for the next test.
   lr.activate(ctx())
@@ -263,6 +281,11 @@ test('a revoked license is removed; a trial uses the key id and no key', () => {
   const trialState = ctx()
   endpoint('status', 'GET').handle(trialState)
   assert.deepEqual([trialState.response.body.isTrial, trialState.response.body.valid, trialState.response.body.lastError.code], [true, true, 'bad_request'])
+  deliver(200, { token: token({ kind: 'trial', trial: true, licenseKey: '', maxAppVersion: '0.9', expiresAt: new Date(Date.now() + 14 * 86400000).toISOString() }) })
+  const trialTooNew = ctx()
+  assert.equal(lr.check(trialTooNew).status, 'AppVersionNotAllowed')
+  assert.deepEqual(trialTooNew.invoked, [])   // a keyless trial is never refreshed
+  deliver(200, { token: token({ kind: 'trial', trial: true, licenseKey: '', expiresAt: new Date(Date.now() + 14 * 86400000).toISOString() }) })
 })
 
 test('only administrators reach the license endpoints, and a bad installation id is refused', () => {
@@ -282,4 +305,11 @@ test('the bundled core loads without web or Node globals (YouTrack backend)', ()
     process.stdout.write(fp.os + ':' + fp.machineId.length);
   `
   assert.equal(execFileSync(process.execPath, ['-e', script], { encoding: 'utf8' }), 'youtrack:64')
+})
+
+test('versions (shared vectors) in the bundled core: .NET whitespace trimming, U+FEFF kept, UTF-16 length', () => {
+  const core = requireApp('./licenserail-core.js')
+  const v = JSON.parse(readFileSync(join(root, '..', 'test-vectors', 'versions.json'), 'utf8'))
+  for (const c of v.isVersion) assert.equal(core.isVersion(c.version), c.valid, `isVersion ${JSON.stringify(c.version)}`)
+  for (const c of v.compare) assert.equal(Math.sign(core.compareVersions(c.a, c.b)), c.sign, `compare ${c.a} ${c.b}`)
 })

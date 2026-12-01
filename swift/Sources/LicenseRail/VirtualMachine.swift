@@ -30,11 +30,50 @@ public enum VirtualMachine {
         #endif
     }
 
-    /// Detected once per process (a sysctl or a few file reads, no child process); nil when it can't be told.
+    /// Detected once per process (a sysctl or a few file reads, no child process), on first use; nil when it can't be told.
+    /// Reading it runs the probe on the calling thread if it hasn't run yet: prefer `detectAsync()`.
     public static let detected: Bool? = probe()
 
     /// Whether this device is a virtual machine, a container or a simulator (once per process); nil when nothing could be read.
+    /// Synchronous: runs the probe on the calling thread if it hasn't run yet.
     public static func detect() -> Bool? { detected }
+
+    /// The longest `detectAsync()` waits for the probe.
+    public static let probeTimeout: TimeInterval = 5
+
+    /// The probe, started on first use off the caller's thread (never at app start).
+    private static let probeTask = Task.detached(priority: .utility) { detected }
+
+    /// Starts the probe in the background (once per process) and returns at once. LicenseClient calls it through
+    /// `warmUpVirtualMachineDetection()`; activations, checkouts and trials start it themselves when it hasn't run.
+    public static func warmUp() { _ = probeTask }
+
+    /// `detect()` off the calling thread, waiting at most `timeout` seconds (nil after that: "not detected"). Holds no lock.
+    public static func detectAsync(timeout: TimeInterval = probeTimeout) async -> Bool? {
+        let task = probeTask
+        return await withCheckedContinuation { (c: CheckedContinuation<Bool?, Never>) in
+            let once = ResumeOnce(c)
+            Task.detached { once.resume(await task.value) }
+            Task.detached {
+                try? await Task.sleep(nanoseconds: UInt64(max(0, timeout) * 1_000_000_000))
+                once.resume(nil)
+            }
+        }
+    }
+
+    /// Resumes a continuation with the first answer only (the probe or the timeout).
+    private final class ResumeOnce: @unchecked Sendable {
+        private let lock = NSLock()
+        private var continuation: CheckedContinuation<Bool?, Never>?
+        init(_ c: CheckedContinuation<Bool?, Never>) { continuation = c }
+        func resume(_ value: Bool?) {
+            lock.lock()
+            let c = continuation
+            continuation = nil
+            lock.unlock()
+            c?.resume(returning: value)
+        }
+    }
 
     private static func probe() -> Bool? {
         #if targetEnvironment(simulator)

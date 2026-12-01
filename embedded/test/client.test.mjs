@@ -101,3 +101,25 @@ test('client: a trial is never refreshed and a token that does not verify is ref
   assert.equal(bad.ok, false)
   assert.equal(bad.code, 'invalid_token')
 })
+
+test('client: an app updated past maxAppVersion refreshes at once (not after refreshAfter); a keyless trial never', async () => {
+  const storage = memoryStorage()
+  const replies = []
+  const sent = []
+  const client = createLicenseClient({
+    apiUrl: 'https://api.example', publicKeyPem: pem, product: 'yt-app', fingerprint: fp, storage, now: () => t0, appVersion: '1.3',
+    transport: async (r) => { sent.push(r); return replies.shift() },
+  })
+  storage.set('licenserail:token', token(base({ maxAppVersion: '1.2' })))   // refreshAfter is a day away
+  assert.equal((await client.state()).status, 'AppVersionNotAllowed')
+  replies.push({ status: 200, body: JSON.stringify({ token: token(base({ maxAppVersion: '1.3' })) }) })
+  const r = await client.refresh()
+  assert.equal(sent.length, 1)
+  assert.equal(JSON.parse(sent[0].body).appVersion, '1.3')
+  assert.equal(r.ok, true)
+  assert.equal(r.state.status, 'Valid')
+
+  storage.set('licenserail:token', token(base({ kind: 'trial', trial: true, licenseKey: '', maxAppVersion: '1.2' })))
+  assert.equal((await client.refresh()).state.status, 'AppVersionNotAllowed')
+  assert.equal(sent.length, 1)   // a keyless trial is never sent to the server
+})

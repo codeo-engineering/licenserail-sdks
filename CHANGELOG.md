@@ -18,10 +18,16 @@ License rules in every SDK (.NET, TypeScript, embedded, YouTrack, Python, Go, Ru
 - `licenseExpiresAt` (the license's own expiry, for display); `expiresAt` stays what the offline check enforces
 - refresh, consume and borrow remove the local license on the same codes (revoking codes and `lease_expired`)
 - Java `VirtualMachines.tryDetect()` (Optional), C++ `is_virtual_machine()`; Swift builds on Linux with swift-crypto (Linux-only dependency)
+- The virtual machine probe never runs at app start: it starts at the first activate, checkout or trial (at most 5 s) or when the app
+  calls `warmUpVirtualMachineDetection()` (each language's naming); the app refreshes online at once when the offline check says
+  `AppVersionNotAllowed`
+- CI builds Swift on Linux and the C++ SDK with MSVC on Windows
 - CI runs the C++ and PHP rule tests; the YouTrack build works on any path
 
 Breaking for code that relies on exhaustive status switches (new `AppVersionNotAllowed`), Rust `Options` struct literals (use
-`..Options::default()`), C++ `detect_virtual_machine()` / Swift `VirtualMachine.detect()` now return an optional, and the C++ ABI
+`..Options::default()`) and `Payload` struct literals (new public fields), Java `VirtualMachines.detect()` returning false instead of
+null when unknown, the TypeScript sync `isVirtualMachine()` returning false while the async probe runs, `isTrial` now true only for
+keyless trials, C++ `detect_virtual_machine()` / Swift `VirtualMachine.detect()` now return an optional, and the C++ ABI
 of prebuilt shared libraries (`Options`, `Payload`; the C interface is unchanged apart from additions such as `licenserail_refresh`,
 `licenserail_return_borrow`, `licenserail_license_expires_at`).
 

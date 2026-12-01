@@ -48,7 +48,9 @@ the end of grace, or null when the expiration strategy keeps the license working
 expiry for display, null = perpetual; never enforced; `status(ctx)` and the License page show it), `entitlements`, `metadata`,
 `maxHostUsers`, `hostUserPolicy`, `hostUsersOverLimit`, `expired` (expired but kept working), `inGrace` / `graceUntil`,
 `maxAppVersion`, `maxUses` / `uses`, `borrowedUntil`, `overage` and `matching`. `status` is `AppVersionNotAllowed` when
-`appVersion` in `licenserail-config.js` is newer than the license's `maxAppVersion`. Requests carry the instance's clock
+`appVersion` in `licenserail-config.js` is newer than the license's `maxAppVersion`; `check(ctx)` then schedules a refresh at
+once (at most every 5 minutes) instead of waiting a day, so an app updated before the license expires gets a new cap (a keyless
+trial is not refreshed). Requests carry the instance's clock
 (`clientTime`); the server refuses them when it is far off (`clock_offset`). The License page and its endpoints are for
 administrators only and never return the key or the token.
 
@@ -68,7 +70,8 @@ it.
 
 `returnBorrow(ctx)` releases the seat of a floating license early (async, like deactivate). On a node-locked license or a
 keyless trial it sends nothing, stores `borrow_not_allowed` as `lastError` and returns false, so it never uses up a
-deactivation.
+deactivation. Without a license there is nothing to return: it sends nothing, clears `lastError` and returns true (like the
+other SDKs).
 
 ## How it works
 

@@ -6,7 +6,8 @@ let package = Package(
     platforms: [.macOS(.v12), .iOS(.v15)],
     products: [.library(name: "LicenseRail", targets: ["LicenseRail"])],
     dependencies: [
-        // Linux only (Apple platforms use CryptoKit): swift-crypto has the same API.
+        // Used on Linux only (the targets' condition below): Apple platforms use CryptoKit. Platforms with neither still build and
+        // fail closed (Sources/LicenseRail/Signing.swift).
         .package(url: "https://github.com/apple/swift-crypto.git", "2.0.0"..<"4.0.0"),
     ],
     targets: [

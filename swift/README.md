@@ -30,11 +30,16 @@ let canExport = client.license?.hasFeature("export") == true
   `isExpired` (expired but kept working), `isInGrace`/`graceUntil`, `maxUses`/`uses` and `isOverage` tell the app what to show.
   `licenseExpiresAt` is the license's own expiry for display (nil = perpetual); `expiresAt` is what the offline check enforces (the
   end of grace; nil when the license keeps working).
-- Linux builds too: CryptoKit on Apple platforms, [swift-crypto](https://github.com/apple/swift-crypto) (same API, a Linux-only
-  dependency) elsewhere.
+- Linux builds too: CryptoKit on Apple platforms, [swift-crypto](https://github.com/apple/swift-crypto) (same API) on Linux only
+  (Apple builds don't link it). Platforms with neither (Windows, Android) compile but fail closed: `LicenseClient.init` throws
+  `LicenseRailError.signingUnavailable`, since signatures can't be checked there.
 - Virtual machines (macOS `kern.hv_vmm_present`; on iOS the simulator; on Linux hypervisor names in DMI, the cpuinfo hypervisor
   flag and containers, WSL is not virtual) are detected once per process, without child processes, and sent as `virtualMachine` with activations,
   checkouts and trials (`client.virtualMachine`); `virtualMachine: true|false` overrides it, `detectVirtualMachine: false` turns it off.
+  Detection never runs at app start or in `init`: the first activation, checkout or trial starts it off the caller's thread and
+  waits at most 5 seconds; `client.warmUpVirtualMachineDetection()` starts it earlier in the background (e.g. when the license
+  screen opens). `check()` refreshes online at once when the offline check gives `.appVersionNotAllowed` (an app updated past a
+  maintain license's cap gets the new one).
   Every call sends the device clock as `clientTime`.
 - New in this version: `LicenseStatus.appVersionNotAllowed`; an exhaustive `switch` over `LicenseStatus` needs a case for it.
 - Server refusals come back as `errorCode` (`device_banned`, `license_locked`, `clock_offset`, `app_version_not_allowed`,

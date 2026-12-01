@@ -39,7 +39,9 @@ const canExport = client.license?.hasFeature('export')
   once per process as a hidden child process, is killed after 5 seconds (then `virtualMachine` is not sent), and requests await
   the cached answer. Sent with activations, floating checkouts and trials; override with
   `virtualMachine: true | false | () => boolean | Promise<boolean>`, or `detectVirtualMachine: false` to not send it. The
-  synchronous `isVirtualMachine()` still works but blocks until the probe ends the first time.
+  synchronous `isVirtualMachine()` still works but blocks until the probe ends the first time. The probe never runs at import
+  or in the constructor: it starts at the first activate, checkout or trial (which waits for it, at most 5 seconds), or earlier
+  in the background when you call `client.warmUpVirtualMachineDetection()` (returns at once; once per process).
 - Every request carries the device clock (`clientTime`); the server answers `clock_offset` when it is far off.
 - Offline checks apply the token's `matching` (`default`, `strict`, `loose`) and `maxAppVersion` (status
   `AppVersionNotAllowed` when `appVersion` is newer; versions compare like the server, `test-vectors/versions.json`). `license` also shows `isExpired` (expired, but its strategy keeps it

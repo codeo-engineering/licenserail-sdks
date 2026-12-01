@@ -146,7 +146,7 @@ func (p *vmProbe) wait(timeout time.Duration) *bool {
 	}
 }
 
-// processProbe is the one probe of this process; NewClient starts it so activations and trials rarely wait.
+// processProbe is the one probe of this process; the first activation or trial (or WarmUpVirtualMachineDetection) starts it.
 var processProbe = newVMProbe(probeVirtualMachine)
 
 // probeVirtualMachine is the detection itself: nil when it can't be told (an error or the 5-second timeout).

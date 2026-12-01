@@ -199,6 +199,18 @@ export function fingerprintMatches(registered: Fingerprint, presented: Fingerpri
   return available(registered.boardId) ? same(registered.boardId, presented.boardId) && matches >= 1 : matches >= 2
 }
 
+/**
+ * Whitespace as .NET's char.IsWhiteSpace sees it (the server trims with it): U+0009-U+000D, U+0085 and the Unicode Zs, Zl and Zp
+ * characters. Not String.prototype.trim(): that also strips U+FEFF, which .NET keeps.
+ */
+const DOTNET_WHITESPACE = '\u0009-\u000D\u0020\u0085\u00A0\u1680\u2000-\u200A\u2028\u2029\u202F\u205F\u3000'
+const EDGE_WHITESPACE = new RegExp(`^[${DOTNET_WHITESPACE}]+|[${DOTNET_WHITESPACE}]+$`, 'g')
+
+/** Trims the .NET whitespace set from both ends, like the server's string.Trim(). */
+function trimVersion(v: string): string {
+  return v.replace(EDGE_WHITESPACE, '')
+}
+
 const INT32_MAX = 2147483647
 
 /** A part is a run of ASCII digits; the server parses it as a signed 32-bit integer, so one above 2147483647 counts as 0. */
@@ -210,14 +222,14 @@ function versionPart(p: string): number {
 }
 
 function versionParts(v: string): number[] {
-  const core = /^[0-9.]*/.exec(v.trim().replace(/^[vV]+/, ''))![0]
+  const core = /^[0-9.]*/.exec(trimVersion(v).replace(/^[vV]+/, ''))![0]
   return core.split('.').filter((p) => p !== '').map(versionPart)
 }
 
 /** A version the server compares: after trimming whitespace, 1 to 50 characters and the first is an ASCII digit. */
 export function isVersion(v: string | null | undefined): v is string {
   if (typeof v !== 'string') return false
-  const t = v.trim()
+  const t = trimVersion(v)   // the limit counts UTF-16 code units, like .NET's string.Length
   return t.length > 0 && t.length <= 50 && /^[0-9]/.test(t)
 }
 

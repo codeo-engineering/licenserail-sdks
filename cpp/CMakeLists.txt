@@ -16,6 +16,11 @@ FetchContent_Declare(mbedtls GIT_REPOSITORY https://github.com/Mbed-TLS/mbedtls.
 FetchContent_Declare(json URL https://github.com/nlohmann/json/releases/download/v3.11.3/json.tar.xz)
 FetchContent_MakeAvailable(mbedtls json)
 
+if(MSVC)
+  # The sources are UTF-8; without /utf-8 MSVC reads them in the system code page.
+  add_compile_options(/utf-8)
+endif()
+
 add_library(licenserail src/core.cpp src/client.cpp src/c_api.cpp)
 target_include_directories(licenserail PUBLIC include)
 find_package(Threads REQUIRED)

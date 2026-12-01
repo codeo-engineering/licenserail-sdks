@@ -82,6 +82,7 @@ $check(!Licensing::isVersion("\u{200B}1.0") && !Licensing::isVersion("\x001.0") 
 $check(Licensing::isVersion('1' . str_repeat("\u{00E9}", 49)) && !Licensing::isVersion('1' . str_repeat("\u{00E9}", 49) . 'x')
     && !Licensing::isVersion('1' . str_repeat("\u{1F600}", 25)) && Licensing::isVersion('1' . str_repeat("\u{1F600}", 24)), '50 UTF-16 code units, not bytes');
 $check(Licensing::isVersion("1.0\xC2") && !Licensing::isVersion("\u{00A0}"), 'invalid UTF-8 still checked');
+$check(!Licensing::isVersion("\u{FEFF}1.0"), 'U+FEFF is not whitespace (not trimmed)');
 $check(Licensing::compareVersions('2.3000000000', '2.5') < 0 && Licensing::compareVersions('1.0.2147483647', '1.0.2147483646') > 0, 'int32 overflow part is 0');
 
 // ------------------------------------------------------------------ signed tokens
@@ -282,7 +283,25 @@ $n = count($calls);
 $check($k->returnBorrow()->errorCode === ErrorCodes::BORROW_NOT_ALLOWED && count($calls) === $n && $k->license() !== null,
     'returnBorrow on a node-locked license: borrow_not_allowed, no request');
 
-foreach ([$dir, $dir2, $dir3] as $d) {
+// When rule: never in the constructor; the first activation, checkout or trial runs the probe (a few file reads, no child process).
+$probed = new ReflectionProperty(VirtualMachine::class, 'probed');
+$probed->setValue(null, false);
+$dir4 = sys_get_temp_dir() . '/licenserail-rules-' . bin2hex(random_bytes(4));
+$v = new LicenseClient(['serverUrl' => 'https://licensing.test', 'vendor' => 'ten_x', 'product' => 'app', 'publicKeyPem' => $pem,
+    'appVersion' => '1.2.0', 'detectVirtualMachine' => true, 'storageDir' => $dir4, 'fingerprint' => $device, 'transport' => $transport]);
+$check($probed->getValue() === false, 'detection: not run in the constructor');
+$replies[] = [200, json_encode(['token' => $sign($payload(['maxAppVersion' => '1.1']))])];
+$v->activate('LR-TEST');
+$check($probed->getValue() === true && ($last()['body']['virtualMachine'] ?? null) === VirtualMachine::detect(), 'detection: run by the first activation');
+
+// T-S1: an app updated past a maintain license's cap refreshes online at once, not only when refreshAfter is due.
+$check($v->evaluateLocal()->status === 'AppVersionNotAllowed', 'maxAppVersion below the app: AppVersionNotAllowed offline');
+$replies[] = [200, json_encode(['token' => $sign($payload(['maxAppVersion' => '1.2.0']))])];
+$n = count($calls);
+$check($v->check()->isValid() && count($calls) === $n + 1 && str_ends_with($last()['url'], '/api/client/v2/refresh'),
+    'AppVersionNotAllowed: check() refreshes at once and gets the new cap');
+
+foreach ([$dir, $dir2, $dir3, $dir4] as $d) {
     array_map('unlink', glob("$d/*") ?: []);
     @rmdir($d);
 }

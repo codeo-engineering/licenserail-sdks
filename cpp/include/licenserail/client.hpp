@@ -64,8 +64,9 @@ Fingerprint collect_fingerprint(const std::string& vendor, const std::string& pr
 
 /// Best effort, no admin rights: Windows Win32_ComputerSystem manufacturer/model (PowerShell without a console window, killed after
 /// 5 s), Linux DMI vendor/product, the cpuinfo hypervisor flag and container markers (WSL is not virtual), macOS kern.hv_vmm_present.
-/// Runs once per process on its own thread, started on the first call (Client calls it the first time an activation, checkout or
-/// trial needs it); the call waits for the answer (at most about 5 s) and the thread is joined before it returns.
+/// Runs once per process on its own thread, never at startup: started on the first call (Client calls it the first time an
+/// activation, checkout or trial needs it) or by warm_up_virtual_machine_detection(); the call waits for the answer (at most about
+/// 5 s, holding no lock other calls need). After a give-up the thread finishes on its own; nothing waits for it, not even at exit.
 ///
 /// Careful with the result: it is a three-state value. has_value() says whether detection worked, and *value whether this is a
 /// virtual machine or container. `if (detect_virtual_machine())` is true whenever detection worked, also when the answer is "not a
@@ -74,6 +75,10 @@ Fingerprint collect_fingerprint(const std::string& vendor, const std::string& pr
 std::optional<bool> detect_virtual_machine();
 /// true only when a virtual machine or container was detected; false when not, and also when it can't be told.
 inline bool is_virtual_machine() { return detect_virtual_machine().value_or(false); }
+/// Starts the probe in the background now (e.g. when the license screen opens) and returns at once; once per process.
+void warm_up_virtual_machine_detection();
+/// Whether the probe has been started in this process.
+bool virtual_machine_detection_started();
 
 class Client {
 public:
@@ -106,6 +111,9 @@ public:
     /// unknown (then nothing is sent). Three-state like detect_virtual_machine(): test the value, not the optional. The first call may
     /// wait up to about 5 s.
     std::optional<bool> virtual_machine();
+    /// Starts virtual machine detection in the background now, so the first activation, checkout or trial doesn't wait for it.
+    /// Returns at once; does nothing when detection is off or the answer is set (Options::virtual_machine, set_virtual_machine).
+    void warm_up_virtual_machine_detection();
     /// Overrides detection after construction (the C ABI uses it); empty = send nothing.
     void set_virtual_machine(std::optional<bool> value) { virtual_machine_ = value; virtual_machine_checked_ = true; }
 

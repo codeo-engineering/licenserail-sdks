@@ -154,7 +154,9 @@ async function detectNow(): Promise<boolean | null> {
 
 /**
  * Whether this process runs in a virtual machine or a container: detected once per process without blocking (the probe runs
- * as a child process with a 5-second limit and no window). null when it couldn't be detected (error or timeout).
+ * as a child process with a 5-second limit and no window). null when it couldn't be detected (error or timeout). Nothing runs at
+ * import time: the probe starts on the first call (the client calls it at the first activate, checkout or trial, or from
+ * warmUpVirtualMachineDetection()).
  */
 export function detectVirtualMachine(): Promise<boolean | null> {
   if (!cached) {
@@ -188,4 +190,9 @@ export function isVirtualMachine(): boolean {
   settled = value
   cached = Promise.resolve(value)
   return value === true
+}
+
+/** Whether detection has started in this process (for tests: the probe never starts at import or client construction). */
+export function virtualMachineDetectionStarted(): boolean {
+  return cached !== null
 }

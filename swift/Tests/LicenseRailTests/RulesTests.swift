@@ -1,6 +1,6 @@
 #if canImport(CryptoKit)
 import CryptoKit
-#else
+#elseif canImport(Crypto)
 import Crypto
 #endif
 import Foundation
@@ -112,6 +112,7 @@ final class RulesTests: XCTestCase {
         XCTAssertTrue(Licensing.isVersion("\u{00A0}\u{2007}\u{202F}\u{3000}\u{2028}1.0\u{2029}\u{0085}"), "trims Unicode whitespace")
         XCTAssertEqual(Licensing.compareVersions("\u{00A0}v1.2\u{00A0}", "1.2"), 0)
         XCTAssertFalse(Licensing.isVersion("\u{200B}1.0"), "zero-width space is not whitespace")
+        XCTAssertFalse(Licensing.isVersion("\u{FEFF}1.0"), "U+FEFF is not whitespace")
         XCTAssertFalse(Licensing.isVersion("\u{001C}1.0"), "U+001C is not whitespace")
         let e49 = String(repeating: "\u{00E9}", count: 49)
         XCTAssertTrue(Licensing.isVersion("1" + e49))
@@ -366,5 +367,53 @@ final class RulesTests: XCTestCase {
         XCTAssertEqual(notFloating.errorCode, "borrow_not_allowed")
         XCTAssertEqual(server.calls.count, n, "returnBorrow on a node-locked license: no request")
         XCTAssertNotNil(k.license)
+    }
+
+    /// When rule: the probe never runs in init; the warm-up returns at once; activations wait for it (at most 5 s).
+    func testVirtualMachineDetectionStartsLazily() async throws {
+        let server = Server()
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("licenserail-rules-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let c = try client(server, dir: dir, virtualMachine: nil, detect: true)
+        let started = Date()
+        c.warmUpVirtualMachineDetection()
+        XCTAssertLessThan(Date().timeIntervalSince(started), 1, "the warm-up doesn't wait for the probe")
+        server.replies.append((200, ["token": try sign([:])]))
+        let a = await c.activate(licenseKey: "LR-TEST")
+        XCTAssertTrue(a.success, a.message)
+        XCTAssertEqual(server.last["virtualMachine"] as? Bool, VirtualMachine.detect())
+        let detected = await VirtualMachine.detectAsync()
+        XCTAssertEqual(detected, VirtualMachine.detect())
+    }
+
+    /// T-S1: an app updated past a maintain license's cap refreshes online at once (not only when refreshAfter is due).
+    func testAppVersionNotAllowedRefreshesAtOnce() async throws {
+        let server = Server()
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("licenserail-rules-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let c = try client(server, dir: dir)
+        server.replies.append((200, ["token": try sign(["maxAppVersion": "1.1"])]))
+        _ = await c.activate(licenseKey: "LR-TEST")
+        XCTAssertEqual(c.evaluateLocal().status, .appVersionNotAllowed)
+        let n = server.calls.count
+        server.replies.append((200, ["token": try sign(["maxAppVersion": "1.2.0"])]))
+        let r = await c.check()
+        XCTAssertEqual(server.calls.count, n + 1)
+        XCTAssertEqual(server.lastPath, "/api/client/v2/refresh")
+        XCTAssertEqual(r.status, .valid)
+    }
+
+    /// The portable SHA-256/HMAC (platforms without CryptoKit or swift-crypto) agrees with the crypto library.
+    func testPortableSHA256() {
+        let abc = PortableSHA256.hash(Array("abc".utf8)).map { String(format: "%02x", $0) }.joined()
+        XCTAssertEqual(abc, "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad")
+        for n in [0, 1, 55, 56, 63, 64, 65, 119, 200] {
+            let data = Data((0..<n).map { UInt8(truncatingIfNeeded: $0 &* 31 &+ 7) })
+            XCTAssertEqual(PortableSHA256.hash(Array(data)), Signing.sha256(data), "length \(n)")
+            for keyLength in [0, 32, 64, 100] {
+                let key = (0..<keyLength).map { UInt8(truncatingIfNeeded: $0 &+ 3) }
+                XCTAssertEqual(PortableSHA256.hmac(key: key, message: Array(data)), Signing.hmacSHA256(key: key, data: data))
+            }
+        }
     }
 }

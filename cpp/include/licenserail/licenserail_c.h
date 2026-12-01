@@ -48,6 +48,9 @@ int licenserail_return_borrow(licenserail_client* client);
 int licenserail_consume(licenserail_client* client, int count, int* uses, int* max_uses);
 /* 1 virtual machine or container, 0 not detected, -1 detection off (detected on the first call). */
 int licenserail_virtual_machine(licenserail_client* client);
+/* Starts detection in the background now and returns at once (so the first activation or trial doesn't wait); does nothing when
+   detection is off or set by licenserail_set_virtual_machine. */
+void licenserail_warm_up_virtual_machine_detection(licenserail_client* client);
 /* Overrides detection: 1 or 0 is sent as virtualMachine, -1 sends nothing. */
 void licenserail_set_virtual_machine(licenserail_client* client, int value);
 /* License rules of the current license: 1/0. */

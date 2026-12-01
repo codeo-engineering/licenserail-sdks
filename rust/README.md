@@ -52,8 +52,10 @@ let can_export = client.license().map_or(false, |l| l.has_feature("export"));
   `kern.hv_vmm_present`; `detect_virtual_machine()`) and sent as `virtualMachine` with activations, checkouts and trials.
   Override with `virtual_machine: Some(true|false)`, or set `detect_virtual_machine: false` to send nothing. Hypervisor names
   only (cloud vendor names are not on the list), WSL is not virtual, and the probe runs once per process without a console
-  window and with a 5-second timeout (the process is killed). It starts on a background thread when the client is created;
-  activation and trial wait for it at most until that timeout. When it can't tell, nothing is sent.
+  window and with a 5-second timeout (the process is killed), on a background thread. It never starts when the client is
+  created: it starts at the first activation, checkout or trial (which wait for it at most until that timeout), or earlier
+  when you call `client.warm_up_virtual_machine_detection()` (returns at once; call it when the app is about to ask for a key
+  or start a trial). When it can't tell, nothing is sent.
 - Activate, refresh, heartbeat, trial and borrow send `clientTime` (UTC); a wrong device clock gives `clock_offset`.
 - Error codes are in `error_code`; `error_message(code, None)` / `ERROR_MESSAGES` have fallback texts (for example
   `deactivation_limit_reached`, `device_banned`, `license_locked`, `seat_cooling_down`, `virtual_machine_not_allowed`).

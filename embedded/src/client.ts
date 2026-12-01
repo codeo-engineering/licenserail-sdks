@@ -156,14 +156,17 @@ export function createLicenseClient(o: ClientOptions) {
     },
 
     /** Refreshes when the token asks for it (or always with force); keeps the token on network errors. A keyless trial is never
-     * sent to the server, even with force: it is returned as it is. */
+     * sent to the server, even with force: it is returned as it is. When the offline check refuses the app version
+     * (AppVersionNotAllowed: the app was updated past the token's maxAppVersion), it refreshes at once, so an app updated before
+     * the license expires gets a new cap without waiting for refreshAfter. */
     async refresh(force = false): Promise<ActionResult> {
       const { token } = await load()
       const current = await state()
       if (!token || !current.payload) return { ok: false, code: 'no_license', message: 'No license to refresh.', state: current }
       if (current.payload.trial === true) return { ok: true, state: current }
       const due = refreshDueAt(current.payload)
-      if (!force && (!due || due.getTime() > now().getTime())) return { ok: true, state: current }
+      const versionRefused = current.status === 'AppVersionNotAllowed'
+      if (!force && !versionRefused && (!due || due.getTime() > now().getTime())) return { ok: true, state: current }
       return accept(await send(refreshRequest({
         ...target, token, appVersion: o.appVersion, hostUsers: o.hostUsers?.(), floating: current.payload.floating === true, clientTime: now(),
       })))

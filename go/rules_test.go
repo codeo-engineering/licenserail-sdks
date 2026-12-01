@@ -493,6 +493,12 @@ func TestRefreshBodyAndNewerApp(t *testing.T) {
 	if r := c2.Activate(context.Background(), "K-1", ""); r.ErrorCode != string(AppVersionNotAllowed) {
 		t.Errorf("newer app: %+v", r)
 	}
+	// T-S1: Check refreshes at once on AppVersionNotAllowed (refreshAfter is not due), and the new cap clears it
+	m2.respond("/api/client/v2/refresh", 200, map[string]string{"token": s.sign(t, testPayload(func(p *Payload) { p.MaxAppVersion = "1.2.0" }))})
+	if r := c2.Check(context.Background()); r.Status != Valid {
+		t.Errorf("check after a newer cap: %v", r.Status)
+	}
+	m2.last(t, "/api/client/v2/refresh")
 }
 
 func TestTrialConsumeAndBorrowAreLocal(t *testing.T) {
@@ -587,17 +593,17 @@ func TestVirtualMachineProbeRunsInBackgroundOnce(t *testing.T) {
 	m.respond("/api/client/v2/activate", 400, map[string]string{"code": "license_not_found"})
 	detect := func(o *Options) { o.VirtualMachine = nil }
 	c := newTestClient(t, m, s, &now, detect)
-	deadline := time.Now().Add(2 * time.Second)
-	for atomic.LoadInt32(&calls) == 0 && time.Now().Before(deadline) {
-		time.Sleep(5 * time.Millisecond)
-	}
-	if atomic.LoadInt32(&calls) != 1 {
-		t.Fatal("NewClient must start the probe in the background")
+	time.Sleep(30 * time.Millisecond)
+	if atomic.LoadInt32(&calls) != 0 {
+		t.Fatal("NewClient must not start the probe (never at app start)")
 	}
 	start := time.Now()
-	c.Activate(context.Background(), "K-1", "")
+	c.Activate(context.Background(), "K-1", "") // starts it and waits at most the timeout
 	if waited := time.Since(start); waited > time.Second {
 		t.Errorf("activation waited %v for the probe", waited)
+	}
+	if atomic.LoadInt32(&calls) != 1 {
+		t.Fatal("the first activation starts the probe")
 	}
 	if _, ok := m.last(t, "/api/client/v2/activate")["virtualMachine"]; ok {
 		t.Error("an unfinished probe sends no virtualMachine")
@@ -614,6 +620,43 @@ func TestVirtualMachineProbeRunsInBackgroundOnce(t *testing.T) {
 	off := newTestClient(t, m, s, &now, func(o *Options) { o.VirtualMachine, o.DisableVirtualMachineDetection = nil, true })
 	if off.VirtualMachine() != nil {
 		t.Error("detection disabled")
+	}
+}
+
+func TestWarmUpVirtualMachineDetection(t *testing.T) {
+	saved := processProbe
+	t.Cleanup(func() { processProbe = saved })
+	var calls int32
+	release := make(chan struct{})
+	defer close(release)
+	processProbe = newVMProbe(func() *bool {
+		atomic.AddInt32(&calls, 1)
+		<-release
+		v := true
+		return &v
+	})
+	m, s, now := newMockServer(t), newSigner(t), testNow
+	fixed := newTestClient(t, m, s, &now, nil) // the test client fixes VirtualMachine
+	fixed.WarmUpVirtualMachineDetection()
+	off := newTestClient(t, m, s, &now, func(o *Options) { o.VirtualMachine, o.DisableVirtualMachineDetection = nil, true })
+	off.WarmUpVirtualMachineDetection()
+	time.Sleep(30 * time.Millisecond)
+	if atomic.LoadInt32(&calls) != 0 {
+		t.Fatal("warm-up must do nothing when the answer is fixed or detection is off")
+	}
+	c := newTestClient(t, m, s, &now, func(o *Options) { o.VirtualMachine = nil })
+	start := time.Now()
+	c.WarmUpVirtualMachineDetection()
+	c.WarmUpVirtualMachineDetection()
+	if waited := time.Since(start); waited > 200*time.Millisecond {
+		t.Errorf("warm-up waited %v", waited)
+	}
+	deadline := time.Now().Add(2 * time.Second)
+	for atomic.LoadInt32(&calls) == 0 && time.Now().Before(deadline) {
+		time.Sleep(5 * time.Millisecond)
+	}
+	if atomic.LoadInt32(&calls) != 1 {
+		t.Errorf("warm-up starts the probe once: %d", calls)
 	}
 }
 

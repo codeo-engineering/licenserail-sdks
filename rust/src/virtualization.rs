@@ -199,7 +199,8 @@ impl Probe {
     }
 }
 
-/// Detected once per process on a background thread (started by `LicenseClient::new` or by the first call); waits for it at
+/// Detected once per process on a background thread (started by
+/// `LicenseClient::warm_up_virtual_machine_detection` or by the first activation or trial); waits for it at
 /// most until the probe's 5-second timeout. None when it can't be told (an error or the timeout; then nothing is sent).
 pub(crate) fn detect_cached() -> Option<bool> {
     start_probe().wait()
