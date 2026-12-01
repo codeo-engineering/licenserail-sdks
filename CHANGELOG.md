@@ -4,6 +4,13 @@ One version per working day with changes. All packages share the version; only t
 others stay on their last published version. The day's last commit carries the tag `vX.Y.Z` (Go: `go/vX.Y.Z`, CLI: `cli/vX.Y.Z`
 when they are released).
 
+## 0.1.6 — 2026-12-01
+
+Published: see below.
+
+- Swift: the U+FEFF version case is tested directly (Darwin's JSON parser drops a leading U+FEFF), so the macOS CI passes
+- Release: npm packages publish with trusted publishing (no token)
+
 ## 0.1.5 — 2026-12-01
 
 Published: none yet.
