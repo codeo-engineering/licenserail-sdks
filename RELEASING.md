@@ -18,7 +18,7 @@ environment `release` of this repository (Settings → Environments), with a req
 
 | Package | Account / setup | Secret in `release` |
 |---|---|---|
-| npm `@codeo-engineering/licenserail`, `-embedded`, `-youtrack` | npmjs.com, organization `codeo-engineering` (the scope puts the packages there); granular token: **Bypass two-factor authentication** checked (off by default; without it npm answers `EOTP`), Read and write (publish and stage), All packages | `NPM_TOKEN` |
+| npm `@codeo-engineering/licenserail`, `-embedded`, `-youtrack` | npmjs.com, organization `codeo-engineering`; per package Settings → Trusted publishing → GitHub Actions: `codeo-engineering` / `licenserail-sdks`, workflow `release.yml`, environment `release`, **Allow npm publish** checked (set up 2026-12-01; a connection that hasn't published within 2 days expires and must be recreated). After the first trusted publish: Publishing access → "Require two-factor authentication and disallow tokens" and revoke the old token | none (`NPM_TOKEN` no longer used) |
 | NuGet `LicenseRail` | nuget.org; the account's user name in the repository variable `NUGET_USER`; Trusted Publishing policy: owner `codeo-engineering`, repository `licenserail-sdks`, workflow `release.yml`, environment `release`, push new packages, `LicenseRail*` (a private repository keeps it temporary for 7 days until the first publish) | none |
 | PyPI `licenserail` | pypi.org; pending trusted publisher: owner `codeo-engineering`, repository `licenserail-sdks`, workflow `release.yml`, environment `release` | none |
 | crates.io `licenserail` | crates.io (GitHub sign-in, verified email); token with publish-new and publish-update | `CARGO_REGISTRY_TOKEN` |
@@ -27,8 +27,7 @@ environment `release` of this repository (Settings → Environments), with a req
 | Packagist `licenserail/licenserail` | public repository `licenserail-php`; deploy key with write access; submit the repository on packagist.org after the first release | `PHP_DEPLOY_KEY` |
 | Go, C++, CLI | this repository must be public | none |
 
-npm removes direct publishing with such tokens in January 2027. Before the next npm release set up trusted publishing for the three
-packages (they exist now); the workflow then needs no token.
+npm publishing uses trusted publishing (OIDC) since 2026-12-01, ahead of npm's January 2027 end of token publishing.
 
 The mirror repositories `licenserail-swift` and `licenserail-php` start empty; the workflow fills them.
 

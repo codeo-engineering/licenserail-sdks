@@ -71,6 +71,8 @@ jobs:
       - uses: actions/checkout@v5
       - uses: actions/setup-node@v5
         with: { node-version: 22, registry-url: 'https://registry.npmjs.org' }
+      # npm trusted publishing (OIDC, no token) needs npm 11.5.1 or later.
+      - run: npm install -g npm@^11.5.1 && npm --version
       # licenserail-youtrack bundles the source of licenserail-embedded.
       - if: inputs.package == 'npm-youtrack'
         run: npm ci
@@ -85,8 +87,9 @@ jobs:
       - if: inputs.publish
         run: npm publish ./*.tgz --access public
         working-directory: ${{ env.FOLDER }}
+        # Trusted publishing: npmjs.com trusts this workflow (release.yml, environment release) through GitHub's OIDC token
+        # (id-token: write above); no npm token is used.
         env:
-          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
           # Provenance works for public repositories only.
           NPM_CONFIG_PROVENANCE: ${{ !github.event.repository.private }}
 
