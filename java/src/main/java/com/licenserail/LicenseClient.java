@@ -39,7 +39,10 @@ public final class LicenseClient {
     public record License(Map<String, Object> payload) {
         public String key() { return (String) payload.get("licenseKey"); }
         public String customer() { return (String) payload.get("customer"); }
+        /** When the offline check stops accepting the token: the end of grace with grace days; null when it keeps working (or perpetual). */
         public Instant expiresAt() { return Licensing.time(payload.get("expiresAt")); }
+        /** The license's own expiry, for showing to the user (null = perpetual or not sent). Never enforced: use {@link #expiresAt()}. */
+        public Instant licenseExpiresAt() { return Licensing.time(payload.get("licenseExpiresAt")); }
         public boolean isTest() { return Boolean.TRUE.equals(payload.get("test")); }
         public boolean isFloating() { return Boolean.TRUE.equals(payload.get("floating")); }
         @SuppressWarnings("unchecked")
@@ -89,7 +92,7 @@ public final class LicenseClient {
         this.dir = options.storageDir() != null ? options.storageDir()
             : Path.of(System.getProperty("user.home"), ".licenserail", options.product());
         this.fingerprintSupplier = options.fingerprint() != null ? options.fingerprint() : () -> Fingerprints.collect(options.vendor(), options.product());
-        if (options.virtualMachine() == null && options.detectVirtualMachine()) VirtualMachines.start(); // off this thread, once per process
+        // The virtual machine probe starts the first time virtualMachine() is needed (activate, checkout, trial), once per process.
     }
 
     private Licensing.Fingerprint fingerprint() { if (fp == null) fp = fingerprintSupplier.get(); return fp; }
@@ -99,11 +102,13 @@ public final class LicenseClient {
 
     /**
      * Whether the app runs on a virtual machine or in a container (detected once, best effort), as sent with activations, floating
-     * checkouts and trials. The options' virtualMachine wins; null when detection is turned off.
+     * checkouts and trials. The options' virtualMachine wins; null when detection is turned off or can't tell (then nothing is sent).
+     * The first call may wait up to about 5 seconds for the probe (once per process).
      */
     public synchronized Boolean virtualMachine() {
         if (!virtualMachineChecked) {
-            virtualMachine = options.virtualMachine() != null ? options.virtualMachine() : options.detectVirtualMachine() ? VirtualMachines.detect() : null;
+            virtualMachine = options.virtualMachine() != null ? options.virtualMachine()
+                : options.detectVirtualMachine() ? VirtualMachines.tryDetect().orElse(null) : null;
             virtualMachineChecked = true;
         }
         return virtualMachine;
@@ -205,6 +210,9 @@ public final class LicenseClient {
         String token = read("license.lic");
         if (token == null) return;
         Map<String, Object> p = Licensing.verifyToken(token, key);
+        // A keyless trial is never refreshed: it isn't an activation, so the server would refuse its token with invalid_token (a
+        // revoking code) and the trial would be deleted. It stays as it is.
+        if (p != null && new License(p).isTrial()) return;
         boolean floating = p != null && Boolean.TRUE.equals(p.get("floating"));
         Map<String, Object> body = new LinkedHashMap<>();
         body.put("token", token);
@@ -215,7 +223,12 @@ public final class LicenseClient {
         Map<String, Object> r = post(floating ? "/api/client/v2/floating/heartbeat" : "/api/client/v2/refresh", body);
         lastErrorCode = r.get("error") == null ? null : (String) r.get("code");
         if (r.get("error") == null) saveIfValid(r.get("token"));
-        else if (Licensing.REVOKING_CODES.contains(r.get("code")) || "lease_expired".equals(r.get("code"))) {
+        else forgetIfRevoked(r);
+    }
+
+    /** Refresh, borrow and consume: the local license is removed only on a revoking code (or an expired floating lease). */
+    private void forgetIfRevoked(Map<String, Object> r) {
+        if (Licensing.REVOKING_CODES.contains(r.get("code")) || ErrorCodes.LEASE_EXPIRED.equals(r.get("code"))) {
             delete("license.lic");
             lastServerMessage = String.valueOf(r.get("message"));
         }
@@ -251,14 +264,18 @@ public final class LicenseClient {
 
     /**
      * Floating licenses: keeps this device's seat for offline use for {@code hours} (up to the license's maxBorrowHours). The new
-     * token is stored; {@link License#borrowedUntil()} says until when. deactivate() returns the seat early.
+     * token is stored; {@link License#borrowedUntil()} says until when. {@link #returnBorrow()} returns the seat early. bad_request
+     * (no request) for hours below 1 and for a keyless trial.
      */
     public ActivationResult borrow(int hours) {
         String token = read("license.lic");
         if (token == null) return new ActivationResult(false, ErrorCodes.NO_LICENSE, "There is no license on this device.");
         Map<String, Object> p = Licensing.verifyToken(token, key);
+        if (p != null && new License(p).isTrial())
+            return new ActivationResult(false, ErrorCodes.BAD_REQUEST, "A trial can't be borrowed.");
         if (p == null || !Boolean.TRUE.equals(p.get("floating")))
             return new ActivationResult(false, ErrorCodes.BORROW_NOT_ALLOWED, "Only a floating license can be borrowed.");
+        if (hours < 1) return new ActivationResult(false, ErrorCodes.BAD_REQUEST, "Borrow for at least one hour.");
         Map<String, Object> body = new LinkedHashMap<>();
         body.put("token", token);
         body.put("fingerprint", fingerprint().toMap());
@@ -268,7 +285,7 @@ public final class LicenseClient {
         try {
             Map<String, Object> r = post("/api/client/v2/floating/borrow", body);
             if (r.get("error") != null) {
-                if (Licensing.REVOKING_CODES.contains(r.get("code")) || ErrorCodes.LEASE_EXPIRED.equals(r.get("code"))) delete("license.lic");
+                forgetIfRevoked(r);
                 return new ActivationResult(false, (String) r.get("code"), String.valueOf(r.get("message")));
             }
             if (!saveIfValid(r.get("token"))) return new ActivationResult(false, ErrorCodes.INVALID_TOKEN, "The server returned an invalid license.");
@@ -278,17 +295,40 @@ public final class LicenseClient {
         return new ActivationResult(true, null, "The license is borrowed for offline use.");
     }
 
-    /** Licenses with a use limit: counts {@code count} uses on the server; use_limit_reached once they're used up. */
+    /**
+     * Floating licenses: returns the (borrowed) seat early, the same as releasing it with {@link #deactivate()}; the local license is
+     * removed. borrow_not_allowed (no request) when the license isn't floating, so a node-locked device is never deactivated by it.
+     */
+    public ActivationResult returnBorrow() {
+        String token = read("license.lic");
+        if (token == null) return new ActivationResult(true, null, "There is no license on this device.");
+        Map<String, Object> p = Licensing.verifyToken(token, key);
+        if (p == null || !Boolean.TRUE.equals(p.get("floating")) || new License(p).isTrial())
+            return new ActivationResult(false, ErrorCodes.BORROW_NOT_ALLOWED, "Only a floating license can be borrowed and returned.");
+        return deactivate();
+    }
+
+    /**
+     * Licenses with a use limit: counts {@code count} uses on the server; use_limit_reached once they're used up. bad_request (no
+     * request) for a count below 1 and for a keyless trial.
+     */
     public UseResult consume(int count) {
         String token = read("license.lic");
         if (token == null) return new UseResult(false, null, null, ErrorCodes.NO_LICENSE, "There is no license on this device.");
+        if (count < 1) return new UseResult(false, null, null, ErrorCodes.BAD_REQUEST, "count must be at least 1.");
+        Map<String, Object> p = Licensing.verifyToken(token, key);
+        if (p != null && new License(p).isTrial())
+            return new UseResult(false, null, null, ErrorCodes.BAD_REQUEST, "Uses can't be counted during a trial.");
         Map<String, Object> body = new LinkedHashMap<>();
         body.put("token", token);
         body.put("fingerprint", fingerprint().toMap());
         body.put("count", count);
         try {
             Map<String, Object> r = post("/api/client/v2/use", body);
-            if (r.get("error") != null) return new UseResult(false, null, null, (String) r.get("code"), String.valueOf(r.get("message")));
+            if (r.get("error") != null) {
+                forgetIfRevoked(r);
+                return new UseResult(false, null, null, (String) r.get("code"), String.valueOf(r.get("message")));
+            }
             Integer uses = r.get("uses") instanceof Number n ? n.intValue() : null;
             Integer max = r.get("maxUses") instanceof Number m ? m.intValue() : null;
             return new UseResult(true, uses, max, null, uses + " of " + max + " uses.");

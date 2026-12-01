@@ -4,6 +4,7 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.List;
 import java.util.Locale;
+import java.util.Optional;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.TimeUnit;
 import java.util.regex.Pattern;
@@ -28,8 +29,9 @@ public final class VirtualMachines {
     private static volatile CompletableFuture<Boolean> probe;
 
     /**
-     * Starts the probe on a background thread (once per process); {@link #detect()} then only waits for it. Called by
-     * {@code LicenseClient} when detection is on, so activations don't wait for PowerShell.
+     * Starts the probe on a background thread (once per process); {@link #tryDetect()} then only waits for it. {@code LicenseClient}
+     * starts it the first time it needs the answer (activate, checkout, trial); call this early (e.g. on the license screen) to have
+     * the answer ready.
      */
     public static CompletableFuture<Boolean> start() {
         CompletableFuture<Boolean> p = probe;
@@ -47,24 +49,33 @@ public final class VirtualMachines {
     }
 
     /**
-     * Whether this process runs in a virtual machine or a container (detected once per process, at most about 5 seconds); null when
-     * it can't be told (an error or a timeout), so nothing is sent.
+     * Whether this process runs in a virtual machine or a container (detected once per process, at most about 5 seconds). Empty when
+     * it can't be told (an error or a timeout): send nothing then. {@code tryDetect().orElse(null)} gives the value to send.
+     */
+    public static Optional<Boolean> tryDetect() {
+        try { return Optional.ofNullable(start().get(6, TimeUnit.SECONDS)); } catch (Exception e) { return Optional.empty(); }
+    }
+
+    /**
+     * Whether this process runs in a virtual machine or a container: true only when detected; false when not, and also when it can't
+     * be told (an error or a timeout). Never null. Use {@link #tryDetect()} to tell "not virtual" from "unknown".
      */
     public static Boolean detect() {
-        try { return start().get(6, TimeUnit.SECONDS); } catch (Exception e) { return null; }
+        return tryDetect().orElse(false);
     }
 
     private static Boolean detectNow() {
         String os = System.getProperty("os.name", "").toLowerCase(Locale.ROOT);
         try {
             if (os.contains("win")) {
-                // Java starts child processes with CREATE_NO_WINDOW, so no console flashes; Fingerprints.run kills it after 5 seconds.
-                String out = Fingerprints.run("powershell", "-NoProfile", "-NonInteractive", "-Command",
+                // Java starts child processes with CREATE_NO_WINDOW, so no console flashes; runChecked kills it after 5 seconds, drops
+                // stderr and gives null on a non-zero exit code (PowerShell error text is no answer, not "not virtual").
+                String out = Fingerprints.runChecked("powershell", "-NoProfile", "-NonInteractive", "-Command",
                     "$c = Get-CimInstance Win32_ComputerSystem; $c.Manufacturer; $c.Model");
-                return out == null ? null : fromWindows(out);
+                return out == null || out.isBlank() ? null : fromWindows(out);
             }
             if (os.contains("mac")) {
-                String out = Fingerprints.run("sysctl", "-n", "kern.hv_vmm_present");
+                String out = Fingerprints.runChecked("sysctl", "-n", "kern.hv_vmm_present");
                 return out == null ? null : fromSysctl(out);
             }
             return fromLinux(file("/sys/class/dmi/id/sys_vendor"), file("/sys/class/dmi/id/product_name"), file("/proc/cpuinfo"),

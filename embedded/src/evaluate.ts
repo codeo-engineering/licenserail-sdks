@@ -86,7 +86,10 @@ export interface LicenseSummary {
   /** A keyless trial: the token says `trial: true`. A keyed license of kind "trial" is an ordinary license. */
   isTrial: boolean
   isTest: boolean
+  /** What the offline check enforces (end of grace; null when perpetual or when the strategy keeps the license working). */
   expiresAt: Date | null
+  /** The license's own expiry, for showing to the user (null = perpetual); never enforced. */
+  licenseExpiresAt: Date | null
   entitlements: string[]
   metadata: Record<string, unknown>
   maxHostUsers: number | null
@@ -117,6 +120,7 @@ export function summarize(payload: LicensePayload, hostUsers?: number | null): L
     isTrial: payload.trial === true,
     isTest: payload.test === true,
     expiresAt: payload.expiresAt ? new Date(payload.expiresAt) : null,
+    licenseExpiresAt: payload.licenseExpiresAt ? new Date(payload.licenseExpiresAt) : null,
     entitlements: payload.entitlements ?? [],
     metadata: payload.metadata ?? {},
     maxHostUsers: max,

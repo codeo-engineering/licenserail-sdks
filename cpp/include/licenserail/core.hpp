@@ -43,6 +43,9 @@ struct Payload {
     bool expired = false, overage = false, trial = false;
     std::optional<int64_t> grace_until_ms, borrowed_until_ms;
     std::optional<int> max_uses, uses;
+    /// The license's own expiry, for showing to the user (empty = perpetual or not sent). Never enforced: expires_at_ms is what the
+    /// offline check uses (the end of grace with grace days; empty when maintain/allow keeps the license working).
+    std::optional<int64_t> license_expires_at_ms;
     bool has_feature(const std::string& code) const;
     /// A keyless trial (start_trial; the token's `trial: true`): valid until expires_at, never refreshed. A keyed license of kind
     /// "trial" is not one: it refreshes and deactivates on the server like any license.
@@ -69,7 +72,8 @@ Status evaluate(const std::optional<Payload>& payload, const std::string& produc
 /// "1.10.2" > "1.9"; missing parts are 0; a leading v and anything after the numbers (-beta, +build) are ignored; ASCII digits only,
 /// and a part above 2147483647 counts as 0, as on the server (test-vectors/versions.json). <0, 0, >0.
 int compare_versions(const std::string& a, const std::string& b);
-/// A version the server compares: after trimming, 1-50 characters and the first is an ASCII digit.
+/// A version the server compares (UTF-8 in): after trimming Unicode whitespace (incl. U+00A0), 1-50 UTF-16 code units and the first
+/// is an ASCII digit.
 bool is_version(const std::string& v);
 /// False when app_version is newer than max_version (either not a version: allowed).
 bool app_version_allowed(const std::string& max_version, const std::string& app_version);

@@ -14,7 +14,9 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"reflect"
+	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -113,6 +115,18 @@ func TestVersions(t *testing.T) {
 	if IsVersion("beta") || IsVersion("") || !IsVersion("1.0") {
 		t.Error("IsVersion")
 	}
+	// trimming is Unicode whitespace; the 50 limit counts UTF-16 code units of the trimmed text
+	emoji := func(n int) string { return "1" + strings.Repeat("\U0001F600", n) }
+	for v, want := range map[string]bool{"\u00a02.0\u00a0": true, "\u30001.0\u2003": true, "\t3.1\n": true, "\u00a0\u00a0": false,
+		emoji(24): true, emoji(25): false, strings.Repeat("1", 50): true, " " + strings.Repeat("1", 50) + "\u00a0": true,
+		strings.Repeat("1", 51): false, "1" + strings.Repeat("\u00e9", 49): true, "1" + strings.Repeat("\u00e9", 50): false} {
+		if IsVersion(v) != want {
+			t.Errorf("IsVersion(%q): want %v", v, want)
+		}
+	}
+	if CompareVersions("\u00a0v2.1\u00a0", "2.1") != 0 {
+		t.Error("compare trims NBSP")
+	}
 }
 
 func TestEvaluateRules(t *testing.T) {
@@ -128,6 +142,11 @@ func TestEvaluateRules(t *testing.T) {
 	}
 	if Evaluate(testPayload(func(p *Payload) { p.Matching = "strict" }), "app", moved, testNow, &testNow) != WrongMachine {
 		t.Error("strict matching")
+	}
+	ended := testNow.Add(-30 * 24 * time.Hour)
+	shown := testPayload(func(p *Payload) { p.Expired, p.LicenseExpiresAt = true, &ended })
+	if Evaluate(shown, "app", testFP, testNow, &testNow) != Valid {
+		t.Error("licenseExpiresAt is never enforced")
 	}
 	expired := testPayload(func(p *Payload) { p.Expired = true })
 	if Evaluate(expired, "app", testFP, testNow, &testNow) != Valid || !expired.Expired {
@@ -147,7 +166,8 @@ func TestPayloadFields(t *testing.T) {
 	raw := `{"licenseId":"l","activationId":"a","licenseKey":"","product":"app","customer":"C","kind":"trial","trial":true,
 		"issuedAt":"2026-11-30T12:00:00Z","refreshAfter":"2026-12-10T12:00:00Z","offlineUntil":"2026-12-20T12:00:00Z",
 		"fingerprint":{"machineId":"m","diskId":"d","hostName":"h","boardId":"b"},"matching":"loose","maxAppVersion":"2.0",
-		"expired":true,"graceUntil":"2026-12-05T00:00:00Z","borrowedUntil":"2026-12-03T00:00:00Z","maxUses":10,"uses":4,"overage":true}`
+		"expired":true,"graceUntil":"2026-12-05T00:00:00Z","borrowedUntil":"2026-12-03T00:00:00Z","maxUses":10,"uses":4,"overage":true,
+		"licenseExpiresAt":"2026-12-02T00:00:00Z"}`
 	var p Payload
 	if err := json.Unmarshal([]byte(raw), &p); err != nil {
 		t.Fatal(err)
@@ -157,8 +177,14 @@ func TestPayloadFields(t *testing.T) {
 		t.Error("a keyed license of kind trial is an ordinary license")
 	}
 	if !p.IsTrial() || p.Matching != "loose" || p.MaxAppVersion != "2.0" || !p.Expired || !p.InGrace() || !p.IsBorrowed() ||
-		*p.MaxUses != 10 || *p.Uses != 4 || !p.Overage {
+		*p.MaxUses != 10 || *p.Uses != 4 || !p.Overage || p.LicenseExpiresAt == nil ||
+		!p.LicenseExpiresAt.Equal(time.Date(2026, 12, 2, 0, 0, 0, 0, time.UTC)) || p.ExpiresAt != nil {
 		t.Errorf("payload: %+v", p)
+	}
+	var perpetual Payload
+	_ = json.Unmarshal([]byte(`{"product":"app","licenseExpiresAt":null}`), &perpetual)
+	if perpetual.LicenseExpiresAt != nil {
+		t.Error("null licenseExpiresAt = perpetual")
 	}
 }
 
@@ -466,5 +492,148 @@ func TestRefreshBodyAndNewerApp(t *testing.T) {
 	c2 := newTestClient(t, m2, s, &now, nil)
 	if r := c2.Activate(context.Background(), "K-1", ""); r.ErrorCode != string(AppVersionNotAllowed) {
 		t.Errorf("newer app: %+v", r)
+	}
+}
+
+func TestTrialConsumeAndBorrowAreLocal(t *testing.T) {
+	m, s, now := newMockServer(t), newSigner(t), testNow
+	trial := s.sign(t, testPayload(func(p *Payload) { p.Kind, p.Trial, p.LicenseKey, p.Floating = "trial", true, "", true }))
+	m.respond("/api/client/v2/trial", 200, map[string]string{"token": trial})
+	m.respond("/api/client/v2/use", 403, map[string]string{"code": "invalid_token"})
+	m.respond("/api/client/v2/floating/borrow", 403, map[string]string{"code": "invalid_token"})
+	m.respond("/api/client/v2/floating/heartbeat", 403, map[string]string{"code": "invalid_token"})
+	c := newTestClient(t, m, s, &now, nil)
+	if r := c.StartTrial(context.Background(), ""); !r.Success {
+		t.Fatalf("trial: %+v", r)
+	}
+	c.stopHeartbeat()
+	if r := c.Consume(context.Background(), 1); r.ErrorCode != "bad_request" {
+		t.Errorf("trial consume: %+v", r)
+	}
+	if r := c.Borrow(context.Background(), 8); r.ErrorCode != "bad_request" {
+		t.Errorf("trial borrow: %+v", r)
+	}
+	if err := c.Refresh(context.Background(), nil); err != nil {
+		t.Errorf("trial refresh: %v", err)
+	}
+	if c.read("license.lic") != trial || m.count() != 1 {
+		t.Errorf("the trial must stay unchanged and nothing sent: requests %d", m.count())
+	}
+}
+
+func TestConsumeAndBorrowForgetOnlyOnRevokingCodes(t *testing.T) {
+	m, s, now := newMockServer(t), newSigner(t), testNow
+	m.respond("/api/client/v2/activate", 200, map[string]string{"token": s.sign(t, testPayload(func(p *Payload) { p.Floating = true }))})
+	c := newTestClient(t, m, s, &now, nil)
+	c.Activate(context.Background(), "K-1", "")
+	c.stopHeartbeat()
+	for _, code := range []string{"rate_limited", "clock_offset", "borrow_not_allowed"} {
+		m.respond("/api/client/v2/floating/borrow", 403, map[string]string{"code": code})
+		m.respond("/api/client/v2/use", 403, map[string]string{"code": code})
+		if r := c.Borrow(context.Background(), 8); r.ErrorCode != code || c.License() == nil {
+			t.Errorf("borrow %s must keep the license: %+v", code, r)
+		}
+		if r := c.Consume(context.Background(), 1); r.ErrorCode != code || c.License() == nil {
+			t.Errorf("consume %s must keep the license: %+v", code, r)
+		}
+	}
+	m.respond("/api/client/v2/floating/borrow", 403, map[string]string{"code": "activation_revoked"})
+	if r := c.Borrow(context.Background(), 8); r.ErrorCode != "activation_revoked" || c.License() != nil {
+		t.Errorf("borrow with a revoking code removes the license: %+v", r)
+	}
+	// lease_expired removes it too (the same rule as Refresh)
+	m.respond("/api/client/v2/floating/borrow", 403, map[string]string{"code": "lease_expired"})
+	m.respond("/api/client/v2/use", 403, map[string]string{"code": "lease_expired"})
+	c.Activate(context.Background(), "K-1", "")
+	c.stopHeartbeat()
+	if r := c.Borrow(context.Background(), 8); r.ErrorCode != "lease_expired" || c.License() != nil {
+		t.Errorf("borrow lease_expired removes the license: %+v", r)
+	}
+	c.Activate(context.Background(), "K-1", "")
+	c.stopHeartbeat()
+	if r := c.Consume(context.Background(), 1); r.ErrorCode != "lease_expired" || c.License() != nil {
+		t.Errorf("consume lease_expired removes the license: %+v", r)
+	}
+
+	// ReturnBorrow releases the borrowed seat
+	until := testNow.Add(24 * time.Hour)
+	borrowed := s.sign(t, testPayload(func(p *Payload) { p.Floating, p.BorrowedUntil = true, &until }))
+	m.respond("/api/client/v2/activate", 200, map[string]string{"token": borrowed})
+	m.respond("/api/client/v2/floating/release", 200, map[string]string{})
+	c.Activate(context.Background(), "K-1", "")
+	c.stopHeartbeat()
+	if r := c.ReturnBorrow(context.Background()); !r.Success || c.License() != nil {
+		t.Errorf("return borrow: %+v", r)
+	}
+	if b := m.last(t, "/api/client/v2/floating/release"); b["token"] != borrowed {
+		t.Errorf("release body: %v", b)
+	}
+}
+
+func TestVirtualMachineProbeRunsInBackgroundOnce(t *testing.T) {
+	saved, savedTimeout := processProbe, vmProbeTimeout
+	t.Cleanup(func() { processProbe, vmProbeTimeout = saved, savedTimeout })
+	var calls int32
+	release := make(chan struct{})
+	processProbe = newVMProbe(func() *bool {
+		atomic.AddInt32(&calls, 1)
+		<-release
+		v := true
+		return &v
+	})
+	vmProbeTimeout = 50 * time.Millisecond
+
+	m, s, now := newMockServer(t), newSigner(t), testNow
+	m.respond("/api/client/v2/activate", 400, map[string]string{"code": "license_not_found"})
+	detect := func(o *Options) { o.VirtualMachine = nil }
+	c := newTestClient(t, m, s, &now, detect)
+	deadline := time.Now().Add(2 * time.Second)
+	for atomic.LoadInt32(&calls) == 0 && time.Now().Before(deadline) {
+		time.Sleep(5 * time.Millisecond)
+	}
+	if atomic.LoadInt32(&calls) != 1 {
+		t.Fatal("NewClient must start the probe in the background")
+	}
+	start := time.Now()
+	c.Activate(context.Background(), "K-1", "")
+	if waited := time.Since(start); waited > time.Second {
+		t.Errorf("activation waited %v for the probe", waited)
+	}
+	if _, ok := m.last(t, "/api/client/v2/activate")["virtualMachine"]; ok {
+		t.Error("an unfinished probe sends no virtualMachine")
+	}
+	close(release)
+	c2 := newTestClient(t, m, s, &now, detect)
+	c2.Activate(context.Background(), "K-1", "")
+	if b := m.last(t, "/api/client/v2/activate"); b["virtualMachine"] != true {
+		t.Errorf("finished probe: %v", b)
+	}
+	if c.VirtualMachine() == nil || atomic.LoadInt32(&calls) != 1 {
+		t.Errorf("the probe runs once per process: %d", calls)
+	}
+	off := newTestClient(t, m, s, &now, func(o *Options) { o.VirtualMachine, o.DisableVirtualMachineDetection = nil, true })
+	if off.VirtualMachine() != nil {
+		t.Error("detection disabled")
+	}
+}
+
+func TestReturnBorrowOnlyReleasesFloating(t *testing.T) {
+	m, s, now := newMockServer(t), newSigner(t), testNow
+	m.respond("/api/client/v2/deactivate", 200, map[string]string{})
+	m.respond("/api/client/v2/floating/release", 200, map[string]string{})
+	c := newTestClient(t, m, s, &now, nil)
+	if r := c.ReturnBorrow(context.Background()); !r.Success || m.count() != 0 {
+		t.Errorf("no license: %+v", r)
+	}
+	nodeLocked := s.sign(t, testPayload(nil))
+	trial := s.sign(t, testPayload(func(p *Payload) { p.Kind, p.Trial, p.LicenseKey, p.Floating = "trial", true, "", true }))
+	for name, token := range map[string]string{"node-locked": nodeLocked, "trial": trial, "unverified": "abc.def"} {
+		c.write("license.lic", token)
+		if r := c.ReturnBorrow(context.Background()); r.ErrorCode != "borrow_not_allowed" || c.read("license.lic") != token {
+			t.Errorf("%s: %+v", name, r)
+		}
+	}
+	if m.count() != 0 {
+		t.Errorf("ReturnBorrow sent %d requests", m.count())
 	}
 }

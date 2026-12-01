@@ -41,15 +41,20 @@ await client.borrow(24)                         // floating: keep the seat offli
 ```
 
 `summary` has `isTrial` (keyless trials only: the token says `trial: true`; a keyed license of kind `trial` is an ordinary
-license that refreshes and deactivates), `expiresAt`, `entitlements`, `metadata`, `maxHostUsers`, `hostUserPolicy`,
+license that refreshes and deactivates), `expiresAt` (what the offline check enforces: the end of grace, or null when the
+expiration strategy keeps the license working), `licenseExpiresAt` (the license's own expiry for display, null = perpetual;
+never enforced), `entitlements`, `metadata`, `maxHostUsers`, `hostUserPolicy`,
 `hostUsersOverLimit`, `expired` (expired, but its expiration strategy keeps it working), `inGrace` / `graceUntil`,
 `maxAppVersion`, `maxUses` / `uses`, `borrowedUntil`, `overage` and `matching`. Pass `hostUsers: () => count` when the license
 is priced per host user. `state()` checks `appVersion` against the license's `maxAppVersion` (status `AppVersionNotAllowed`)
 and applies the token's `matching` (installations always match exactly). Every request carries the device clock as
 `clientTime`; the server refuses requests when it is far off (`clock_offset`). `consume(count)` and `borrow(hours)` refuse a
 count or hours below 1 (`bad_request`) and a missing license (`no_license`) without a request; `borrow` also refuses a license
-that isn't a checked-out floating one (`borrow_not_allowed`). They remove the local license only on a revoking code (and
-`borrow` on `lease_expired`); any other refusal keeps it.
+that isn't a checked-out floating one (`borrow_not_allowed`). Refresh, consume and borrow remove the local license only on a
+revoking code or `lease_expired`; any other refusal keeps it. A keyless trial (`trial: true`) is never sent to the server:
+`refresh()` (even with `force`) returns it as it is, `consume()` and `borrow()` return `bad_request`. `returnBorrow()`
+releases the seat of a floating license; on a node-locked license or a keyless trial it returns `borrow_not_allowed` without a
+request, so it never uses up a deactivation.
 
 ## Core functions (any host)
 

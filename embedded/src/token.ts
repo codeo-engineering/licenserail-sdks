@@ -30,6 +30,8 @@ export interface LicensePayload {
   metadata?: Record<string, unknown>
   floating?: boolean
   leaseExpiresAt?: string
+  /** The license's own expiry, for display (absent/null = perpetual); never enforced (the offline check uses `expiresAt`). */
+  licenseExpiresAt?: string | null
   /** A keyless trial: valid until `expiresAt`, never refreshed. */
   trial?: boolean
   /** Apps inside a host: the most users the host may have and what happens above it. */

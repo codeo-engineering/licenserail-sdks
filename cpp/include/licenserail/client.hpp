@@ -64,8 +64,16 @@ Fingerprint collect_fingerprint(const std::string& vendor, const std::string& pr
 
 /// Best effort, no admin rights: Windows Win32_ComputerSystem manufacturer/model (PowerShell without a console window, killed after
 /// 5 s), Linux DMI vendor/product, the cpuinfo hypervisor flag and container markers (WSL is not virtual), macOS kern.hv_vmm_present.
-/// Runs once per process on its own thread (Client starts it); empty when it fails or times out. See the vm:: parsers in core.hpp.
+/// Runs once per process on its own thread, started on the first call (Client calls it the first time an activation, checkout or
+/// trial needs it); the call waits for the answer (at most about 5 s) and the thread is joined before it returns.
+///
+/// Careful with the result: it is a three-state value. has_value() says whether detection worked, and *value whether this is a
+/// virtual machine or container. `if (detect_virtual_machine())` is true whenever detection worked, also when the answer is "not a
+/// VM". Use `detect_virtual_machine().value_or(false)`, or is_virtual_machine() below. Empty (std::nullopt) = unknown (an error or
+/// a timeout): send nothing then. See the vm:: parsers in core.hpp.
 std::optional<bool> detect_virtual_machine();
+/// true only when a virtual machine or container was detected; false when not, and also when it can't be told.
+inline bool is_virtual_machine() { return detect_virtual_machine().value_or(false); }
 
 class Client {
 public:
@@ -77,20 +85,26 @@ public:
     ActivationResult activate(const std::string& license_key, const std::string& machine_name = "");
     ActivationResult deactivate();
     /// Fresh token now (floating: a heartbeat; call every lease/2 while running). On failure last_error_code() says why (the
-    /// server's code, "network" or "no_license").
+    /// server's code, "network" or "no_license"). A keyless trial is never sent to the server: it stays as it is (returns true).
     bool refresh(const std::vector<std::string>& anomalies = {});
     /// Starts (or gets back) this device's keyless trial; key_id empty = Options::key_id. Stored and checked like a license
     /// (Payload::is_trial(), the token's trial: true), valid until expires_at and never refreshed. A keyed license of kind "trial"
     /// refreshes and deactivates like any license.
     ActivationResult start_trial(const std::string& key_id = "");
-    /// Floating: keeps this device's seat for offline use for `hours` (Payload::borrowed_until_ms); deactivate() returns it early.
-    /// Refused locally without a license (no_license) or without a valid floating one (borrow_not_allowed); server refusals keep the
-    /// license unless the code revokes it.
+    /// Floating: keeps this device's seat for offline use for `hours` (Payload::borrowed_until_ms); return_borrow() returns it early.
+    /// Refused locally (no request) without a license (no_license), during a keyless trial or for hours below 1 (bad_request), or
+    /// without a valid floating license (borrow_not_allowed); server refusals keep the license unless the code revokes it.
     ActivationResult borrow(int hours);
-    /// Licenses with a use limit: counts `count` uses on the server; error_code use_limit_reached once they're used up, no_license
-    /// without a license. A refusal never removes the local license.
+    /// Floating: returns the (borrowed) seat early, the same as deactivate() (release); the local license is removed.
+    /// borrow_not_allowed (no request) when the license isn't floating, so a node-locked device is never deactivated by it.
+    ActivationResult return_borrow();
+    /// Licenses with a use limit: counts `count` uses on the server; error_code use_limit_reached once they're used up. Refused
+    /// locally (no request) without a license (no_license), for a count below 1 or during a keyless trial (bad_request). A refusal
+    /// keeps the local license unless the code revokes it.
     UseResult consume(int count = 1);
-    /// Whether the app runs on a virtual machine or in a container (detected once), as sent to the server; empty when turned off.
+    /// Whether the app runs on a virtual machine or in a container (detected once), as sent to the server; empty when turned off or
+    /// unknown (then nothing is sent). Three-state like detect_virtual_machine(): test the value, not the optional. The first call may
+    /// wait up to about 5 s.
     std::optional<bool> virtual_machine();
     /// Overrides detection after construction (the C ABI uses it); empty = send nothing.
     void set_virtual_machine(std::optional<bool> value) { virtual_machine_ = value; virtual_machine_checked_ = true; }
@@ -104,6 +118,8 @@ public:
 private:
     HttpResponse post(const std::string& path, const std::string& body);
     bool save_if_valid(const std::string& token);
+    /// Refresh, borrow and consume: removes the local license only on a revoking code (or an expired floating lease).
+    void forget_if_revoked(const std::string& code, const std::string& message);
     std::string read(const std::string& name) const;
     void write(const std::string& name, const std::string& value) const;
     void remove(const std::string& name) const;

@@ -1,4 +1,8 @@
+#if canImport(CryptoKit)
 import CryptoKit
+#else
+import Crypto  // swift-crypto (Linux): the same API as CryptoKit
+#endif
 import Foundation
 
 /// Hashed device components.
@@ -46,7 +50,10 @@ public struct LicensePayload {
     public let customer: String
     public let licenseKey: String
     public let kind: String
+    /// When the offline check stops accepting the token: the end of grace with grace days; nil when it keeps working (or perpetual).
     public let expiresAt: Date?
+    /// The license's own expiry, for showing to the user (nil = perpetual or not sent). Never enforced: `expiresAt` is.
+    public var licenseExpiresAt: Date? { Licensing.date(json["licenseExpiresAt"]) }
     public let issuedAt: Date
     public let refreshAfter: Date
     public let offlineUntil: Date
@@ -163,16 +170,34 @@ public enum Licensing {
         return 0
     }
 
-    /// A version the server compares (versions.json): after trimming (spaces and newlines), 1-50 characters and the first is an
-    /// ASCII digit.
+    /// A version the server compares (versions.json): after trimming Unicode whitespace (incl. U+00A0), 1-50 UTF-16 code units (not
+    /// characters) and the first is an ASCII digit.
     public static func isVersion(_ v: String?) -> Bool {
-        guard let t = v?.trimmingCharacters(in: .whitespacesAndNewlines), !t.isEmpty, t.count <= 50, let first = t.unicodeScalars.first else { return false }
+        guard let v else { return false }
+        let t = trimVersion(v)
+        guard !t.isEmpty, t.utf16.count <= 50, let first = t.unicodeScalars.first else { return false }
         return ("0"..."9").contains(first)
+    }
+
+    /// Whitespace as the server trims it (.NET char.IsWhiteSpace): U+0009-U+000D, U+0085 and the Unicode space, line and paragraph
+    /// separators (U+0020, U+00A0, U+1680, U+2000-U+200A, U+2028, U+2029, U+202F, U+205F, U+3000).
+    static func isServerWhitespace(_ s: Unicode.Scalar) -> Bool {
+        switch s.value {
+        case 0x09...0x0D, 0x20, 0x85, 0xA0, 0x1680, 0x2000...0x200A, 0x2028, 0x2029, 0x202F, 0x205F, 0x3000: return true
+        default: return false
+        }
+    }
+
+    /// Trims by Unicode scalars, as the server does.
+    static func trimVersion(_ v: String) -> String {
+        let s = v.unicodeScalars
+        guard let start = s.firstIndex(where: { !isServerWhitespace($0) }), let end = s.lastIndex(where: { !isServerWhitespace($0) }) else { return "" }
+        return String(String.UnicodeScalarView(s[start...end]))
     }
 
     /// The leading run of ASCII digits and dots, split on "."; a part above 2147483647 counts as 0, as on the server.
     static func versionParts(_ v: String) -> [Int] {
-        let t = v.trimmingCharacters(in: .whitespacesAndNewlines).unicodeScalars.drop(while: { $0 == "v" || $0 == "V" })
+        let t = trimVersion(v).unicodeScalars.drop(while: { $0 == "v" || $0 == "V" })
         let core = String(String.UnicodeScalarView(t.prefix(while: { ("0"..."9").contains($0) || $0 == "." })))
         return core.split(separator: ".").map { part in
             guard let n = Int64(part), n <= Int64(Int32.max) else { return 0 }  // nil: more than Int64 holds

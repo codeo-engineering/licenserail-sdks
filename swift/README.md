@@ -21,11 +21,17 @@ let canExport = client.license?.hasFeature("export") == true
 - `startTrial()` starts (or gets back) this device's keyless trial; set `keyId:` (the environment's public key id). The trial token is
   stored and checked like a license: `license?.isTrial` (the token says `trial: true`), valid until `expiresAt`, never refreshed. A
   keyed license of kind `trial` is an ordinary license: it refreshes and `deactivate()` frees its seat on the server.
-- Floating: `borrow(hours:)` keeps the seat for offline use (`license?.borrowedUntil`); `deactivate()` returns it early.
+- Floating: `borrow(hours:)` keeps the seat for offline use (`license?.borrowedUntil`); `returnBorrow()` (the same as releasing the
+  seat with `deactivate()`) returns it early.
 - Use counts: `consume(count:)` returns a `UseResult` (`uses`, `maxUses`); `use_limit_reached` once they're used up. Without a
-  license `consume` and `borrow` return `no_license`.
+  license `consume` and `borrow` return `no_license`; `consume(count: < 1)`, `borrow(hours: < 1)` and both during a keyless trial
+  return `bad_request` without a request. `refresh()` leaves a keyless trial as it is.
 - Offline the token's `matching` (strict/loose) and `maxAppVersion` are applied (a newer `appVersion` gives `.appVersionNotAllowed`).
   `isExpired` (expired but kept working), `isInGrace`/`graceUntil`, `maxUses`/`uses` and `isOverage` tell the app what to show.
+  `licenseExpiresAt` is the license's own expiry for display (nil = perpetual); `expiresAt` is what the offline check enforces (the
+  end of grace; nil when the license keeps working).
+- Linux builds too: CryptoKit on Apple platforms, [swift-crypto](https://github.com/apple/swift-crypto) (same API, a Linux-only
+  dependency) elsewhere.
 - Virtual machines (macOS `kern.hv_vmm_present`; on iOS the simulator; on Linux hypervisor names in DMI, the cpuinfo hypervisor
   flag and containers, WSL is not virtual) are detected once per process, without child processes, and sent as `virtualMachine` with activations,
   checkouts and trials (`client.virtualMachine`); `virtualMachine: true|false` overrides it, `detectVirtualMachine: false` turns it off.

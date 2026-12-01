@@ -17,7 +17,6 @@ import (
 	"strconv"
 	"strings"
 	"time"
-	"unicode/utf8"
 )
 
 // Unavailable is sent for a fingerprint component that couldn't be read; it never matches.
@@ -66,24 +65,28 @@ type Fingerprint struct {
 
 // Payload is the signed license content.
 type Payload struct {
-	LicenseID      string                 `json:"licenseId"`
-	ActivationID   string                 `json:"activationId"`
-	LicenseKey     string                 `json:"licenseKey"`
-	Product        string                 `json:"product"`
-	Customer       string                 `json:"customer"`
-	Kind           string                 `json:"kind"`
-	ExpiresAt      *time.Time             `json:"expiresAt"`
-	IssuedAt       time.Time              `json:"issuedAt"`
-	RefreshAfter   time.Time              `json:"refreshAfter"`
-	OfflineUntil   time.Time              `json:"offlineUntil"`
-	Fingerprint    Fingerprint            `json:"fingerprint"`
-	Suspended      bool                   `json:"suspended"`
-	EnvironmentID  string                 `json:"environmentId,omitempty"`
-	Test           bool                   `json:"test,omitempty"`
-	Entitlements   []string               `json:"entitlements,omitempty"`
-	Metadata       map[string]interface{} `json:"metadata,omitempty"`
-	Floating       bool                   `json:"floating,omitempty"`
-	LeaseExpiresAt *time.Time             `json:"leaseExpiresAt,omitempty"`
+	LicenseID    string `json:"licenseId"`
+	ActivationID string `json:"activationId"`
+	LicenseKey   string `json:"licenseKey"`
+	Product      string `json:"product"`
+	Customer     string `json:"customer"`
+	Kind         string `json:"kind"`
+	// ExpiresAt is what the offline check enforces: the end of grace when the license has grace days; nil when the
+	// license's strategy (maintain, allow) keeps it working after expiry.
+	ExpiresAt *time.Time `json:"expiresAt"`
+	// LicenseExpiresAt is the license's own expiry (nil = perpetual), for showing to the user; never enforced.
+	LicenseExpiresAt *time.Time             `json:"licenseExpiresAt,omitempty"`
+	IssuedAt         time.Time              `json:"issuedAt"`
+	RefreshAfter     time.Time              `json:"refreshAfter"`
+	OfflineUntil     time.Time              `json:"offlineUntil"`
+	Fingerprint      Fingerprint            `json:"fingerprint"`
+	Suspended        bool                   `json:"suspended"`
+	EnvironmentID    string                 `json:"environmentId,omitempty"`
+	Test             bool                   `json:"test,omitempty"`
+	Entitlements     []string               `json:"entitlements,omitempty"`
+	Metadata         map[string]interface{} `json:"metadata,omitempty"`
+	Floating         bool                   `json:"floating,omitempty"`
+	LeaseExpiresAt   *time.Time             `json:"leaseExpiresAt,omitempty"`
 	// Trial is true for a keyless trial (never refreshed).
 	Trial bool `json:"trial,omitempty"`
 	// Matching is the device matching applied offline: "strict", "loose" or empty (default).
@@ -180,7 +183,7 @@ func HashComponent(vendor, product, part, raw string) string {
 }
 
 func available(v string) bool { return v != "" && v != Unavailable }
-func same(a, b string) bool    { return available(a) && a == b }
+func same(a, b string) bool   { return available(a) && a == b }
 
 func (f Fingerprint) isHost() bool { return f.OS != "" && HostPlatforms[strings.ToLower(f.OS)] }
 
@@ -255,11 +258,24 @@ func versionParts(v string) []int {
 	return parts
 }
 
-// IsVersion reports a version the server accepts (test-vectors/versions.json): after trimming, 1-50 characters starting
-// with an ASCII digit ("1.10.2", "2.0-beta").
+// IsVersion reports a version the server accepts (test-vectors/versions.json): after trimming Unicode whitespace (incl.
+// U+00A0 no-break space, tabs, newlines), 1-50 UTF-16 code units starting with an ASCII digit ("1.10.2", "2.0-beta").
 func IsVersion(v string) bool {
-	t := strings.TrimSpace(v)
-	return len(t) > 0 && utf8.RuneCountInString(t) <= 50 && t[0] >= '0' && t[0] <= '9'
+	t := strings.TrimSpace(v) // unicode.IsSpace: the same set as the server's char.IsWhiteSpace
+	return len(t) > 0 && utf16Length(t) <= 50 && t[0] >= '0' && t[0] <= '9'
+}
+
+// utf16Length counts UTF-16 code units, as the server (.NET string.Length) does.
+func utf16Length(s string) int {
+	n := 0
+	for _, r := range s {
+		if r >= 0x10000 {
+			n += 2 // a surrogate pair
+		} else {
+			n++
+		}
+	}
+	return n
 }
 
 // CompareVersions returns -1, 0 or 1: "1.10.2" > "1.9"; missing parts are 0; anything after the numbers (-beta) is ignored.

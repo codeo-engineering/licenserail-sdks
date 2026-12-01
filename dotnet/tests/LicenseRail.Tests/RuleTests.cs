@@ -429,6 +429,76 @@ public class RuleTests
     }
 
     [Fact]
+    public async Task KeylessTrialIsNeverSentToTheServer()
+    {
+        using var h = new Harness();
+        h.Reply(Payload(p => p with { Kind = LicenseKinds.Trial, Trial = true, LicenseKey = "", ExpiresAt = T0.AddDays(14), RefreshAfter = T0.AddDays(14), OfflineUntil = T0.AddDays(14) }));
+        Assert.True((await h.Client.StartTrialAsync()).Success);
+        Assert.Equal(ErrorCodes.BadRequest, (await h.Client.ConsumeAsync()).ErrorCode);
+        Assert.Equal(ErrorCodes.BadRequest, (await h.Client.BorrowAsync(8)).ErrorCode);
+        await h.Client.RefreshAsync();
+        Assert.Single(h.Server.Requests); // only the trial request
+        LicenseState state = h.Client.EvaluateLocal();
+        Assert.True(state.IsValid); // the trial is unchanged
+        Assert.True(state.License!.IsTrial);
+    }
+
+    [Fact]
+    public async Task BorrowRevokingCodeRemovesTheLicenseOthersKeepIt()
+    {
+        using var h = new Harness();
+        h.Reply(Payload(p => p with { Floating = true }));
+        await h.Client.ActivateAsync("KEY");
+        h.Reply(HttpStatusCode.Forbidden, "{\"code\":\"borrow_not_allowed\",\"message\":\"No.\"}");
+        await h.Client.BorrowAsync(8);
+        Assert.True(h.Client.EvaluateLocal().IsValid); // non-revoking: kept
+        h.Reply(HttpStatusCode.Gone, "{\"code\":\"lease_expired\",\"message\":\"Expired.\"}");
+        await h.Client.BorrowAsync(8);
+        Assert.Equal(LicenseStatus.Missing, h.Client.EvaluateLocal().Status); // lease_expired removes it, as in refresh
+        Assert.Equal(ErrorCodes.BadRequest, (await h.Client.BorrowAsync(0)).ErrorCode);
+        Assert.Equal(3, h.Server.Requests.Count);
+
+        using var c = new Harness();
+        c.Reply(Payload(p => p with { MaxUses = 10 }));
+        await c.Client.ActivateAsync("KEY");
+        c.Reply(HttpStatusCode.Gone, "{\"code\":\"lease_expired\",\"message\":\"Expired.\"}");
+        await c.Client.ConsumeAsync();
+        Assert.Equal(LicenseStatus.Missing, c.Client.EvaluateLocal().Status);
+    }
+
+    [Fact]
+    public async Task ReturnBorrowOnlyForFloating()
+    {
+        using var h = new Harness();
+        Assert.True((await h.Client.ReturnBorrowAsync()).Success); // no license: nothing to return
+        h.Reply(Payload()); // node-locked
+        await h.Client.ActivateAsync("KEY");
+        Assert.Equal(ErrorCodes.BorrowNotAllowed, (await h.Client.ReturnBorrowAsync()).ErrorCode);
+        Assert.True(h.Client.EvaluateLocal().IsValid);
+
+        using var t = new Harness();
+        t.Reply(Payload(p => p with { Kind = LicenseKinds.Trial, Trial = true, LicenseKey = "", ExpiresAt = T0.AddDays(14), RefreshAfter = T0.AddDays(14), OfflineUntil = T0.AddDays(14) }));
+        await t.Client.StartTrialAsync();
+        Assert.Equal(ErrorCodes.BorrowNotAllowed, (await t.Client.ReturnBorrowAsync()).ErrorCode);
+        Assert.True(t.Client.EvaluateLocal().IsValid);
+        Assert.Single(h.Server.Requests);
+        Assert.Single(t.Server.Requests);
+    }
+
+    [Fact]
+    public void LicenseExpiresAtIsForDisplayOnly()
+    {
+        // allow strategy after expiry: no expiresAt (offline check keeps working), licenseExpiresAt shows the real date
+        LicensePayload p = Payload(x => x with { Expired = true, LicenseExpiresAt = T0.AddDays(-3) });
+        var l = new License(p);
+        Assert.Null(l.ExpiresAt);
+        Assert.Equal(T0.AddDays(-3), l.LicenseExpiresAt);
+        Assert.Equal(LicenseStatus.Valid, LicenseEvaluator.Evaluate(p, "app", Machine, T0, T0).Status);
+        Assert.Contains("\"licenseExpiresAt\"", System.Text.Json.JsonSerializer.Serialize(p, LicenseToken.JsonOptions));
+        Assert.Null(new License(Payload()).LicenseExpiresAt);
+    }
+
+    [Fact]
     public async Task KeyedTrialLicenseIsAnOrdinaryLicense()
     {
         using var h = new Harness();

@@ -154,6 +154,56 @@ test('client: consume and borrow', async () => {
   assert.equal((await f.client.state()).status, 'Missing')
 })
 
+test('client: a keyless trial is never sent to the server', async () => {
+  const end = at(14 * 24).toISOString()
+  const h = harness([ok(base({ kind: 'trial', trial: true, licenseKey: '', expiresAt: end, refreshAfter: end, offlineUntil: end }))])
+  await h.client.startTrial('kid')
+  assert.equal((await h.client.consume()).code, 'bad_request')
+  assert.equal((await h.client.borrow(4)).code, 'bad_request')
+  const refreshed = await h.client.refresh(true)                       // not even with force
+  assert.equal(refreshed.ok, true)
+  assert.equal(refreshed.state.summary.isTrial, true)
+  assert.equal(h.sent.length, 1)
+})
+
+test('client: refresh, consume and borrow remove the license on a revoking code or lease_expired', async () => {
+  const lease = base({ floating: true })
+  const expired = { status: 410, body: '{"code":"lease_expired","message":"Expired."}' }
+  const h = harness([ok(lease), expired])
+  await h.client.activate('KEY', true)
+  assert.equal((await h.client.borrow(8)).state.status, 'Missing')
+  const c = harness([ok(base({ maxUses: 5 })), expired])
+  await c.client.activate('KEY')
+  await c.client.consume()
+  assert.equal((await c.client.state()).status, 'Missing')
+  const r = harness([ok(base()), expired])
+  await r.client.activate('KEY')
+  assert.equal((await r.client.refresh(true)).state.status, 'Missing')
+})
+
+test('client: returnBorrow only for a floating license', async () => {
+  const h = harness([ok(base())])
+  assert.equal((await h.client.returnBorrow()).ok, true)                // no license
+  await h.client.activate('KEY')                                        // node-locked
+  const r = await h.client.returnBorrow()
+  assert.equal(r.ok, false)
+  assert.equal(r.code, 'borrow_not_allowed')
+  assert.equal(r.state.status, 'Valid')
+  const end = at(14 * 24).toISOString()
+  const t = harness([ok(base({ kind: 'trial', trial: true, licenseKey: '', expiresAt: end, refreshAfter: end, offlineUntil: end }))])
+  await t.client.startTrial('kid')
+  assert.equal((await t.client.returnBorrow()).code, 'borrow_not_allowed')
+  assert.equal(h.sent.length + t.sent.length, 2)                        // only the activation and the trial
+})
+
+test('licenseExpiresAt is in the summary and never enforced', () => {
+  const p = base({ expired: true, licenseExpiresAt: at(-72).toISOString() })
+  assert.equal(evaluate(p, 'yt-app', fp, t0, t0), 'Valid')
+  assert.equal(summarize(p).expiresAt, null)
+  assert.deepEqual(summarize(p).licenseExpiresAt, at(-72))
+  assert.equal(summarize(base()).licenseExpiresAt, null)
+})
+
 test('client: a keyed license of kind trial is an ordinary license', async () => {
   const keyed = base({ kind: 'trial', expiresAt: at(30 * 24).toISOString() })   // no trial: true
   assert.equal(summarize(keyed).isTrial, false)

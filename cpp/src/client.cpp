@@ -1,6 +1,7 @@
 #include "licenserail/client.hpp"
 
 #include <array>
+#include <atomic>
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
@@ -42,28 +43,45 @@ static int64_t now_ms() {
 }
 
 #ifdef _WIN32
-/// Runs a command line without a console window (CREATE_NO_WINDOW) and returns its output; after `timeout_ms` the process and
+/// Runs a command line without a console window (CREATE_NO_WINDOW) and returns its stdout; after `timeout_ms` the process and
 /// everything it started are killed (a job object) and "" is returned. GUI apps and plugins must not flash a console.
-static std::string run(const std::string& cmd, unsigned timeout_ms = 5000) {
+/// - The child inherits only its own stdout pipe end and NUL (stdin, stderr: discarded), through an explicit handle list
+///   (PROC_THREAD_ATTRIBUTE_HANDLE_LIST), so a child started at the same time (the probe thread runs beside the fingerprint calls)
+///   can't inherit this pipe and keep it open.
+/// - `exit_code` (optional) receives the process's exit code; it stays unset after a timeout or an error.
+static std::string run(const std::string& cmd, unsigned timeout_ms = 5000, std::optional<DWORD>* exit_code = nullptr) {
     int n = MultiByteToWideChar(CP_UTF8, 0, cmd.c_str(), -1, nullptr, 0);
     if (n <= 0) return {};
     std::wstring wcmd(static_cast<size_t>(n), L'\0');
     MultiByteToWideChar(CP_UTF8, 0, cmd.c_str(), -1, &wcmd[0], n);
-    SECURITY_ATTRIBUTES sa{sizeof(sa), nullptr, TRUE};
+    SECURITY_ATTRIBUTES sa{sizeof(sa), nullptr, TRUE};  // inheritable, but passed to this child only (the handle list below)
     HANDLE rd = nullptr, wr = nullptr;
     if (!CreatePipe(&rd, &wr, &sa, 0)) return {};
     SetHandleInformation(rd, HANDLE_FLAG_INHERIT, 0);
-    HANDLE nul = CreateFileW(L"NUL", GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, &sa, OPEN_EXISTING, 0, nullptr);
-    STARTUPINFOW si{};
-    si.cb = sizeof(si);
-    si.dwFlags = STARTF_USESTDHANDLES;
-    si.hStdInput = nul;
-    si.hStdOutput = wr;
-    si.hStdError = wr;
+    HANDLE nul = CreateFileW(L"NUL", GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE, &sa, OPEN_EXISTING, 0, nullptr);
+    if (nul == INVALID_HANDLE_VALUE) nul = nullptr;
+    HANDLE inherit[2] = {wr, nul};
+    SIZE_T size = 0;
+    InitializeProcThreadAttributeList(nullptr, 1, 0, &size);
+    std::vector<char> attributes(size);
+    auto list = reinterpret_cast<LPPROC_THREAD_ATTRIBUTE_LIST>(attributes.data());
+    bool have_list = size > 0 && InitializeProcThreadAttributeList(list, 1, 0, &size);
+    bool listed = have_list && UpdateProcThreadAttribute(list, 0, PROC_THREAD_ATTRIBUTE_HANDLE_LIST, inherit, (nul ? 2 : 1) * sizeof(HANDLE),
+                                                         nullptr, nullptr);
+    STARTUPINFOEXW si{};
+    si.StartupInfo.cb = sizeof(si);
+    si.StartupInfo.dwFlags = STARTF_USESTDHANDLES;
+    si.StartupInfo.hStdInput = nul;
+    si.StartupInfo.hStdOutput = wr;
+    si.StartupInfo.hStdError = nul;  // PowerShell error text is not an answer
+    si.lpAttributeList = listed ? list : nullptr;
     PROCESS_INFORMATION pi{};
-    BOOL ok = CreateProcessW(nullptr, &wcmd[0], nullptr, nullptr, TRUE, CREATE_NO_WINDOW | CREATE_SUSPENDED, nullptr, nullptr, &si, &pi);
+    // Without the handle list (it can't fail on supported Windows) the child is not started: it could leak the pipe to others.
+    BOOL ok = listed && CreateProcessW(nullptr, &wcmd[0], nullptr, nullptr, TRUE, CREATE_NO_WINDOW | CREATE_SUSPENDED | EXTENDED_STARTUPINFO_PRESENT,
+                                       nullptr, nullptr, &si.StartupInfo, &pi);
+    if (have_list) DeleteProcThreadAttributeList(list);
     CloseHandle(wr);
-    if (nul != INVALID_HANDLE_VALUE) CloseHandle(nul);
+    if (nul) CloseHandle(nul);
     if (!ok) { CloseHandle(rd); return {}; }
     HANDLE job = CreateJobObjectW(nullptr, nullptr);
     if (job) {
@@ -74,17 +92,35 @@ static std::string run(const std::string& cmd, unsigned timeout_ms = 5000) {
     }
     ResumeThread(pi.hThread);
     std::string out;
-    std::thread reader([&out, rd] {
+    std::promise<void> read_done;
+    auto reading = read_done.get_future();
+    std::atomic<DWORD> reader_id{0};
+    std::thread reader([&out, &read_done, &reader_id, rd] {
+        reader_id = GetCurrentThreadId();
         char buf[512];
         DWORD got = 0;
         while (ReadFile(rd, buf, sizeof(buf), &got, nullptr) && got > 0) out.append(buf, got);
+        read_done.set_value();
     });
     bool done = WaitForSingleObject(pi.hProcess, timeout_ms) == WAIT_OBJECT_0;
     if (!done) {
         if (job) TerminateJobObject(job, 1);
         else TerminateProcess(pi.hProcess, 1);
+    } else if (exit_code) {
+        DWORD code = 0;
+        if (GetExitCodeProcess(pi.hProcess, &code)) *exit_code = code;
     }
     if (job) CloseHandle(job);  // kills anything left that still holds the pipe
+    // The pipe ends when every writer is gone. Should anything else still hold it, cancel the read instead of waiting forever.
+    // (std::thread::native_handle() is not a HANDLE with every toolchain, so the reader's handle is opened by its id.)
+    if (reading.wait_for(std::chrono::seconds(1)) != std::future_status::ready) {
+        do {
+            if (HANDLE t = reader_id ? OpenThread(THREAD_TERMINATE, FALSE, reader_id) : nullptr) {
+                CancelSynchronousIo(t);
+                CloseHandle(t);
+            }
+        } while (reading.wait_for(std::chrono::milliseconds(100)) != std::future_status::ready);
+    }
     reader.join();
     CloseHandle(rd);
     CloseHandle(pi.hThread);
@@ -148,8 +184,11 @@ Fingerprint collect_fingerprint(const std::string& vendor, const std::string& pr
 /// The probe itself; empty when nothing could be read (an error or a timeout).
 static std::optional<bool> detect_now() {
 #ifdef _WIN32
-    std::string out = run("powershell -NoProfile -NonInteractive -Command \"$c = Get-CimInstance Win32_ComputerSystem; $c.Manufacturer; $c.Model\"");
-    if (out.find_first_not_of(" \t\r\n") == std::string::npos) return std::nullopt;
+    std::optional<DWORD> exit_code;
+    std::string out = run("powershell -NoProfile -NonInteractive -Command \"$c = Get-CimInstance Win32_ComputerSystem; $c.Manufacturer; $c.Model\"",
+                          5000, &exit_code);
+    // A failure (non-zero exit code, a timeout, nothing printed) is no answer, not "not virtual".
+    if (exit_code.value_or(1) != 0 || out.find_first_not_of(" \t\r\n") == std::string::npos) return std::nullopt;
     return vm::from_windows(out);
 #elif defined(__APPLE__)
     int value = 0;
@@ -165,28 +204,46 @@ static std::optional<bool> detect_now() {
 #endif
 }
 
-/// Starts the probe on its own thread, once per process.
-static std::shared_future<std::optional<bool>> vm_probe() {
-    static std::once_flag once;
-    static std::shared_future<std::optional<bool>> probe;
-    std::call_once(once, [] {
+namespace {
+/// The probe, once per process: its thread is joined (never detached), by the first caller that gets the answer and at the latest
+/// when the library is unloaded, so no probe code runs after a plugin DLL is gone.
+struct Probe {
+    std::once_flag once;
+    std::mutex mutex;
+    std::thread thread;
+    std::shared_future<std::optional<bool>> result;
+    void join() {
+        std::lock_guard<std::mutex> lock(mutex);
+        if (thread.joinable()) thread.join();
+    }
+    ~Probe() { join(); }
+};
+
+Probe& probe() {
+    static Probe p;
+    return p;
+}
+}  // namespace
+
+std::optional<bool> detect_virtual_machine() {
+    Probe& p = probe();
+    std::call_once(p.once, [&p] {
         auto promise = std::make_shared<std::promise<std::optional<bool>>>();
-        probe = promise->get_future().share();
+        p.result = promise->get_future().share();
         try {
-            std::thread([promise] {
-                try { promise->set_value(detect_now()); } catch (...) { promise->set_value(std::nullopt); }
-            }).detach();
+            p.thread = std::thread([promise] {
+                std::optional<bool> v;
+                try { v = detect_now(); } catch (...) { v.reset(); }
+                promise->set_value(v);
+            });
         } catch (...) {
             promise->set_value(std::nullopt);
         }
     });
-    return probe;
-}
-
-std::optional<bool> detect_virtual_machine() {
-    auto probe = vm_probe();
-    if (probe.wait_for(std::chrono::seconds(6)) != std::future_status::ready) return std::nullopt;
-    return probe.get();
+    // run() kills PowerShell after 5 s, so the answer is there by then; the extra second is only a guard.
+    if (p.result.wait_for(std::chrono::seconds(6)) != std::future_status::ready) return std::nullopt;
+    p.join();
+    return p.result.get();
 }
 
 #ifdef LICENSERAIL_WITH_CURL
@@ -235,7 +292,7 @@ Client::Client(Options o) : options_(std::move(o)) {
         dir_ = (fs::path(base ? base : ".") / ".licenserail" / options_.product).string();
     }
     fp_ = options_.fingerprint;
-    if (!options_.virtual_machine && options_.detect_virtual_machine) vm_probe();  // off this thread, once per process
+    // The virtual machine probe starts the first time virtual_machine() is needed (activate, checkout, trial), once per process.
 }
 
 std::optional<bool> Client::virtual_machine() {
@@ -368,6 +425,9 @@ bool Client::refresh(const std::vector<std::string>& anomalies) {
     std::string token = read("license.lic");
     if (token.empty()) { last_error_code_ = "no_license"; return false; }
     auto p = verify_token(token, options_.public_key_pem);
+    // A keyless trial is never refreshed: it isn't an activation, so the server would refuse its token with invalid_token (a revoking
+    // code) and the trial would be deleted. It stays as it is.
+    if (p && p->is_trial()) { last_error_code_.clear(); return true; }
     json body = {{"token", token}, {"fingerprint", fp_json(fp())}, {"appVersion", options_.app_version}};
     body["anomalies"] = anomalies.empty() ? json(nullptr) : json(anomalies);
     body["clientTime"] = format_time(now_ms());
@@ -376,10 +436,13 @@ bool Client::refresh(const std::vector<std::string>& anomalies) {
     json j = json::parse(r.body, nullptr, false);
     last_error_code_ = is_ok(r.status) ? "" : text(j, "code", "error");
     if (is_ok(r.status)) return save_if_valid(text(j, "token"));
-    std::string code = text(j, "code");
-    last_server_message_ = text(j, "message");
-    if (is_revoking_code(code) || code == "lease_expired") remove("license.lic");
+    forget_if_revoked(text(j, "code"), text(j, "message"));
     return false;
+}
+
+void Client::forget_if_revoked(const std::string& code, const std::string& message) {
+    last_server_message_ = message;
+    if (is_revoking_code(code) || code == "lease_expired") remove("license.lic");
 }
 
 ActivationResult Client::start_trial(const std::string& key_id) {
@@ -403,7 +466,9 @@ ActivationResult Client::borrow(int hours) {
     std::string token = read("license.lic");
     if (token.empty()) return {false, "no_license", "There is no license on this device."};
     auto p = verify_token(token, options_.public_key_pem);
+    if (p && p->is_trial()) return {false, "bad_request", "A trial can't be borrowed."};
     if (!p || !p->floating) return {false, "borrow_not_allowed", "Only a floating license can be borrowed."};
+    if (hours < 1) return {false, "bad_request", "Borrow for at least one hour."};
     json body = {{"token", token}, {"fingerprint", fp_json(fp())}, {"hours", hours}, {"appVersion", options_.app_version},
                  {"clientTime", format_time(now_ms())}};
     HttpResponse r = post("/api/client/v2/floating/borrow", body.dump());
@@ -411,21 +476,36 @@ ActivationResult Client::borrow(int hours) {
     json j = json::parse(r.body, nullptr, false);
     if (!is_ok(r.status)) {
         std::string code = text(j, "code", "error");
-        if (is_revoking_code(code) || code == "lease_expired") remove("license.lic");
+        forget_if_revoked(code, text(j, "message"));
         return {false, code, text(j, "message", "Server error.")};
     }
     if (!save_if_valid(text(j, "token"))) return {false, "invalid_token", "The server returned an invalid license."};
     return {true, "", "The license is borrowed for offline use."};
 }
 
+ActivationResult Client::return_borrow() {
+    std::string token = read("license.lic");
+    if (token.empty()) return {true, "", "There is no license on this device."};
+    auto p = verify_token(token, options_.public_key_pem);
+    if (!p || !p->floating || p->is_trial()) return {false, "borrow_not_allowed", "Only a floating license can be borrowed and returned."};
+    return deactivate();
+}
+
 UseResult Client::consume(int count) {
     std::string token = read("license.lic");
     if (token.empty()) return {false, 0, 0, "no_license", "There is no license on this device."};
+    if (count < 1) return {false, 0, 0, "bad_request", "count must be at least 1."};
+    auto p = verify_token(token, options_.public_key_pem);
+    if (p && p->is_trial()) return {false, 0, 0, "bad_request", "Uses can't be counted during a trial."};
     json body = {{"token", token}, {"fingerprint", fp_json(fp())}, {"count", count}};
     HttpResponse r = post("/api/client/v2/use", body.dump());
     if (r.status == 0) return {false, 0, 0, "network", "Could not connect to the license server."};
     json j = json::parse(r.body, nullptr, false);
-    if (!is_ok(r.status)) return {false, 0, 0, text(j, "code", "error"), text(j, "message", "Server error.")};
+    if (!is_ok(r.status)) {
+        std::string code = text(j, "code", "error");
+        forget_if_revoked(code, text(j, "message"));
+        return {false, 0, 0, code, text(j, "message", "Server error.")};
+    }
     int uses = j.is_object() && j.contains("uses") && j["uses"].is_number_integer() ? j["uses"].get<int>() : 0;
     int max = j.is_object() && j.contains("maxUses") && j["maxUses"].is_number_integer() ? j["maxUses"].get<int>() : 0;
     return {true, uses, max, "", std::to_string(uses) + " of " + std::to_string(max) + " uses."};

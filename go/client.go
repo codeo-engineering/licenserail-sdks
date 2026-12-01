@@ -19,7 +19,7 @@ import (
 // Options configure a Client. ServerURL, Vendor, Product and PublicKeyPEM are required.
 type Options struct {
 	// Vendor is your organization ID from the dashboard (ten_...; part of every device identity).
-	Vendor string
+	Vendor           string
 	ServerURL        string
 	Product          string
 	PublicKeyPEM     string
@@ -107,16 +107,15 @@ func (r CheckResult) Valid() bool { return r.Status == Valid }
 
 // Client licenses a vendor's app. It needs only the public key; never ship an API key.
 type Client struct {
-	opts   Options
-	key    *ecdsa.PublicKey
-	http   *http.Client
-	dir    string
-	once   sync.Once
-	fp     Fingerprint
-	mu     sync.Mutex
-	stop   chan struct{}
-	vmOnce sync.Once
-	vm     *bool
+	opts  Options
+	key   *ecdsa.PublicKey
+	http  *http.Client
+	dir   string
+	once  sync.Once
+	fp    Fingerprint
+	mu    sync.Mutex
+	stop  chan struct{}
+	probe *vmProbe
 	// LastServerMessage explains why a license was removed by the server.
 	LastServerMessage string
 }
@@ -141,7 +140,11 @@ func NewClient(o Options) (*Client, error) {
 		}
 		dir = filepath.Join(base, "licenserail", o.Product)
 	}
-	return &Client{opts: o, key: key, http: &http.Client{Timeout: o.Timeout}, dir: dir}, nil
+	c := &Client{opts: o, key: key, http: &http.Client{Timeout: o.Timeout}, dir: dir, probe: processProbe}
+	if o.VirtualMachine == nil && !o.DisableVirtualMachineDetection {
+		c.probe.start() // in the background, once per process: activations and trials wait for it at most 5 seconds
+	}
+	return c, nil
 }
 
 func (c *Client) now() time.Time {
@@ -163,7 +166,8 @@ func (c *Client) fingerprint() Fingerprint {
 }
 
 // VirtualMachine reports whether this device is a virtual machine or container, as sent with activations and trials
-// (nil: not sent).
+// (nil: not sent). The probe starts in the background when the client is created and runs once per process; this waits for
+// it at most 5 seconds (nil when it hasn't finished by then).
 func (c *Client) VirtualMachine() *bool {
 	if c.opts.VirtualMachine != nil {
 		return c.opts.VirtualMachine
@@ -171,8 +175,7 @@ func (c *Client) VirtualMachine() *bool {
 	if c.opts.DisableVirtualMachineDetection {
 		return nil
 	}
-	c.vmOnce.Do(func() { c.vm = detectVirtualMachine() })
-	return c.vm
+	return c.probe.wait(vmProbeTimeout)
 }
 
 func (c *Client) clientTime() string { return c.now().UTC().Format("2006-01-02T15:04:05.000Z") }
@@ -288,7 +291,11 @@ func (c *Client) Borrow(ctx context.Context, hours int) Result {
 	if token == "" {
 		return Result{ErrorCode: "no_license", Message: "No license is activated on this device."}
 	}
-	if p := VerifyToken(token, c.key); p == nil || !p.Floating {
+	p := VerifyToken(token, c.key)
+	if p != nil && p.Trial { // a keyless trial isn't an activation: the server would refuse its token with a revoking code
+		return Result{ErrorCode: "bad_request", Message: "A trial can't be borrowed."}
+	}
+	if p == nil || !p.Floating {
 		return Result{ErrorCode: "borrow_not_allowed", Message: ErrorMessages["borrow_not_allowed"]}
 	}
 	if hours < 1 { // the server enforces the license's maximum
@@ -309,14 +316,27 @@ func (c *Client) Borrow(ctx context.Context, hours int) Result {
 	return Result{Success: true, Message: "The license is borrowed for offline use."}
 }
 
-// ReturnBorrow gives a borrowed floating seat back early (the same as Deactivate).
-func (c *Client) ReturnBorrow(ctx context.Context) Result { return c.Deactivate(ctx) }
+// ReturnBorrow gives a floating license's seat back early (borrowed or not). On a node-locked license or a keyless trial it
+// returns "borrow_not_allowed" without a request, so it can never use up a deactivation. No license: success.
+func (c *Client) ReturnBorrow(ctx context.Context) Result {
+	token := c.read("license.lic")
+	if token == "" {
+		return Result{Success: true, Message: "There is no license on this device."}
+	}
+	if p := VerifyToken(token, c.key); p == nil || p.Trial || !p.Floating {
+		return Result{ErrorCode: "borrow_not_allowed", Message: ErrorMessages["borrow_not_allowed"]}
+	}
+	return c.Deactivate(ctx)
+}
 
 // Consume records count uses of a license with a use limit. ErrorCode "use_limit_reached" when they're used up.
 func (c *Client) Consume(ctx context.Context, count int) UseResult {
 	token := c.read("license.lic")
 	if token == "" {
 		return UseResult{ErrorCode: "no_license", Message: "No license is activated on this device."}
+	}
+	if p := VerifyToken(token, c.key); p != nil && p.Trial { // never sent: the server would refuse it with a revoking code
+		return UseResult{ErrorCode: "bad_request", Message: "A trial has no uses to record."}
 	}
 	if count < 1 {
 		return UseResult{ErrorCode: "bad_request", Message: "count must be at least 1."}
@@ -356,6 +376,7 @@ func (c *Client) accept(resp serverResponse, success string) Result {
 	return Result{Success: true, Message: success}
 }
 
+// forgetIfRevoked deletes the local license on a revoking code or lease_expired (the one rule of Refresh, Consume and Borrow).
 func (c *Client) forgetIfRevoked(resp serverResponse) {
 	if RevokingCodes[resp.Code] || resp.Code == "lease_expired" {
 		c.remove("license.lic")
@@ -391,7 +412,8 @@ func (c *Client) Deactivate(ctx context.Context) Result {
 	return Result{Success: true, Message: "The license has been removed from this device."}
 }
 
-// Refresh asks the server for a fresh token now (floating licenses: a heartbeat).
+// Refresh asks the server for a fresh token now (floating licenses: a heartbeat). A keyless trial is returned as it is,
+// without a request.
 func (c *Client) Refresh(ctx context.Context, anomalies []string) error {
 	token := c.read("license.lic")
 	if token == "" {

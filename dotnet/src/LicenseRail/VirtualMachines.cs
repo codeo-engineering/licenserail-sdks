@@ -105,11 +105,13 @@ public static partial class VirtualMachines
 
     /// <summary>
     /// Runs a probe without a console window, reading stdout and stderr asynchronously (so a full pipe can't deadlock it). On
-    /// timeout the process tree is killed and null is returned.
+    /// timeout the process tree is killed and null is returned; the abandoned read tasks are observed (so their late exceptions
+    /// can't surface as UnobservedTaskException) and the process is disposed.
     /// </summary>
     private static async Task<string?> RunAsync(string file, string args)
     {
         Process? p = null;
+        Task<string>? stdout = null, stderr = null;
         try
         {
             p = Process.Start(new ProcessStartInfo(file, args)
@@ -121,8 +123,8 @@ public static partial class VirtualMachines
                 return null;
             p.StandardInput.Close();
             using var timeout = new CancellationTokenSource(ProbeTimeout);
-            Task<string> stdout = p.StandardOutput.ReadToEndAsync(timeout.Token);
-            Task<string> stderr = p.StandardError.ReadToEndAsync(timeout.Token);
+            stdout = p.StandardOutput.ReadToEndAsync(timeout.Token);
+            stderr = p.StandardError.ReadToEndAsync(timeout.Token);
             await p.WaitForExitAsync(timeout.Token).ConfigureAwait(false);
             string output = await stdout.ConfigureAwait(false);
             try { await stderr.ConfigureAwait(false); } catch (Exception) { }
@@ -133,6 +135,8 @@ public static partial class VirtualMachines
             // OperationCanceledException (timeout), Win32Exception (no such program), InvalidOperationException, IOException
             if (p is not null)
                 try { if (!p.HasExited) p.Kill(entireProcessTree: true); } catch (Exception) { }
+            Observe(stdout);
+            Observe(stderr);
             return null;
         }
         finally
@@ -140,6 +144,11 @@ public static partial class VirtualMachines
             p?.Dispose();
         }
     }
+
+    /// <summary>Swallows a task's eventual exception, so an abandoned task never raises UnobservedTaskException.</summary>
+    internal static void Observe(Task? task) =>
+        task?.ContinueWith(static t => _ = t.Exception, CancellationToken.None,
+            TaskContinuationOptions.OnlyOnFaulted | TaskContinuationOptions.ExecuteSynchronously, TaskScheduler.Default);
 
     [GeneratedRegex(@"\b(?:vmware|virtualbox|innotek|qemu|kvm|xen|hvm domu|parallels|bochs|bhyve)\b", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant)]
     private static partial Regex HypervisorName();

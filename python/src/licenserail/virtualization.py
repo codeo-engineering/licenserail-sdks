@@ -111,18 +111,50 @@ def _detect() -> Optional[bool]:
         return None
 
 
-_lock = threading.Lock()
-_cached: list = []
+#: How long a caller waits for the probe (the probe's own processes are killed after the same time).
+PROBE_TIMEOUT = 5.0
 
 
-def detect_virtual_machine() -> Optional[bool]:
+class _Probe:
+    """One background detection per process: started by start_detection() (the client does it when it's created), awaited by
+    detect_virtual_machine() for at most PROBE_TIMEOUT."""
+
+    def __init__(self) -> None:
+        self.lock = threading.Lock()
+        self.done = threading.Event()
+        self.thread: Optional[threading.Thread] = None
+        self.result: Optional[bool] = None
+
+    def start(self) -> None:
+        with self.lock:
+            if self.thread is None:
+                self.thread = threading.Thread(target=self._run, name="licenserail-vm-probe", daemon=True)
+                self.thread.start()
+
+    def _run(self) -> None:
+        try:
+            self.result = _detect()
+        finally:
+            self.done.set()
+
+
+_probe = _Probe()
+
+
+def start_detection() -> None:
+    """Starts the once-per-process detection on a background thread (no-op when it already started)."""
+    _probe.start()
+
+
+def detect_virtual_machine(timeout: Optional[float] = None) -> Optional[bool]:
     """True in a virtual machine or a container, False when not, None when it can't be told (error or timeout; then nothing is
-    sent). Runs once per process; never raises."""
-    with _lock:
-        if not _cached:
-            _cached.append(_detect())
-        return _cached[0]
+    sent). Runs once per process on a background thread; waits for it at most `timeout` seconds (default 5); never raises."""
+    probe = _probe
+    probe.start()
+    if not probe.done.wait(PROBE_TIMEOUT if timeout is None else timeout):
+        return None
+    return probe.result
 
 
 __all__ = ["cgroup_is_container", "cpuinfo_has_hypervisor", "detect_virtual_machine", "is_vm_vendor", "is_wsl", "linux_is_virtual",
-           "parse_windows_system", "sysctl_is_vm"]
+           "parse_windows_system", "start_detection", "sysctl_is_vm"]

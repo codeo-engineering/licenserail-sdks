@@ -13,12 +13,17 @@ License rules in every SDK (.NET, TypeScript, embedded, YouTrack, Python, Go, Ru
 - `clientTime` with activate, refresh, checkout, heartbeat, trial and borrow
 - Keyless `startTrial` in the desktop SDKs (keyless only when the token says `trial: true`; keyed licenses of kind "trial" refresh and deactivate normally)
 - Offline: the token's `matching` (test-vectors/match-strategies.json) and `maxAppVersion` (test-vectors/versions.json, new status `AppVersionNotAllowed`); `expired`, grace, borrowed, uses and overage exposed
-- `borrow(hours)`, `returnBorrow()`, `consume(count)`; new error codes incl. `no_license`; YouTrack `consume(ctx, count)`
+- `borrow(hours)`, `returnBorrow()` (floating licenses only; never uses up a move), `consume(count)`; new error codes incl. `no_license`;
+  YouTrack `consume(ctx, count)` and `returnBorrow(ctx)`; keyless trials are never sent to refresh, consume or borrow
+- `licenseExpiresAt` (the license's own expiry, for display); `expiresAt` stays what the offline check enforces
+- refresh, consume and borrow remove the local license on the same codes (revoking codes and `lease_expired`)
+- Java `VirtualMachines.tryDetect()` (Optional), C++ `is_virtual_machine()`; Swift builds on Linux with swift-crypto (Linux-only dependency)
 - CI runs the C++ and PHP rule tests; the YouTrack build works on any path
 
 Breaking for code that relies on exhaustive status switches (new `AppVersionNotAllowed`), Rust `Options` struct literals (use
 `..Options::default()`), C++ `detect_virtual_machine()` / Swift `VirtualMachine.detect()` now return an optional, and the C++ ABI
-of prebuilt shared libraries (the C interface is unchanged apart from additions).
+of prebuilt shared libraries (`Options`, `Payload`; the C interface is unchanged apart from additions such as `licenserail_refresh`,
+`licenserail_return_borrow`, `licenserail_license_expires_at`).
 
 ## 0.1.3 — 2026-11-30
 

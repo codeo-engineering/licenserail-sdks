@@ -165,12 +165,15 @@ export function detectVirtualMachine(): Promise<boolean | null> {
 }
 
 /**
- * Synchronous form of detectVirtualMachine() (false when not detected). If detection hasn't finished yet this blocks the event
- * loop until the probe ends (up to 5 seconds, once per process); prefer detectVirtualMachine() in an Electron main process.
+ * Synchronous form of detectVirtualMachine() (false when not detected). It never starts a second probe: once detection has
+ * finished it returns the cached result; while the asynchronous probe is still running it returns false at once (the answer
+ * isn't known yet; await detectVirtualMachine() for it). Only before the first detection has started does it run the probe
+ * itself and block the event loop until it ends (up to 5 seconds, once per process); that result is then cached for both forms.
  * @deprecated Use detectVirtualMachine().
  */
 export function isVirtualMachine(): boolean {
   if (settled !== undefined) return settled === true
+  if (cached) return false   // the async probe is running: don't start a second one or block on it
   let value: boolean | null
   try {
     const os = platform()
@@ -183,6 +186,6 @@ export function isVirtualMachine(): boolean {
     value = null
   }
   settled = value
-  cached ??= Promise.resolve(value)
+  cached = Promise.resolve(value)
   return value === true
 }

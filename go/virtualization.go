@@ -6,6 +6,7 @@ import (
 	"runtime"
 	"strings"
 	"sync"
+	"time"
 )
 
 // Best-effort virtual machine and container detection (no admin rights). Sent as "virtualMachine" with activations,
@@ -109,43 +110,82 @@ func exists(path string) bool {
 	return err == nil
 }
 
-var (
-	vmOnce   sync.Once
-	vmResult *bool
-)
+// vmProbeTimeout is how long a caller waits for the probe (the probe's process is killed after the same 5 seconds).
+var vmProbeTimeout = 5 * time.Second
 
-// detectVirtualMachine probes once per process: nil when it can't be told (an error or the 5-second timeout).
-func detectVirtualMachine() *bool {
-	vmOnce.Do(func() {
-		defer func() { _ = recover() }() // best effort: never fails the caller
-		var v bool
-		switch runtime.GOOS {
-		case "windows":
-			out, err := runProbe("powershell", "-NoProfile", "-NonInteractive", "-Command",
-				`$c = Get-CimInstance Win32_ComputerSystem; "{0}|{1}" -f $c.Manufacturer, $c.Model`)
-			maker, model := ParseWindowsSystem(out)
-			if err != nil || (maker == "" && model == "") {
-				return
-			}
-			v = IsVMVendor(maker, model)
-		case "darwin":
-			out, err := runProbe("sysctl", "-n", "kern.hv_vmm_present")
-			if err != nil || strings.TrimSpace(out) == "" {
-				return
-			}
-			v = SysctlIsVM(out)
-		default:
-			v = LinuxIsVirtual(readText("/proc/sys/kernel/osrelease"), exists("/.dockerenv") || exists("/run/.containerenv"),
-				readText("/proc/1/cgroup"), readText("/sys/class/dmi/id/sys_vendor"), readText("/sys/class/dmi/id/product_name"),
-				readText("/proc/cpuinfo"))
-		}
-		vmResult = &v
-	})
-	return vmResult
+// vmProbe runs a detection once, in the background, and lets callers wait for it up to a timeout.
+type vmProbe struct {
+	once   sync.Once
+	done   chan struct{}
+	result *bool
+	run    func() *bool
 }
 
+func newVMProbe(run func() *bool) *vmProbe { return &vmProbe{done: make(chan struct{}), run: run} }
+
+// start begins the probe on its own goroutine (once; later calls do nothing).
+func (p *vmProbe) start() {
+	p.once.Do(func() {
+		go func() {
+			defer close(p.done)
+			p.result = p.run()
+		}()
+	})
+}
+
+// wait starts the probe if needed and returns its answer, or nil when it hasn't finished within timeout.
+func (p *vmProbe) wait(timeout time.Duration) *bool {
+	p.start()
+	t := time.NewTimer(timeout)
+	defer t.Stop()
+	select {
+	case <-p.done:
+		return p.result
+	case <-t.C:
+		return nil
+	}
+}
+
+// processProbe is the one probe of this process; NewClient starts it so activations and trials rarely wait.
+var processProbe = newVMProbe(probeVirtualMachine)
+
+// probeVirtualMachine is the detection itself: nil when it can't be told (an error or the 5-second timeout).
+func probeVirtualMachine() (result *bool) {
+	defer func() {
+		if recover() != nil { // best effort: never fails the caller
+			result = nil
+		}
+	}()
+	var v bool
+	switch runtime.GOOS {
+	case "windows":
+		out, err := runProbe("powershell", "-NoProfile", "-NonInteractive", "-Command",
+			`$c = Get-CimInstance Win32_ComputerSystem; "{0}|{1}" -f $c.Manufacturer, $c.Model`)
+		maker, model := ParseWindowsSystem(out)
+		if err != nil || (maker == "" && model == "") {
+			return nil
+		}
+		v = IsVMVendor(maker, model)
+	case "darwin":
+		out, err := runProbe("sysctl", "-n", "kern.hv_vmm_present")
+		if err != nil || strings.TrimSpace(out) == "" {
+			return nil
+		}
+		v = SysctlIsVM(out)
+	default:
+		v = LinuxIsVirtual(readText("/proc/sys/kernel/osrelease"), exists("/.dockerenv") || exists("/run/.containerenv"),
+			readText("/proc/1/cgroup"), readText("/sys/class/dmi/id/sys_vendor"), readText("/sys/class/dmi/id/product_name"),
+			readText("/proc/cpuinfo"))
+	}
+	return &v
+}
+
+// detectVirtualMachine waits for the process's probe (started in the background, once per process) at most 5 seconds.
+func detectVirtualMachine() *bool { return processProbe.wait(vmProbeTimeout) }
+
 // DetectVirtualMachine reports whether this process runs in a virtual machine or a container (Windows, macOS, Linux).
-// Detected once per process; false when it can't be told (the client then sends nothing).
+// Detected once per process in the background (waits at most 5 seconds); false when it can't be told (the client then
+// sends nothing).
 func DetectVirtualMachine() bool {
 	v := detectVirtualMachine()
 	return v != nil && *v

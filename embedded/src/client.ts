@@ -75,6 +75,9 @@ const fetchTransport = (timeoutMs: number): Transport => async (r) => {
   }
 }
 
+/** The one rule (refresh, consume, borrow) for removing the local license: a revoking code or lease_expired. */
+const removesLicense = (code: string, revoking: boolean) => revoking || code === 'lease_expired'
+
 export function createLicenseClient(o: ClientOptions) {
   const send = o.transport ?? fetchTransport(o.timeoutMs ?? 10_000)
   const now = () => (o.now ? o.now() : new Date())
@@ -102,7 +105,7 @@ export function createLicenseClient(o: ClientOptions) {
     return { ok: false, code: 'device_not_identified', message: "This device can't be identified, so a license can't be activated on it.", state: await state() }
   }
 
-  async function accept(response: { status: number; body: string }, leaseExpiredRevokes = false): Promise<ActionResult> {
+  async function accept(response: { status: number; body: string }): Promise<ActionResult> {
     const r = readResponse(response.status, response.body)
     if (r.ok && r.token) {
       const payload = await verifyTokenAsync(r.token, o.publicKeyPem)
@@ -112,7 +115,7 @@ export function createLicenseClient(o: ClientOptions) {
       return { ok: true, state: await state() }
     }
     if (!r.ok) {
-      if (r.revokesLocalLicense || (leaseExpiredRevokes && r.code === 'lease_expired')) await o.storage.remove(key('token'))
+      if (removesLicense(r.code, r.revokesLocalLicense)) await o.storage.remove(key('token'))
       return { ok: false, code: r.code, message: r.message, state: await state() }
     }
     return { ok: true, state: await state() }
@@ -152,11 +155,13 @@ export function createLicenseClient(o: ClientOptions) {
       })))
     },
 
-    /** Refreshes when the token asks for it (or always with force); keeps the token on network errors. */
+    /** Refreshes when the token asks for it (or always with force); keeps the token on network errors. A keyless trial is never
+     * sent to the server, even with force: it is returned as it is. */
     async refresh(force = false): Promise<ActionResult> {
       const { token } = await load()
       const current = await state()
       if (!token || !current.payload) return { ok: false, code: 'no_license', message: 'No license to refresh.', state: current }
+      if (current.payload.trial === true) return { ok: true, state: current }
       const due = refreshDueAt(current.payload)
       if (!force && (!due || due.getTime() > now().getTime())) return { ok: true, state: current }
       return accept(await send(refreshRequest({
@@ -166,8 +171,9 @@ export function createLicenseClient(o: ClientOptions) {
 
     /**
      * Floating: keeps the checked-out seat for offline use for `hours` (up to the license's limit). Refused without a request
-     * with `no_license` when there is no license and `borrow_not_allowed` when it isn't a checked-out floating license. The
-     * license is removed only on a revoking code (or lease_expired); other refusals keep it.
+     * with `no_license` when there is no license and `borrow_not_allowed` when it isn't a checked-out floating license; a keyless
+     * trial gets `bad_request` (it is never sent to the server). The license is removed only on a revoking code or lease_expired;
+     * other refusals keep it.
      */
     async borrow(hours: number): Promise<ActionResult> {
       const { token } = await load()
@@ -175,28 +181,42 @@ export function createLicenseClient(o: ClientOptions) {
       if (typeof hours !== 'number' || !Number.isInteger(hours) || hours < 1)
         return { ok: false, code: 'bad_request', message: 'Borrow for a whole number of hours (at least 1).', state: current }
       if (!token) return { ok: false, code: 'no_license', message: 'There is no license on this device.', state: current }
+      if (current.payload?.trial === true) return { ok: false, code: 'bad_request', message: "A trial can't be borrowed.", state: current }
       if (current.payload?.floating !== true)
         return { ok: false, code: 'borrow_not_allowed', message: 'Only a checked-out floating license can be borrowed.', state: current }
-      return accept(await send(borrowRequest({ ...target, token, hours, appVersion: o.appVersion, clientTime: now() })), true)
+      return accept(await send(borrowRequest({ ...target, token, hours, appVersion: o.appVersion, clientTime: now() })))
     },
 
-    /** Returns a borrowed floating seat early: the same as deactivate(). */
-    returnBorrow: deactivate,
+    /**
+     * Returns a borrowed floating seat early (releases the seat of a floating license). On a node-locked license or a keyless
+     * trial it returns `borrow_not_allowed` without a request, so it can never use up a deactivation. Without a license it
+     * succeeds.
+     */
+    async returnBorrow(): Promise<ActionResult> {
+      const { token } = await load()
+      const current = await state()
+      if (!token) return { ok: true, state: current }
+      if (current.payload?.floating !== true || current.payload.trial === true)
+        return { ok: false, code: 'borrow_not_allowed', message: 'Only a floating license can be borrowed and returned.', state: current }
+      return deactivate()
+    },
 
     /**
      * Licenses with a use limit: consumes `count` uses on the server (use_limit_reached when they are used up). A count below 1
-     * is refused with `bad_request` and no license with `no_license`, both without a request. The license is removed only on a
-     * revoking code; any other refusal keeps it.
+     * is refused with `bad_request` and no license with `no_license`, both without a request; so is a keyless trial (`bad_request`:
+     * it is never sent to the server). The license is removed only on a revoking code or lease_expired; any other refusal keeps it.
      */
     async consume(count = 1): Promise<ConsumeResult> {
       if (typeof count !== 'number' || !Number.isInteger(count) || count < 1)
         return { ok: false, code: 'bad_request', message: 'Consume a whole number of uses (at least 1).' }
       const { token } = await load()
       if (!token) return { ok: false, code: 'no_license', message: 'There is no license on this device.' }
+      if ((await verifyTokenAsync(token, o.publicKeyPem))?.trial === true)
+        return { ok: false, code: 'bad_request', message: 'A trial has no uses to consume.' }
       const res = await send(consumeRequest({ ...target, token, count }))
       const r = readUseResponse(res.status, res.body)
       if (r.ok) return r
-      if (r.revokesLocalLicense) await o.storage.remove(key('token'))
+      if (removesLicense(r.code, r.revokesLocalLicense)) await o.storage.remove(key('token'))
       return { ok: false, code: r.code, message: r.message }
     },
 

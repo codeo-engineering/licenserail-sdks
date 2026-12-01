@@ -48,6 +48,8 @@ export interface LicensePayload {
   uses?: number
   /** More devices are active than the license's seats (overdraft). */
   overage?: boolean
+  /** The license's own expiry, for display (absent/null = perpetual); never enforced (the offline check uses expiresAt). */
+  licenseExpiresAt?: string | null
   /** A keyless trial: valid until expiresAt, never refreshed. */
   trial?: boolean
 }

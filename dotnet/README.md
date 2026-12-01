@@ -36,12 +36,16 @@ bool canExport = client.Current.License?.HasFeature("export") == true;
 - `StartTrialAsync()` starts this device's keyless trial (needs `KeyId`, the environment's public signing key id) or gets the
   running one back. The trial token is stored and checked like a license (`License.IsTrial`, true only when the token says
   `trial: true`); it is never refreshed. A keyed license of kind `trial` is an ordinary license: it refreshes and deactivates.
-- `BorrowAsync(hours)` keeps a checked-out floating seat for offline use (up to the license's limit); `ReturnBorrowAsync()`
-  (the same as `ReleaseAsync()`) returns it early. Without a license it returns `no_license`, for a license that isn't a
-  checked-out floating one `borrow_not_allowed`, both without a request.
+- `BorrowAsync(hours)` keeps a checked-out floating seat for offline use (up to the license's limit). Without a license it
+  returns `no_license`, for a license that isn't a checked-out floating one `borrow_not_allowed`, both without a request.
+- `ReturnBorrowAsync()` releases the seat of a floating license early. On a node-locked license or a keyless trial it returns
+  `borrow_not_allowed` without a request, so it never uses up a deactivation.
 - `ConsumeAsync(count = 1)` counts uses of a license with a use limit: `UseResult(Success, Uses, MaxUses, ErrorCode, Message)`,
   `ErrorCode = "use_limit_reached"` when they are used up. A count below 1 gives `bad_request` and no license `no_license`,
-  without a request. Borrow and consume remove the local license only on the revoking codes below; any other refusal keeps it.
+  without a request. Refresh, borrow and consume remove the local license only on the revoking codes below or `lease_expired`;
+  any other refusal keeps it.
+- Keyless trials (`trial: true`) are never sent to the server: `RefreshAsync()` leaves the trial as it is, and
+  `ConsumeAsync()` / `BorrowAsync()` return `bad_request` without a request.
 - `IsVirtualMachineAsync()` / `IsVirtualMachine()` (and `VirtualMachines.DetectAsync()` / `Detect()`): best-effort VM/container
   detection without admin rights, with the same narrow rules in every LicenseRail SDK: hypervisor names (VMware, VirtualBox,
   QEMU, KVM, Xen, Parallels, ..., and a Microsoft "Virtual Machine") in Win32_ComputerSystem or Linux DMI, the Linux
@@ -54,6 +58,9 @@ bool canExport = client.Current.License?.HasFeature("export") == true;
   (`LicenseStatus.AppVersionNotAllowed` when `AppVersion` is newer; versions compare like the server,
   `test-vectors/versions.json`). `License` also shows `IsExpired` (expired, but its strategy
   keeps it working), `IsInGrace` / `GraceUntil`, `BorrowedUntil`, `MaxUses` / `Uses`, `IsOverage` and `Matching`.
+- `License.LicenseExpiresAt` is the license's own expiry (null = perpetual), for showing to the user; it is never enforced.
+  `ExpiresAt` is what the offline check enforces: the end of grace, or null when the expiration strategy keeps the license
+  working after expiry.
 - `ErrorCodes` lists the server's codes, including `DeactivationLimitReached`, `DeviceBanned`, `LicenseLocked`, `ClockOffset`,
   `AppVersionNotAllowed`, `LocationNotAllowed`, `BorrowNotAllowed`, `SeatCoolingDown`, `UseLimitReached`,
   `VirtualMachineNotAllowed` and `IpBlocked`; `ErrorCode` and the server's `Message` come back as is.

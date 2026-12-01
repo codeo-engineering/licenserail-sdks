@@ -49,7 +49,9 @@ function render(s) {
   const lines = []
   const label = s.valid && s.isTrial ? 'Trial' : (LABELS[s.status] ?? s.status)
   lines.push(`<p class="state ${s.valid ? 'ok' : 'bad'}">${label}${s.isTest ? ' (test)' : ''}</p>`)
-  if (s.expiresAt) lines.push(`<p>${s.valid ? 'Valid until' : 'Ended'} ${new Date(s.expiresAt).toLocaleDateString()}</p>`)
+  // The license's own date (licenseExpiresAt); expiresAt is what the offline check enforces (end of grace, or absent)
+  const shownExpiry = s.licenseExpiresAt ?? s.expiresAt
+  if (shownExpiry) lines.push(`<p>${s.valid && !s.expired && !s.inGrace ? 'Valid until' : 'Ended'} ${new Date(shownExpiry).toLocaleDateString()}</p>`)
   if (s.valid && s.expired) lines.push('<p class="warn">The license has expired; this version keeps working. Renew it for updates.</p>')
   if (s.valid && s.inGrace && s.graceUntil) lines.push(`<p class="warn">The license has expired; it keeps working until ${new Date(s.graceUntil).toLocaleDateString()}.</p>`)
   if (s.status === 'AppVersionNotAllowed' && s.maxAppVersion) {

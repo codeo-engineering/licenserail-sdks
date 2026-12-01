@@ -86,6 +86,14 @@ int licenserail_borrow(licenserail_client* c, int hours) {
     return r.success ? 1 : 0;
 }
 
+int licenserail_return_borrow(licenserail_client* c) {
+    if (!c) return 0;
+    auto r = c->client.return_borrow();
+    c->message = r.message;
+    c->error_code = r.error_code;
+    return r.success ? 1 : 0;
+}
+
 int licenserail_consume(licenserail_client* c, int count, int* uses, int* max_uses) {
     if (!c) return 0;
     auto r = c->client.consume(count);
@@ -109,5 +117,8 @@ void licenserail_set_virtual_machine(licenserail_client* c, int value) {
 int licenserail_is_trial(licenserail_client* c) { return c && c->client.license() && c->client.license()->is_trial() ? 1 : 0; }
 int licenserail_is_expired(licenserail_client* c) { return c && c->client.license() && c->client.license()->expired ? 1 : 0; }
 int licenserail_in_grace(licenserail_client* c) { return c && c->client.license() && c->client.license()->in_grace() ? 1 : 0; }
+long long licenserail_license_expires_at(licenserail_client* c) {
+    return c && c->client.license() ? static_cast<long long>(c->client.license()->license_expires_at_ms.value_or(0)) : 0;
+}
 
 }  // extern "C"

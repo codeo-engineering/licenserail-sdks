@@ -7,7 +7,7 @@
 
 use std::io::Read;
 use std::process::{Command, Stdio};
-use std::sync::{mpsc, OnceLock};
+use std::sync::{mpsc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 /// Hypervisor names, matched case-insensitively as whole words against "manufacturer model".
@@ -146,15 +146,79 @@ fn detect() -> Option<bool> {
     }
 }
 
-static DETECTED: OnceLock<Option<bool>> = OnceLock::new();
+/// How long a caller waits for the background probe, counted from the probe's start: its own 5-second kill timeout plus a
+/// little time to collect the output.
+const WAIT: Duration = Duration::from_millis(5500);
 
-/// Detected once per process: None when it can't be told (an error or the timeout; then nothing is sent).
-pub(crate) fn detect_cached() -> Option<bool> {
-    *DETECTED.get_or_init(detect)
+/// The once-per-process probe: when it started, and its answer once it has one (None inside: it can't be told).
+pub(crate) struct Probe {
+    started: Instant,
+    result: Mutex<Option<Option<bool>>>,
+    done: Condvar,
 }
 
-/// Whether this process runs in a virtual machine or a container (Windows, macOS, Linux). Detected once per process; false
-/// when it can't be told (the client then sends no `virtualMachine`).
+static PROBE: OnceLock<&'static Probe> = OnceLock::new();
+
+/// Starts the probe on a background thread, once per process (later calls return the same probe).
+pub(crate) fn start_probe() -> &'static Probe {
+    PROBE.get_or_init(|| {
+        let probe: &'static Probe = Box::leak(Box::new(Probe { started: Instant::now(), result: Mutex::new(None), done: Condvar::new() }));
+        let spawned = std::thread::Builder::new().name("licenserail-vm-probe".into()).spawn(move || {
+            let answer = detect();
+            *probe.result.lock().unwrap_or_else(|e| e.into_inner()) = Some(answer);
+            probe.done.notify_all();
+        });
+        if spawned.is_err() {
+            // No thread: report "can't be told" instead of probing on the caller's thread.
+            *probe.result.lock().unwrap_or_else(|e| e.into_inner()) = Some(None);
+        }
+        probe
+    })
+}
+
+impl Probe {
+    /// The answer, waiting for it at most until 5.5 s after the probe started. None when it can't be told or isn't ready.
+    fn wait(&self) -> Option<bool> {
+        let deadline = self.started + WAIT;
+        let mut result = self.result.lock().unwrap_or_else(|e| e.into_inner());
+        loop {
+            if let Some(answer) = *result {
+                return answer;
+            }
+            let now = Instant::now();
+            if now >= deadline {
+                return None;
+            }
+            result = self.done.wait_timeout(result, deadline - now).unwrap_or_else(|e| e.into_inner()).0;
+        }
+    }
+
+    /// Whether the answer is in.
+    fn finished(&self) -> bool {
+        self.result.lock().unwrap_or_else(|e| e.into_inner()).is_some()
+    }
+}
+
+/// Detected once per process on a background thread (started by `LicenseClient::new` or by the first call); waits for it at
+/// most until the probe's 5-second timeout. None when it can't be told (an error or the timeout; then nothing is sent).
+pub(crate) fn detect_cached() -> Option<bool> {
+    start_probe().wait()
+}
+
+/// Whether the background probe has been started in this process (diagnostics and tests).
+#[doc(hidden)]
+pub fn probe_started() -> bool {
+    PROBE.get().is_some()
+}
+
+/// Whether the background probe has finished (diagnostics and tests).
+#[doc(hidden)]
+pub fn probe_finished() -> bool {
+    PROBE.get().map_or(false, |p| p.finished())
+}
+
+/// Whether this process runs in a virtual machine or a container (Windows, macOS, Linux). Detected once per process on a
+/// background thread (waits at most about 5 s for it); false when it can't be told (the client then sends no `virtualMachine`).
 pub fn detect_virtual_machine() -> bool {
     detect_cached().unwrap_or(false)
 }

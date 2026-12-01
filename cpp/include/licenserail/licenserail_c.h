@@ -37,9 +37,14 @@ int licenserail_has_feature(licenserail_client* client, const char* code);
 
 /* Keyless trial: key_id is the environment's public signing key id. Returns 1 on success. */
 int licenserail_start_trial(licenserail_client* client, const char* key_id);
-/* Floating: keeps the seat for offline use for `hours`. Returns 1 on success. */
+/* Floating: keeps the seat for offline use for `hours` (at least 1; "bad_request" without a request otherwise, and during a keyless
+   trial). Returns 1 on success. */
 int licenserail_borrow(licenserail_client* client, int hours);
-/* Use counting: consumes `count` uses; uses/max_uses (may be NULL) receive the counter. Returns 1 on success. */
+/* Floating: returns the borrowed seat early (the same as releasing it with licenserail_deactivate); "borrow_not_allowed" without a
+   request when the license isn't floating. Returns 1 on success. */
+int licenserail_return_borrow(licenserail_client* client);
+/* Use counting: consumes `count` uses (at least 1; "bad_request" without a request otherwise, and during a keyless trial);
+   uses/max_uses (may be NULL) receive the counter. Returns 1 on success. */
 int licenserail_consume(licenserail_client* client, int count, int* uses, int* max_uses);
 /* 1 virtual machine or container, 0 not detected, -1 detection off (detected on the first call). */
 int licenserail_virtual_machine(licenserail_client* client);
@@ -49,6 +54,8 @@ void licenserail_set_virtual_machine(licenserail_client* client, int value);
 int licenserail_is_trial(licenserail_client* client);
 int licenserail_is_expired(licenserail_client* client);
 int licenserail_in_grace(licenserail_client* client);
+/* The license's own expiry in Unix milliseconds, for showing to the user (never enforced); 0 = perpetual, not sent, or no license. */
+long long licenserail_license_expires_at(licenserail_client* client);
 
 #ifdef __cplusplus
 }

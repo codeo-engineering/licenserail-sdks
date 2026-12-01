@@ -82,7 +82,13 @@ export class License {
   get key() { return this.payload.licenseKey }
   get customer() { return this.payload.customer }
   get kind() { return this.payload.kind }
+  /**
+   * What the offline check enforces: the end of grace when the license has grace days; null when perpetual or when the expiration
+   * strategy keeps the license working after expiry. Show licenseExpiresAt to the user instead.
+   */
   get expiresAt(): Date | null { return this.payload.expiresAt ? new Date(this.payload.expiresAt) : null }
+  /** The license's own expiry, for showing to the user (null = perpetual); never enforced. */
+  get licenseExpiresAt(): Date | null { return this.payload.licenseExpiresAt ? new Date(this.payload.licenseExpiresAt) : null }
   get offlineUntil(): Date { return new Date(this.payload.offlineUntil) }
   get isTest() { return this.payload.test === true }
   get isFloating() { return this.payload.floating === true }
@@ -183,8 +189,9 @@ export class LicenseClient {
   async isVirtualMachineAsync(): Promise<boolean> { return (await this.virtualMachineField()) === true }
 
   /**
-   * Synchronous form of isVirtualMachineAsync(). Blocks until the probe ends if detection hasn't run yet (up to 5 seconds, once
-   * per process), and a custom detector that returns a promise counts as false here.
+   * Synchronous form of isVirtualMachineAsync(). Never starts a second probe: returns the cached result once detection has
+   * finished, and false while the asynchronous probe is still running. Blocks only before the first detection has started (up
+   * to 5 seconds, once per process). A custom detector that returns a promise counts as false here.
    * @deprecated Use isVirtualMachineAsync().
    */
   isVirtualMachine(): boolean {
@@ -291,24 +298,26 @@ export class LicenseClient {
   /**
    * Floating: keeps this device's seat for offline use for `hours` (up to the license's limit). Return it early with
    * returnBorrow() (the same as release()). Refused without a request with `no_license` when there is no license and
-   * `borrow_not_allowed` when it isn't a checked-out floating license. The license file is removed only on a revoking code (or
-   * lease_expired); other refusals keep it.
+   * `borrow_not_allowed` when it isn't a checked-out floating license; a keyless trial gets `bad_request` (it is never sent to the
+   * server). The license file is removed only on a revoking code or lease_expired; other refusals keep it.
    */
   async borrow(hours: number): Promise<ActivationResult> {
     if (!Number.isInteger(hours) || hours < 1) return { success: false, errorCode: 'bad_request', message: 'Borrow for a whole number of hours (at least 1).' }
     const token = this.read(this.tokenPath)
     if (!token) return { success: false, errorCode: ERROR_CODES.noLicense, message: 'There is no license on this device.' }
-    if (verifyToken(token, this.key)?.floating !== true)
+    const payload = verifyToken(token, this.key)
+    if (payload?.trial === true) return { success: false, errorCode: 'bad_request', message: "A trial can't be borrowed." }
+    if (payload?.floating !== true)
       return { success: false, errorCode: ERROR_CODES.borrowNotAllowed, message: 'Only a checked-out floating license can be borrowed.' }
     const r = await this.post('/api/client/v2/floating/borrow', {
       token, fingerprint: this.fingerprint(), hours, appVersion: this.options.appVersion ?? null, clientTime: this.clientTime(),
     }).catch(() => null)
     if (!r) return offline('Borrowing a license needs an internet connection.')
     if (!r.ok) {
-      if (r.error && (REVOKING_CODES.has(r.error.code) || r.error.code === 'lease_expired')) {
+      if (removesLicense(r)) {
         this.stopHeartbeat()
         this.clear()
-        this.lastServerMessage = r.error.message
+        this.lastServerMessage = r.error!.message
       }
       return { success: false, errorCode: r.error?.code, message: r.error?.message ?? `Server error (${r.status}).` }
     }
@@ -321,20 +330,22 @@ export class LicenseClient {
 
   /**
    * Licenses with a use limit: consumes `count` uses on the server; refused with use_limit_reached when they are used up. A count
-   * below 1 is refused with `bad_request` and no license with `no_license`, both without a request. The license file is removed
-   * only on a revoking code; any other refusal keeps it.
+   * below 1 is refused with `bad_request` and no license with `no_license`, both without a request; so is a keyless trial
+   * (`bad_request`: it is never sent to the server). The license file is removed only on a revoking code or lease_expired; any
+   * other refusal keeps it.
    */
   async consume(count = 1): Promise<UseResult> {
     if (!Number.isInteger(count) || count < 1) return { success: false, errorCode: 'bad_request', message: 'Consume a whole number of uses (at least 1).' }
     const token = this.read(this.tokenPath)
     if (!token) return { success: false, errorCode: ERROR_CODES.noLicense, message: 'There is no license on this device.' }
+    if (verifyToken(token, this.key)?.trial === true) return { success: false, errorCode: 'bad_request', message: 'A trial has no uses to consume.' }
     const r = await this.post('/api/client/v2/use', { token, fingerprint: this.fingerprint(), count }).catch(() => null)
     if (!r) return { success: false, errorCode: ERROR_CODES.network, message: 'Could not connect to the license server.' }
     if (!r.ok) {
-      if (r.error && REVOKING_CODES.has(r.error.code)) {
+      if (removesLicense(r)) {
         this.stopHeartbeat()
         this.clear()
-        this.lastServerMessage = r.error.message
+        this.lastServerMessage = r.error!.message
       }
       return { success: false, errorCode: r.error?.code, message: r.error?.message ?? `Server error (${r.status}).` }
     }
@@ -349,8 +360,16 @@ export class LicenseClient {
     return this.deactivate()
   }
 
-  /** Returns a borrowed floating seat early: the same as release() (the spec's returnBorrow()). */
+  /**
+   * Returns a borrowed floating seat early (releases the seat of a floating license). On a node-locked license or a keyless trial
+   * it returns `borrow_not_allowed` without a request, so it can never use up a deactivation. Without a license it succeeds.
+   */
   async returnBorrow(): Promise<ActivationResult> {
+    const token = this.read(this.tokenPath)
+    if (!token) return { success: true, message: 'There is no license on this device.' }
+    const payload = verifyToken(token, this.key)
+    if (payload?.floating !== true || payload.trial === true)
+      return { success: false, errorCode: ERROR_CODES.borrowNotAllowed, message: 'Only a floating license can be borrowed and returned.' }
     return this.release()
   }
 
@@ -375,7 +394,7 @@ export class LicenseClient {
       : { success: false, errorCode: 'wrong_machine', message: r.error!.message }
   }
 
-  /** Asks the server for a fresh token now (floating licenses: a heartbeat). Trials are never refreshed. */
+  /** Asks the server for a fresh token now (floating licenses: a heartbeat). A keyless trial is never sent: it stays as it is. */
   async refresh(anomalies?: string[]): Promise<void> {
     const token = this.read(this.tokenPath)
     if (!token) return
@@ -385,9 +404,9 @@ export class LicenseClient {
     const r = await this.post(floating ? '/api/client/v2/floating/heartbeat' : '/api/client/v2/refresh',
       { token, fingerprint: this.fingerprint(), appVersion: this.options.appVersion ?? null, anomalies: anomalies ?? null, clientTime: this.clientTime() })
     if (r.ok) this.saveIfValid(r.token!)
-    else if (r.error && (REVOKING_CODES.has(r.error.code) || r.error.code === 'lease_expired')) {
+    else if (removesLicense(r)) {
       this.clear()
-      this.lastServerMessage = r.error.message
+      this.lastServerMessage = r.error!.message
     } else if (r.error) {
       this.lastServerMessage = r.error.message   // e.g. clock_offset or app_version_not_allowed: the license stays
     }
@@ -452,6 +471,11 @@ export class LicenseClient {
     mkdirSync(this.dir, { recursive: true })
     writeFileSync(path, value, 'utf8')
   }
+}
+
+/** The one rule (refresh, consume, borrow) for removing the local license: a revoking code or lease_expired. */
+function removesLicense(r: Reply): boolean {
+  return !!r.error && (REVOKING_CODES.has(r.error.code) || r.error.code === 'lease_expired')
 }
 
 function defaultStorageDir(product: string): string {

@@ -96,6 +96,13 @@ public sealed record LicensePayload
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
     public bool? Overage { get; init; }
 
+    /// <summary>
+    /// The license's own expiry, for showing to the user (absent = perpetual, or an older server). Never enforced: the offline check
+    /// uses <see cref="ExpiresAt"/>, which is the end of grace, or absent when the strategy keeps the license working after expiry.
+    /// </summary>
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public DateTimeOffset? LicenseExpiresAt { get; init; }
+
     /// <summary>A keyless trial: valid until <see cref="ExpiresAt"/>, never refreshed.</summary>
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
     public bool? Trial { get; init; }

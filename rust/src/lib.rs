@@ -100,7 +100,12 @@ pub struct Payload {
     pub product: String,
     pub customer: String,
     pub kind: String,
+    /// What the offline check enforces: the end of grace when the license has grace days; None when the license is perpetual
+    /// or its strategy (maintain, allow) keeps it working after expiry. Show `license_expires_at` to the user instead.
     pub expires_at: Option<DateTime<Utc>>,
+    /// The license's own expiry (None: perpetual), for showing to the user; never enforced.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub license_expires_at: Option<DateTime<Utc>>,
     pub issued_at: DateTime<Utc>,
     pub refresh_after: DateTime<Utc>,
     pub offline_until: DateTime<Utc>,
@@ -287,11 +292,11 @@ fn version_parts(v: &str) -> Vec<i32> {
     core.split('.').filter(|p| !p.is_empty()).map(|p| p.parse::<i32>().unwrap_or(0)).collect()
 }
 
-/// A version the server accepts (test-vectors/versions.json): after trimming, 1-50 characters starting with an ASCII digit
-/// ("1.10.2", "2.0-beta").
+/// A version the server accepts (test-vectors/versions.json): after trimming Unicode whitespace (U+00A0 no-break space, tabs
+/// and newlines included), 1-50 UTF-16 code units starting with an ASCII digit ("1.10.2", "2.0-beta").
 pub fn is_version(v: &str) -> bool {
-    let t = v.trim();
-    t.chars().count() <= 50 && t.chars().next().map_or(false, |c| c.is_ascii_digit())
+    let t = v.trim(); // str::trim removes Unicode White_Space, the same set .NET's string.Trim() removes
+    t.encode_utf16().count() <= 50 && t.chars().next().map_or(false, |c| c.is_ascii_digit())
 }
 
 /// "1.10.2" > "1.9"; missing parts are 0; anything after the numbers (-beta, +build) is ignored.

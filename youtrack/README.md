@@ -43,7 +43,9 @@ exports.httpHandler = {
 ```
 
 `check(ctx)` returns `{ valid, status, summary }`; `summary` has `isTrial` (keyless trials only; a keyed license of kind
-`trial` is an ordinary license that refreshes and is released on the server), `expiresAt`, `entitlements`, `metadata`,
+`trial` is an ordinary license that refreshes and is released on the server), `expiresAt` (what the offline check enforces:
+the end of grace, or null when the expiration strategy keeps the license working), `licenseExpiresAt` (the license's own
+expiry for display, null = perpetual; never enforced; `status(ctx)` and the License page show it), `entitlements`, `metadata`,
 `maxHostUsers`, `hostUserPolicy`, `hostUsersOverLimit`, `expired` (expired but kept working), `inGrace` / `graceUntil`,
 `maxAppVersion`, `maxUses` / `uses`, `borrowedUntil`, `overage` and `matching`. `status` is `AppVersionNotAllowed` when
 `appVersion` in `licenserail-config.js` is newer than the license's `maxAppVersion`. Requests carry the instance's clock
@@ -60,7 +62,13 @@ if (!licenserail.consume(ctx, 1)) { /* not sent: no license, or a count below 1 
 `consume(ctx, count = 1)` counts uses on the license server with async HTTP, like refresh. The answer arrives later:
 `status(ctx)` then shows the server's `uses` / `maxUses`, or `lastError` (`use_limit_reached` when they are used up). It
 returns false without a request for a count that isn't a whole number of at least 1 (`bad_request`) or when there is no
-license (`no_license`). Only a revoking code (for example `license_revoked`) removes the license; other refusals keep it.
+license (`no_license`), and for a keyless trial (`bad_request`: a trial is never sent to the server; `refresh` skips it too).
+Like refresh, only a revoking code (for example `license_revoked`) or `lease_expired` removes the license; other refusals keep
+it.
+
+`returnBorrow(ctx)` releases the seat of a floating license early (async, like deactivate). On a node-locked license or a
+keyless trial it sends nothing, stores `borrow_not_allowed` as `lastError` and returns false, so it never uses up a
+deactivation.
 
 ## How it works
 

@@ -30,22 +30,30 @@ let can_export = client.license().map_or(false, |l| l.has_feature("export"));
   minor versions, and a literal that lists every field stops compiling when one is.
 - `start_trial(None)`: keyless trial for this device (`POST /api/client/v2/trial`; set `key_id`, the environment's public signing
   key id). The trial token is stored and checked like a license (`is_trial()`, the token's `trial: true`) and is never
-  refreshed. A keyed license of kind "trial" is an ordinary license: it refreshes and deactivates on the server.
-- `borrow(hours)`: floating, keeps the seat for offline use (`borrowed_until`); `return_borrow()` gives it back early. Checked
-  locally first: no license gives `no_license`, a license that isn't floating `borrow_not_allowed`, 0 hours `bad_request` (the
-  server enforces the license's maximum).
+  refreshed: `refresh()` leaves it as it is, and `consume()` / `borrow()` give `bad_request` without a request. A keyed
+  license of kind "trial" is an ordinary license: it refreshes and deactivates on the server.
+- `borrow(hours)`: floating, keeps the seat for offline use (`borrowed_until`). Checked locally first: no license gives
+  `no_license`, a keyless trial or 0 hours `bad_request`, a license that isn't floating `borrow_not_allowed` (the server
+  enforces the license's maximum).
+- `return_borrow()` releases a floating license's seat early. With no license it succeeds; a node-locked license, a keyless
+  trial or a token that doesn't verify gives `borrow_not_allowed` without a request (so it never uses up a move).
+- `refresh()`, `consume()` and `borrow()` share one rule for removing the local license: a revoking code (below) or
+  `lease_expired`.
 - `consume(count)`: use counting; returns `UseResult { uses, max_uses, .. }`, error code `use_limit_reached` when used up; a
   count of 0 gives `bad_request` without a request.
 - Offline rules from the token: `matching` (`strict` / `loose` / default device matching), `max_app_version` (a newer
   `app_version` gives `Status::AppVersionNotAllowed`), `is_expired()` (expired but kept working by its strategy), `in_grace()` /
-  `grace_until`, `max_uses` / `uses`, `has_overage()`.
+  `grace_until`, `max_uses` / `uses`, `has_overage()`. `expires_at` is what the offline check enforces (the end of grace;
+  None when the strategy keeps the license working); show `license_expires_at`, the license's own expiry (None: perpetual,
+  never enforced).
 - `Status` has a new variant, `Status::AppVersionNotAllowed` (the app is newer than the license's `maxAppVersion`); a `match`
   on `Status` without a `_` arm needs it added.
 - Virtual machines and containers are detected (Windows `Win32_ComputerSystem`, Linux DMI / cpuinfo / cgroup, macOS
   `kern.hv_vmm_present`; `detect_virtual_machine()`) and sent as `virtualMachine` with activations, checkouts and trials.
   Override with `virtual_machine: Some(true|false)`, or set `detect_virtual_machine: false` to send nothing. Hypervisor names
   only (cloud vendor names are not on the list), WSL is not virtual, and the probe runs once per process without a console
-  window and with a 5-second timeout (the process is killed); when it can't tell, nothing is sent.
+  window and with a 5-second timeout (the process is killed). It starts on a background thread when the client is created;
+  activation and trial wait for it at most until that timeout. When it can't tell, nothing is sent.
 - Activate, refresh, heartbeat, trial and borrow send `clientTime` (UTC); a wrong device clock gives `clock_offset`.
 - Error codes are in `error_code`; `error_message(code, None)` / `ERROR_MESSAGES` have fallback texts (for example
   `deactivation_limit_reached`, `device_banned`, `license_locked`, `seat_cooling_down`, `virtual_machine_not_allowed`).

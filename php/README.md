@@ -22,12 +22,15 @@ $canExport = $client->license()?->hasFeature('export');
 - `startTrial()` starts (or gets back) this site's keyless trial; pass `'keyId'` (the environment's public key id). The trial token is
   stored and checked like a license: `license()->isTrial()` (the token says `trial: true`), valid until `expiresAt`, never refreshed.
   A keyed license of kind `trial` is an ordinary license: it refreshes and `deactivate()` frees its seat on the server.
-- Floating: `borrow($hours)` keeps the seat for offline use (`license()->borrowedUntil()`); `deactivate()` returns it early.
+- Floating: `borrow($hours)` keeps the seat for offline use (`license()->borrowedUntil()`); `returnBorrow()` (the same as releasing
+  the seat with `deactivate()`) returns it early.
 - Use counts: `consume($count)` returns a `UseResult` (`uses`, `maxUses`); `use_limit_reached` once they're used up. Without a license
-  `consume()` and `borrow()` return `no_license`.
+  `consume()` and `borrow()` return `no_license`; `consume($count < 1)`, `borrow($hours < 1)` and both during a keyless trial return
+  `bad_request` without a request. `refresh()` leaves a keyless trial as it is.
 - Offline the token's `matching` (strict/loose) and `maxAppVersion` are applied (a newer `appVersion` gives `AppVersionNotAllowed`).
   `license()->isExpired()` (expired but kept working), `isInGrace()`/`graceUntil()`, `maxUses()`/`uses()` and `isOverage()` tell the
-  plugin what to show.
+  plugin what to show. `license()->licenseExpiresAt()` is the license's own expiry for display (null = perpetual); `expiresAt()` is
+  what the offline check enforces (the end of grace; null when the license keeps working).
 - **Virtual machine detection is off by default** in this server-side SDK: almost every web host is a virtual machine or a
   container, so a product that refuses virtual machines would refuse nearly every site. `'detectVirtualMachine' => true` turns it
   on: on Linux the server is checked (DMI hypervisor names, the cpuinfo hypervisor flag, container markers; WSL is not virtual) and

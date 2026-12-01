@@ -74,6 +74,17 @@ static void versions() {
     check(compare_versions("2.0.1", "2.1") < 0, "2.0.1 < 2.1");
     check(is_version("3.4") && !is_version("beta") && !is_version(""), "is_version");
     check(compare_versions("1.0\n", "\t1.0 ") == 0 && is_version("\n2.0\r\n"), "trims newlines and tabs");
+    // UTF-8: U+00A0, U+2007, U+202F, U+3000, U+2028, U+2029, U+0085 are trimmed; U+200B (zero-width space) and U+001C are not.
+    check(is_version("\xC2\xA0\xE2\x80\x87\xE2\x80\xAF\xE3\x80\x80\xE2\x80\xA8" "1.0" "\xE2\x80\xA9\xC2\x85") &&
+              compare_versions("\xC2\xA0v1.2\xC2\xA0", "1.2") == 0,
+          "trims Unicode whitespace");
+    check(!is_version("\xE2\x80\x8B" "1.0") && !is_version("\x1C" "1.0"), "zero-width space and U+001C are not whitespace");
+    std::string e49, smile25;
+    for (int i = 0; i < 49; i++) e49 += "\xC3\xA9";       // é: 1 UTF-16 unit, 2 bytes
+    for (int i = 0; i < 25; i++) smile25 += "\xF0\x9F\x98\x80";  // U+1F600: 2 UTF-16 units, 4 bytes
+    check(is_version("1" + e49) && !is_version("1" + e49 + "x") && !is_version("1" + smile25) && is_version("1" + smile25.substr(4)),
+          "50 UTF-16 code units, not bytes");
+    check(is_version("1.0\xC2") && !is_version("\xC2\xA0"), "invalid UTF-8 is not trimmed away");
     check(compare_versions("1.0.2147483647", "1.0.2147483646") > 0 && compare_versions("1.0.2147483648", "1.0") == 0, "int32 edge");
     check(compare_versions("1.000000000000000000002", "1.2") == 0, "leading zeros");
     check(app_version_allowed("2.0", "2.0.0") && !app_version_allowed("2.0", "2.0.1") && app_version_allowed("2.0", "") && app_version_allowed("", "9.9"),
@@ -135,6 +146,11 @@ static void tokens() {
           "borrowedUntil/maxUses/uses/overage");
     auto trial = parse_payload(payload_json({{"kind", "trial"}, {"trial", true}}));
     check(trial && trial->is_trial(), "keyless trial");
+    auto dated = parse_payload(payload_json({{"expired", true}, {"licenseExpiresAt", "2026-11-20T00:00:00Z"}}));
+    check(dated && dated->license_expires_at_ms == parse_time("2026-11-20T00:00:00Z") && !dated->expires_at_ms &&
+              evaluate(dated, "app", device, now, seen) == Status::Valid,
+          "licenseExpiresAt parsed, never enforced");
+    check(!parse_payload(payload_json(json::object()))->license_expires_at_ms, "licenseExpiresAt absent = perpetual");
     auto keyed = parse_payload(payload_json({{"kind", "trial"}}));
     check(keyed && !keyed->is_trial() && keyed->kind == "trial", "keyed license of kind trial is not a keyless trial");
 }
@@ -286,11 +302,28 @@ static void client() {
     check(ends_with(calls.back().url, "/api/client/v2/floating/borrow") && bb["hours"] == 8 && bb["appVersion"] == "1.2.0" && is_client_time(bb["clientTime"]),
           "borrow body");
     check(std::filesystem::exists(dir / "license.lic"), "borrow refusal keeps the license");
+    n = calls.size();
+    check(c.borrow(0).error_code == "bad_request" && c.borrow(-2).error_code == "bad_request" && c.consume(0).error_code == "bad_request" &&
+              c.consume(-1).error_code == "bad_request" && calls.size() == n,
+          "borrow(hours < 1), consume(count < 1): bad_request, no request");
 
     replies.push_back({403, R"({"code":"clock_offset","message":"Wrong clock."})"});
     c.refresh();
     check(ends_with(calls.back().url, "/api/client/v2/floating/heartbeat") && is_client_time(calls.back().body["clientTime"]), "heartbeat clientTime");
     check(c.last_error_code() == "clock_offset" && std::filesystem::exists(dir / "license.lic"), "clock_offset keeps the license");
+
+    // return_borrow = release of the floating seat; revoking codes from use/borrow remove the license.
+    replies.push_back({204, ""});
+    check(c.return_borrow().success && ends_with(calls.back().url, "/api/client/v2/floating/release") && !std::filesystem::exists(dir / "license.lic"),
+          "return_borrow releases the floating seat");
+    replies.push_back(token_reply({{"floating", true}}));
+    c.activate("LR-TEST");
+    replies.push_back({403, R"({"code":"license_revoked","message":"Revoked."})"});
+    check(c.consume().error_code == "license_revoked" && !std::filesystem::exists(dir / "license.lic"), "consume: a revoking code removes the license");
+    replies.push_back(token_reply({{"floating", true}}));
+    c.activate("LR-TEST");
+    replies.push_back({403, R"({"code":"license_suspended","message":"Suspended."})"});
+    check(c.borrow(2).error_code == "license_suspended" && !std::filesystem::exists(dir / "license.lic"), "borrow: a revoking code removes the license");
 
     Options off = o;
     off.virtual_machine.reset();
@@ -326,7 +359,19 @@ static void client() {
     k.activate("LR-TRIAL");
     n = calls.size();
     check(k.check().valid() && calls.size() == n, "keyless trial: check() never refreshes");
+    replies.push_back({403, R"({"code":"invalid_token","message":"Not an activation."})"});
+    check(k.refresh() && calls.size() == n && std::filesystem::exists(dir / "license.lic") && k.last_error_code().empty(),
+          "keyless trial: refresh() sends nothing and keeps the trial");
+    replies.clear();
+    check(k.consume().error_code == "bad_request" && k.borrow(2).error_code == "bad_request" && k.return_borrow().error_code == "borrow_not_allowed" &&
+              calls.size() == n && std::filesystem::exists(dir / "license.lic"),
+          "keyless trial: consume/borrow bad_request, return_borrow refused, no request");
     check(k.deactivate().success && calls.size() == n && !std::filesystem::exists(dir / "license.lic"), "keyless trial: deactivate is local");
+    replies.push_back(token_reply(json::object()));
+    k.activate("LR-TEST");
+    n = calls.size();
+    check(k.return_borrow().error_code == "borrow_not_allowed" && calls.size() == n && std::filesystem::exists(dir / "license.lic"),
+          "return_borrow on a node-locked license: refused, no request");
     std::filesystem::remove_all(dir, ec);
 }
 
@@ -346,6 +391,10 @@ static void c_api() {
     check(licenserail_refresh(c) == 0 && std::string(licenserail_last_error_code(c)) == "network", "c api refresh offline: network");
     // check() replaces the stale code with its own result (no refresh for an invalid signature: "").
     check(licenserail_check(c) == LICENSERAIL_INVALID_SIGNATURE && std::string(licenserail_last_error_code(c)).empty(), "c api check sets the error code");
+    check(licenserail_return_borrow(c) == 0 && std::string(licenserail_last_error_code(c)) == "borrow_not_allowed", "c api return_borrow: not floating");
+    check(licenserail_license_expires_at(c) == 0, "c api license_expires_at: none");
+    std::filesystem::remove(dir / "license.lic");
+    check(licenserail_return_borrow(c) == 1, "c api return_borrow without a license");
     licenserail_destroy(c);
     std::error_code ec;
     std::filesystem::remove_all(dir, ec);

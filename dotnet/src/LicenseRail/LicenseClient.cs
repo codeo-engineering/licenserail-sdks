@@ -44,7 +44,11 @@ public sealed class License(LicensePayload payload)
     public string Key => Payload.LicenseKey;
     public string Customer => Payload.Customer;
     public string Kind => Payload.Kind;
+    /// <summary>What the offline check enforces: the end of grace when there are grace days; null when perpetual or when the
+    /// expiration strategy keeps the license working after expiry. Show <see cref="LicenseExpiresAt"/> to the user instead.</summary>
     public DateTimeOffset? ExpiresAt => Payload.ExpiresAt;
+    /// <summary>The license's own expiry, for showing to the user (null = perpetual); never enforced.</summary>
+    public DateTimeOffset? LicenseExpiresAt => Payload.LicenseExpiresAt;
     public DateTimeOffset OfflineUntil => Payload.OfflineUntil;
     public bool IsTest => Payload.Test == true;
     public bool IsFloating => Payload.Floating == true;
@@ -263,7 +267,8 @@ public sealed class LicenseClient : IDisposable
     /// Floating: keeps this device's seat for offline use for <paramref name="hours"/> (up to the license's limit). Return it early
     /// with <see cref="ReturnBorrowAsync"/> (the same as <see cref="ReleaseAsync"/>). Refused without a request with
     /// <see cref="ErrorCodes.NoLicense"/> when there is no license, and <see cref="ErrorCodes.BorrowNotAllowed"/> when it isn't a
-    /// checked-out floating license. The license file is removed only on a revoking code (or lease_expired); other refusals keep it.
+    /// checked-out floating license; a keyless trial gets <see cref="ErrorCodes.BadRequest"/> (it is never sent to the server). The
+    /// license file is removed only on a revoking code (<see cref="RevokingCodes"/>) or lease_expired; other refusals keep it.
     /// </summary>
     public async Task<ActivationResult> BorrowAsync(int hours, CancellationToken ct = default)
     {
@@ -272,7 +277,10 @@ public sealed class LicenseClient : IDisposable
         string? token = Read("license.lic");
         if (token is null)
             return new(false, ErrorCodes.NoLicense, "There is no license on this device.");
-        if (LicenseToken.Verify(token, _key) is not { Floating: true })
+        LicensePayload? payload = LicenseToken.Verify(token, _key);
+        if (payload?.Trial == true) // a keyless trial isn't an activation: never sent to the server
+            return new(false, ErrorCodes.BadRequest, "A trial can't be borrowed.");
+        if (payload is not { Floating: true })
             return new(false, ErrorCodes.BorrowNotAllowed, "Only a checked-out floating license can be borrowed.");
         try
         {
@@ -280,7 +288,7 @@ public sealed class LicenseClient : IDisposable
                 new { token, fingerprint = _fingerprint.Value, hours, appVersion = _options.AppVersion, clientTime = ClientTime }, ct).ConfigureAwait(false);
             if (!ok)
             {
-                if (IsRevoking(error, leaseExpiredToo: true))
+                if (IsRevoking(error))
                 {
                     StopHeartbeat();
                     Delete("license.lic");
@@ -304,7 +312,8 @@ public sealed class LicenseClient : IDisposable
     /// <summary>
     /// Licenses with a use limit: consumes <paramref name="count"/> uses on the server; refused with use_limit_reached when used up.
     /// A count below 1 is refused with <see cref="ErrorCodes.BadRequest"/>, and no license with <see cref="ErrorCodes.NoLicense"/>,
-    /// both without a request. The license file is removed only on a revoking code; any other refusal keeps it.
+    /// both without a request; so is a keyless trial (<see cref="ErrorCodes.BadRequest"/>: it is never sent to the server). The
+    /// license file is removed only on a revoking code or lease_expired; any other refusal keeps it.
     /// </summary>
     public async Task<UseResult> ConsumeAsync(int count = 1, CancellationToken ct = default)
     {
@@ -313,12 +322,14 @@ public sealed class LicenseClient : IDisposable
         string? token = Read("license.lic");
         if (token is null)
             return new(false, null, null, ErrorCodes.NoLicense, "There is no license on this device.");
+        if (LicenseToken.Verify(token, _key)?.Trial == true) // a keyless trial isn't an activation: never sent to the server
+            return new(false, null, null, ErrorCodes.BadRequest, "A trial has no uses to consume.");
         try
         {
             var (ok, body, error) = await SendAsync("api/client/v2/use", new { token, fingerprint = _fingerprint.Value, count }, ct).ConfigureAwait(false);
             if (!ok)
             {
-                if (IsRevoking(error, leaseExpiredToo: false))
+                if (IsRevoking(error))
                 {
                     StopHeartbeat();
                     Delete("license.lic");
@@ -338,8 +349,20 @@ public sealed class LicenseClient : IDisposable
     /// <summary>Releases a floating seat (also returns a borrowed seat early).</summary>
     public Task<ActivationResult> ReleaseAsync(CancellationToken ct = default) => DeactivateAsync(ct);
 
-    /// <summary>Returns a borrowed floating seat early: the same as <see cref="ReleaseAsync"/> (the spec's <c>returnBorrow()</c>).</summary>
-    public Task<ActivationResult> ReturnBorrowAsync(CancellationToken ct = default) => DeactivateAsync(ct);
+    /// <summary>
+    /// Returns a borrowed floating seat early (the spec's <c>returnBorrow()</c>): releases the seat of a floating license. On a
+    /// node-locked license or a keyless trial it returns <see cref="ErrorCodes.BorrowNotAllowed"/> without a request, so it can
+    /// never use up a deactivation. Without a license it succeeds without a request.
+    /// </summary>
+    public Task<ActivationResult> ReturnBorrowAsync(CancellationToken ct = default)
+    {
+        string? token = Read("license.lic");
+        if (token is null)
+            return Task.FromResult(new ActivationResult(true, null, "There is no license on this device."));
+        if (LicenseToken.Verify(token, _key) is not { Floating: true } p || p.Trial == true)
+            return Task.FromResult(new ActivationResult(false, ErrorCodes.BorrowNotAllowed, "Only a floating license can be borrowed and returned."));
+        return DeactivateAsync(ct);
+    }
 
     public async Task<ActivationResult> DeactivateAsync(CancellationToken ct = default)
     {
@@ -369,6 +392,7 @@ public sealed class LicenseClient : IDisposable
         }
     }
 
+    /// <summary>Asks the server for a fresh token now (floating: a heartbeat). A keyless trial is never sent: it stays as it is.</summary>
     public Task RefreshAsync(CancellationToken ct = default) => RefreshAsync(null, ct);
 
     private async Task RefreshAsync(string[]? anomalies, CancellationToken ct)
@@ -384,7 +408,7 @@ public sealed class LicenseClient : IDisposable
             new { token, fingerprint = _fingerprint.Value, appVersion = _options.AppVersion, anomalies, clientTime = ClientTime }, ct).ConfigureAwait(false);
         if (ok)
             SaveIfValid(fresh!);
-        else if (IsRevoking(error, leaseExpiredToo: true))
+        else if (IsRevoking(error))
         {
             Delete("license.lic");
             LastServerMessage = error!.Message;
@@ -410,8 +434,9 @@ public sealed class LicenseClient : IDisposable
 
     private sealed record ErrorBody(string Code, string Message);
 
-    private static bool IsRevoking(ErrorBody? error, bool leaseExpiredToo) =>
-        error is not null && (RevokingCodes.Contains(error.Code) || (leaseExpiredToo && error.Code == ErrorCodes.LeaseExpired));
+    /// <summary>The one rule (refresh, consume, borrow) for removing the local license: a revoking code or lease_expired.</summary>
+    private static bool IsRevoking(ErrorBody? error) =>
+        error is not null && (RevokingCodes.Contains(error.Code) || error.Code == ErrorCodes.LeaseExpired);
 
     private static int? IntProperty(JsonElement? body, string name) =>
         body is { ValueKind: JsonValueKind.Object } b && b.TryGetProperty(name, out JsonElement v) && v.TryGetInt32(out int n) ? n : null;

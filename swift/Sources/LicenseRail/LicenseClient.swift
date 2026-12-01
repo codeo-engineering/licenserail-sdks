@@ -1,5 +1,12 @@
+#if canImport(CryptoKit)
 import CryptoKit
+#else
+import Crypto  // swift-crypto (Linux): the same API as CryptoKit
+#endif
 import Foundation
+#if canImport(FoundationNetworking)
+import FoundationNetworking
+#endif
 #if canImport(IOKit)
 import IOKit
 #endif
@@ -168,9 +175,14 @@ public final class LicenseClient {
     }
 
     /// Fresh token now (floating: a heartbeat; call every lease/2 while running).
+    /// A keyless trial is never sent to the server: it stays as it is.
     public func refresh(anomalies: [String]? = nil) async throws {
         guard let token = read("license.lic") else { return }
-        let floating = Licensing.verify(token: token, key: key)?.isFloating == true
+        let p = Licensing.verify(token: token, key: key)
+        // A keyless trial is never refreshed: it isn't an activation, so the server would refuse its token with invalid_token (a
+        // revoking code) and the trial would be deleted.
+        if p?.isTrial == true { return }
+        let floating = p?.isFloating == true
         var body: [String: Any] = ["token": token, "fingerprint": fpJSON()]
         body["appVersion"] = options.appVersion
         body["anomalies"] = anomalies
@@ -179,7 +191,13 @@ public final class LicenseClient {
         let code = data["code"] as? String ?? ""
         lastErrorCode = ok ? nil : code
         if ok { _ = saveIfValid(data["token"] as? String ?? "") }
-        else if Licensing.revokingCodes.contains(code) || code == "lease_expired" {
+        else { forgetIfRevoked(data) }
+    }
+
+    /// Refresh, borrow and consume: the local license is removed only on a revoking code (or an expired floating lease).
+    private func forgetIfRevoked(_ data: [String: Any]) {
+        let code = data["code"] as? String ?? ""
+        if Licensing.revokingCodes.contains(code) || code == "lease_expired" {
             delete("license.lic")
             lastServerMessage = data["message"] as? String
         }
@@ -214,22 +232,24 @@ public final class LicenseClient {
     }
 
     /// Floating: keeps this device's seat for offline use for `hours` (up to the license's limit; `borrowedUntil` says until when).
-    /// `deactivate()` returns it early.
+    /// `returnBorrow()` returns it early. bad_request (no request) for hours below 1 and during a keyless trial.
     public func borrow(hours: Int) async -> ActivationResult {
         guard let token = read("license.lic") else {
             return ActivationResult(success: false, errorCode: "no_license", message: "There is no license on this device.")
         }
-        guard Licensing.verify(token: token, key: key)?.isFloating == true else {
+        let p = Licensing.verify(token: token, key: key)
+        if p?.isTrial == true { return ActivationResult(success: false, errorCode: "bad_request", message: "A trial can't be borrowed.") }
+        guard p?.isFloating == true else {
             return ActivationResult(success: false, errorCode: "borrow_not_allowed", message: "Only a floating license can be borrowed.")
         }
+        guard hours >= 1 else { return ActivationResult(success: false, errorCode: "bad_request", message: "Borrow for at least one hour.") }
         var body: [String: Any] = ["token": token, "fingerprint": fpJSON(), "hours": hours, "clientTime": LicenseClient.clientTime()]
         body["appVersion"] = options.appVersion
         do {
             let (ok, data) = try await post("/api/client/v2/floating/borrow", body)
             guard ok else {
-                let code = data["code"] as? String ?? ""
-                if Licensing.revokingCodes.contains(code) || code == "lease_expired" { delete("license.lic") }
-                return ActivationResult(success: false, errorCode: code, message: data["message"] as? String ?? "Server error.")
+                forgetIfRevoked(data)
+                return ActivationResult(success: false, errorCode: data["code"] as? String ?? "", message: data["message"] as? String ?? "Server error.")
             }
             guard saveIfValid(data["token"] as? String ?? "") else {
                 return ActivationResult(success: false, errorCode: "invalid_token", message: "The server returned an invalid license.")
@@ -240,14 +260,31 @@ public final class LicenseClient {
         return ActivationResult(success: true, errorCode: nil, message: "The license is borrowed for offline use.")
     }
 
-    /// Licenses with a use limit: counts `count` uses on the server; errorCode use_limit_reached once they're used up.
+    /// Floating: returns the (borrowed) seat early, the same as releasing it with `deactivate()`; the local license is removed.
+    /// borrow_not_allowed (no request) when the license isn't floating, so a node-locked device is never deactivated by it.
+    public func returnBorrow() async -> ActivationResult {
+        guard let token = read("license.lic") else { return ActivationResult(success: true, errorCode: nil, message: "There is no license on this device.") }
+        let p = Licensing.verify(token: token, key: key)
+        guard let p, p.isFloating, !p.isTrial else {
+            return ActivationResult(success: false, errorCode: "borrow_not_allowed", message: "Only a floating license can be borrowed and returned.")
+        }
+        return await deactivate()
+    }
+
+    /// Licenses with a use limit: counts `count` uses on the server; errorCode use_limit_reached once they're used up. bad_request (no
+    /// request) for a count below 1 and during a keyless trial.
     public func consume(count: Int = 1) async -> UseResult {
         guard let token = read("license.lic") else {
             return UseResult(success: false, uses: nil, maxUses: nil, errorCode: "no_license", message: "There is no license on this device.")
         }
+        guard count >= 1 else { return UseResult(success: false, uses: nil, maxUses: nil, errorCode: "bad_request", message: "count must be at least 1.") }
+        if Licensing.verify(token: token, key: key)?.isTrial == true {
+            return UseResult(success: false, uses: nil, maxUses: nil, errorCode: "bad_request", message: "Uses can't be counted during a trial.")
+        }
         do {
             let (ok, data) = try await post("/api/client/v2/use", ["token": token, "fingerprint": fpJSON(), "count": count])
             guard ok else {
+                forgetIfRevoked(data)
                 return UseResult(success: false, uses: nil, maxUses: nil, errorCode: data["code"] as? String, message: data["message"] as? String ?? "Server error.")
             }
             let uses = data["uses"] as? Int, max = data["maxUses"] as? Int
@@ -275,7 +312,7 @@ public final class LicenseClient {
             req.setValue("application/json", forHTTPHeaderField: "Content-Type")
             req.httpBody = payload
             req.timeoutInterval = 10
-            let (d, response) = try await URLSession.shared.data(for: req)
+            let (d, response) = try await LicenseClient.send(req)
             result = ((response as? HTTPURLResponse)?.statusCode ?? 0, d)
         }
         let status = result.status, data = result.body
@@ -284,6 +321,21 @@ public final class LicenseClient {
         // Not our server (a captive portal, a proxy): the same as being offline.
         if ok, json == nil { throw URLError(.cannotParseResponse) }
         return (ok, json ?? [:])
+    }
+
+    private static func send(_ req: URLRequest) async throws -> (Data, URLResponse) {
+        #if canImport(FoundationNetworking)
+        // Linux: swift-corelibs-foundation has no async URLSession.data(for:).
+        return try await withCheckedThrowingContinuation { cont in
+            URLSession.shared.dataTask(with: req) { data, response, error in
+                if let error { cont.resume(throwing: error) }
+                else if let response { cont.resume(returning: (data ?? Data(), response)) }
+                else { cont.resume(throwing: URLError(.badServerResponse)) }
+            }.resume()
+        }
+        #else
+        return try await URLSession.shared.data(for: req)
+        #endif
     }
 
     private func saveIfValid(_ token: String) -> Bool {

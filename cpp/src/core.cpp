@@ -61,14 +61,50 @@ bool Fingerprint::matches(const Fingerprint& p, const std::string& strategy) con
     return available(board_id) ? same(board_id, p.board_id) && n >= 1 : n >= 2;
 }
 
-static const char* kSpace = " \t\r\n\v\f";
 static bool ascii_digit(char c) { return c >= '0' && c <= '9'; }
 
-static std::string trim_space(std::string s) {
-    s.erase(0, s.find_first_not_of(kSpace));
-    auto last = s.find_last_not_of(kSpace);
-    s.erase(last == std::string::npos ? 0 : last + 1);
-    return s;
+/// The UTF-8 sequence starting at s[i]: its code point and byte length (an invalid byte decodes as itself, length 1).
+static uint32_t utf8_at(const std::string& s, size_t i, size_t& len) {
+    auto b = static_cast<unsigned char>(s[i]);
+    size_t n = b < 0x80 ? 1 : (b >> 5) == 0x6 ? 2 : (b >> 4) == 0xE ? 3 : (b >> 3) == 0x1E ? 4 : 0;
+    if (n == 0 || i + n > s.size()) { len = 1; return b; }
+    uint32_t cp = n == 1 ? b : n == 2 ? (b & 0x1Fu) : n == 3 ? (b & 0x0Fu) : (b & 0x07u);
+    for (size_t k = 1; k < n; k++) {
+        auto c = static_cast<unsigned char>(s[i + k]);
+        if ((c >> 6) != 0x2) { len = 1; return b; }
+        cp = (cp << 6) | (c & 0x3Fu);
+    }
+    len = n;
+    return cp;
+}
+
+/// Whitespace as the server trims it (.NET char.IsWhiteSpace): U+0009-U+000D, U+0085 and the Unicode space, line and paragraph
+/// separators (U+0020, U+00A0 no-break space, U+1680, U+2000-U+200A, U+2028, U+2029, U+202F, U+205F, U+3000).
+static bool unicode_space(uint32_t c) {
+    return (c >= 0x09 && c <= 0x0D) || c == 0x20 || c == 0x85 || c == 0xA0 || c == 0x1680 || (c >= 0x2000 && c <= 0x200A) || c == 0x2028 ||
+           c == 0x2029 || c == 0x202F || c == 0x205F || c == 0x3000;
+}
+
+/// Trims Unicode whitespace from UTF-8 text, as the server does (versions.json).
+static std::string trim_space(const std::string& s) {
+    size_t start = 0, end = s.size(), len = 0;
+    while (start < end && unicode_space(utf8_at(s, start, len))) start += len;
+    while (end > start) {
+        size_t lead = end - 1;  // back over continuation bytes to the sequence's first byte
+        while (lead > start && end - lead < 4 && (static_cast<unsigned char>(s[lead]) >> 6) == 0x2) lead--;
+        uint32_t cp = utf8_at(s, lead, len);
+        if (lead + len != end) cp = static_cast<unsigned char>(s[end - 1]), lead = end - 1;  // not a whole sequence: one byte
+        if (!unicode_space(cp)) break;
+        end = lead;
+    }
+    return s.substr(start, end - start);
+}
+
+/// The length the server counts: UTF-16 code units (a code point above U+FFFF is a surrogate pair, 2 units).
+static size_t utf16_length(const std::string& s) {
+    size_t n = 0, len = 0;
+    for (size_t i = 0; i < s.size(); i += len) n += utf8_at(s, i, len) > 0xFFFF ? 2 : 1;
+    return n;
 }
 
 /// A digit run as the server's int.TryParse reads it: above 2147483647 it doesn't fit and counts as 0 (versions.json).
@@ -110,7 +146,7 @@ int compare_versions(const std::string& a, const std::string& b) {
 
 bool is_version(const std::string& v) {
     std::string t = trim_space(v);
-    return !t.empty() && t.size() <= 50 && ascii_digit(t[0]);
+    return !t.empty() && utf16_length(t) <= 50 && ascii_digit(t[0]);
 }
 
 bool app_version_allowed(const std::string& max_version, const std::string& app_version) {
@@ -336,6 +372,7 @@ std::optional<Payload> parse_payload(const std::string& body) {
     p.customer = str(j, "customer");
     p.kind = str(j, "kind");
     if (j.contains("expiresAt") && j["expiresAt"].is_string()) p.expires_at_ms = parse_time(j["expiresAt"]);
+    if (j.contains("licenseExpiresAt") && j["licenseExpiresAt"].is_string()) p.license_expires_at_ms = parse_time(j["licenseExpiresAt"]);
     p.issued_at_ms = parse_time(str(j, "issuedAt")).value_or(0);
     p.refresh_after_ms = parse_time(str(j, "refreshAfter")).value_or(0);
     p.offline_until_ms = parse_time(str(j, "offlineUntil")).value_or(0);

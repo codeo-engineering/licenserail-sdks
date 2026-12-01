@@ -130,6 +130,14 @@ public final class RulesTests {
             check(back == -((Number) c.get("sign")).intValue(), "versions.json compare " + c.get("b") + " vs " + c.get("a"));
         }
         check(Licensing.compareVersions("1.0\n", "\t1.0 ") == 0 && Licensing.isVersion("\n2.0\r\n"), "trims newlines and tabs");
+        check(Licensing.isVersion("   　 1.0 \u0085") && Licensing.compareVersions(" v1.2 ", "1.2") == 0,
+            "trims Unicode whitespace (NBSP, figure/narrow spaces, separators, NEL)");
+        check(!Licensing.isVersion("​1.0") && !Licensing.isVersion("\u001c1.0"), "zero-width space and U+001C are not whitespace");
+        String fifty = "1" + "é".repeat(49);
+        check(Licensing.isVersion(fifty) && !Licensing.isVersion(fifty + "x") && !Licensing.isVersion("1" + "😀".repeat(25)),
+            "50 UTF-16 code units (a surrogate pair counts 2)");
+        check(VirtualMachines.detect() != null && VirtualMachines.tryDetect().isPresent() == (VirtualMachines.tryDetect().orElse(null) != null),
+            "detect() never null; tryDetect() empty when unknown");
     }
 
     // ------------------------------------------------------------------ signed tokens
@@ -203,6 +211,15 @@ public final class RulesTests {
         check(Instant.parse(graceEnd).equals(extra.borrowedUntil()), "borrowedUntil");
         check(Integer.valueOf(10).equals(extra.maxUses()) && Integer.valueOf(4).equals(extra.uses()), "maxUses/uses");
         check(extra.isOverage() && "loose".equals(extra.matching()) && !extra.isTrial(), "overage/matching");
+
+        String realEnd = now.plus(Duration.ofDays(1)).toString();
+        LicenseClient.License dated = new LicenseClient.License(Licensing.verifyToken(sign(payload(Map.of(
+            "expired", true, "licenseExpiresAt", realEnd))), key));
+        check(Instant.parse(realEnd).equals(dated.licenseExpiresAt()) && dated.expiresAt() == null, "licenseExpiresAt exposed, expiresAt absent");
+        check(new LicenseClient.License(plain).licenseExpiresAt() == null, "licenseExpiresAt absent = perpetual");
+        String pastEnd = now.minus(Duration.ofDays(10)).toString();
+        Map<String, Object> maintained = Licensing.verifyToken(sign(payload(Map.of("expired", true, "licenseExpiresAt", pastEnd))), key);
+        check(Licensing.evaluate(maintained, "app", DEVICE, now, seen) == Licensing.Status.Valid, "licenseExpiresAt in the past is never enforced");
     }
 
     // ------------------------------------------------------------------ client against a local server
@@ -259,7 +276,13 @@ public final class RulesTests {
             LicenseClient refreshing = new LicenseClient(LicenseOptions.builder().serverUrl(url).vendor("ten_x").product("app").publicKeyPem(pem)
                 .appVersion("1.2.0").keyId("key_1").refreshOnStartup(true).storageDir(storage).fingerprint(() -> DEVICE).build());
             check(refreshing.check().isValid() && calls.size() == before, "trial: check() is valid and never refreshes");
-            check(c.borrow(2).errorCode().equals(ErrorCodes.BORROW_NOT_ALLOWED) && calls.size() == before, "borrow needs a floating license");
+            check(ErrorCodes.BAD_REQUEST.equals(c.borrow(2).errorCode()) && calls.size() == before, "keyless trial: borrow is bad_request, no request");
+            check(ErrorCodes.BAD_REQUEST.equals(c.consume().errorCode()) && calls.size() == before, "keyless trial: consume is bad_request, no request");
+            check(ErrorCodes.BORROW_NOT_ALLOWED.equals(c.returnBorrow().errorCode()) && calls.size() == before, "keyless trial: returnBorrow, no request");
+            reply(403, Map.of("code", "invalid_token", "message", "Not an activation."));
+            c.refresh(null);
+            check(calls.size() == before && c.license() != null && c.license().isTrial(), "keyless trial: refresh() sends nothing and keeps the trial");
+            replies.clear();
             reply(200, Map.of("ok", true));
             check(c.deactivate().success() == true && calls.size() == before && c.license() == null, "keyless trial: deactivate never calls the server");
             replies.clear();
@@ -304,6 +327,11 @@ public final class RulesTests {
             check(Instant.parse(until).equals(c.license().borrowedUntil()), "borrowed token stored");
             reply(400, Map.of("code", "borrow_not_allowed", "message", "Up to 4 hours."));
             check(ErrorCodes.BORROW_NOT_ALLOWED.equals(c.borrow(100).errorCode()) && c.license() != null, "borrow_not_allowed surfaced, license kept");
+            int n0 = calls.size();
+            check(ErrorCodes.BAD_REQUEST.equals(c.borrow(0).errorCode()) && ErrorCodes.BAD_REQUEST.equals(c.borrow(-3).errorCode())
+                && calls.size() == n0, "borrow(hours < 1): bad_request, no request");
+            check(ErrorCodes.BAD_REQUEST.equals(c.consume(0).errorCode()) && ErrorCodes.BAD_REQUEST.equals(c.consume(-1).errorCode())
+                && calls.size() == n0, "consume(count < 1): bad_request, no request");
 
             // Use counting
             reply(200, Map.of("uses", 3, "maxUses", 10));
@@ -313,8 +341,21 @@ public final class RulesTests {
                 && last().body().get("token") instanceof String && last().body().get("fingerprint") instanceof Map, "use body");
             reply(403, Map.of("code", "use_limit_reached", "message", "All uses of this license are used up."));
             LicenseClient.UseResult full = c.consume();
-            check(!full.success() && ErrorCodes.USE_LIMIT_REACHED.equals(full.errorCode()) && Long.valueOf(1).equals(last().body().get("count")),
-                "use_limit_reached surfaced");
+            check(!full.success() && ErrorCodes.USE_LIMIT_REACHED.equals(full.errorCode()) && Long.valueOf(1).equals(last().body().get("count"))
+                && c.license() != null, "use_limit_reached surfaced, license kept");
+
+            // returnBorrow = release of the floating seat
+            reply(200, Map.of("ok", true));
+            check(c.returnBorrow().success() && last().path().equals("/api/client/v2/floating/release") && c.license() == null,
+                "returnBorrow releases the floating seat");
+            reply(200, Map.of("token", sign(payload(Map.of("floating", true)))));
+            check(c.activate("LR-TEST").success(), "floating again");
+            reply(403, Map.of("code", "license_revoked", "message", "Revoked."));
+            check(ErrorCodes.LICENSE_REVOKED.equals(c.consume().errorCode()) && c.license() == null, "consume: a revoking code removes the license");
+            reply(200, Map.of("token", sign(payload(Map.of("floating", true)))));
+            c.activate("LR-TEST");
+            reply(403, Map.of("code", "license_suspended", "message", "Suspended."));
+            check(ErrorCodes.LICENSE_SUSPENDED.equals(c.borrow(2).errorCode()) && c.license() == null, "borrow: a revoking code removes the license");
 
             // Refresh (node-locked) and detection off
             Path storage2 = Files.createTempDirectory("licenserail-rules");
@@ -356,6 +397,12 @@ public final class RulesTests {
             k.activate("LR-TRIAL");
             n = calls.size();
             check(k.deactivate().success() && calls.size() == n && k.license() == null, "keyless trial: deactivate is local");
+            // A node-locked license: returnBorrow never deactivates it.
+            reply(200, Map.of("token", sign(payload(Map.of()))));
+            k.activate("LR-TEST");
+            n = calls.size();
+            check(ErrorCodes.BORROW_NOT_ALLOWED.equals(k.returnBorrow().errorCode()) && calls.size() == n && k.license() != null,
+                "returnBorrow on a node-locked license: borrow_not_allowed, no request");
 
             // The 0.1.3 constructor (10 parameters) still works.
             LicenseOptions old = new LicenseOptions(url, "ten_x", "app", pem, "1.0", storage3, false, Duration.ofSeconds(5), null, () -> DEVICE);

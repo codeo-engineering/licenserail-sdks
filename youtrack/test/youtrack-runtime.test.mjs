@@ -155,6 +155,13 @@ test('license rules: maxAppVersion refuses a newer app, expired and grace licens
   const grace = ctx()
   endpoint('status', 'GET').handle(grace)
   assert.deepEqual([grace.response.body.valid, grace.response.body.inGrace, grace.response.body.graceUntil], [true, true, graceUntil])
+
+  // licenseExpiresAt: the license's own date for the admin, not enforced (allow strategy after expiry: no expiresAt)
+  const ended = new Date(Date.now() - 2 * 86400000).toISOString()
+  deliver(200, { token: token({ expired: true, licenseExpiresAt: ended }) })
+  const shown = ctx()
+  endpoint('status', 'GET').handle(shown)
+  assert.deepEqual([shown.response.body.valid, shown.response.body.expiresAt, shown.response.body.licenseExpiresAt], [true, null, ended])
 })
 
 test('consume: uses are counted on the server; refusals without a request; only revoking codes remove the license', () => {
@@ -189,6 +196,19 @@ test('consume: uses are counted on the server; refusals without a request; only 
   endpoint('status', 'GET').handle(limit)
   assert.equal(limit.response.body.valid, true)   // kept
   assert.equal(limit.response.body.lastError.code, 'use_limit_reached')
+
+  // returnBorrow on a node-locked license: nothing sent, the license stays
+  const sentBefore = calls.length
+  assert.equal(lr.returnBorrow(ctx()), false)
+  assert.equal(calls.length, sentBefore)
+
+  lr.consume(ctx())
+  deliver(410, { code: 'lease_expired', message: 'The lease has expired.' })
+  const expired = ctx()
+  endpoint('status', 'GET').handle(expired)
+  assert.equal(expired.response.body.status, 'Missing')   // lease_expired removes it, as in refresh
+  lr.activate(ctx())
+  deliver(200, { token: token({ maxUses: 50, uses: 4 }) })
 
   lr.consume(ctx())
   deliver(403, { code: 'license_revoked', message: 'The license has been revoked.' })
@@ -230,6 +250,19 @@ test('a revoked license is removed; a trial uses the key id and no key', () => {
   const feature = ctx()
   report.endpoints[0].handle(feature)
   assert.equal(feature.response.body.trial, true)
+
+  // A keyless trial is never sent to the server: consume is refused locally, refresh doesn't run.
+  const before = calls.length
+  assert.equal(lr.returnBorrow(ctx()), false)
+  const notFloating = ctx()
+  endpoint('status', 'GET').handle(notFloating)
+  assert.equal(notFloating.response.body.lastError.code, 'borrow_not_allowed')
+  assert.equal(lr.consume(ctx()), false)
+  assert.equal(lr.refresh(ctx()), false)
+  assert.equal(calls.length, before)
+  const trialState = ctx()
+  endpoint('status', 'GET').handle(trialState)
+  assert.deepEqual([trialState.response.body.isTrial, trialState.response.body.valid, trialState.response.body.lastError.code], [true, true, 'bad_request'])
 })
 
 test('only administrators reach the license endpoints, and a bad installation id is refused', () => {

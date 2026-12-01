@@ -23,12 +23,15 @@ const canExport = client.license?.hasFeature('export')
 - `startTrial()` starts this device's keyless trial (needs the `keyId` option, the environment's public signing key id) or gets
   the running one back. The trial token is stored and checked like a license (`license.isTrial`, true only when the token says
   `trial: true`); it is never refreshed. A keyed license of kind `trial` is an ordinary license: it refreshes and deactivates.
-- `borrow(hours)` keeps a checked-out floating seat for offline use (up to the license's limit); `returnBorrow()` (the same as
-  `release()`) returns it early. Without a license it returns `no_license`, for a license that isn't a checked-out floating one
-  `borrow_not_allowed`, both without a request.
+- `borrow(hours)` keeps a checked-out floating seat for offline use (up to the license's limit). Without a license it returns
+  `no_license`, for a license that isn't a checked-out floating one `borrow_not_allowed`, both without a request.
+- `returnBorrow()` releases the seat of a floating license early. On a node-locked license or a keyless trial it returns
+  `borrow_not_allowed` without a request, so it never uses up a deactivation.
 - `consume(count = 1)` counts uses of a license with a use limit: `{ success, uses, maxUses }`, or `errorCode: 'use_limit_reached'`.
-  A count below 1 gives `bad_request` and no license `no_license`, without a request. Borrow and consume remove the local
-  license only on the revoking codes below; any other refusal keeps it.
+  A count below 1 gives `bad_request` and no license `no_license`, without a request. Refresh, borrow and consume remove the
+  local license only on the revoking codes below or `lease_expired`; any other refusal keeps it.
+- Keyless trials (`trial: true`) are never sent to the server: `refresh()` leaves the trial as it is, and `consume()` /
+  `borrow()` return `bad_request` without a request.
 - `isVirtualMachineAsync()` (and the exported `detectVirtualMachine()`): best-effort VM/container detection without admin
   rights, with the same narrow rules in every LicenseRail SDK: hypervisor names (VMware, VirtualBox, QEMU, KVM, Xen, Parallels,
   ..., and a Microsoft "Virtual Machine") in Win32_ComputerSystem or Linux DMI, the Linux `hypervisor` CPU flag, containers,
@@ -41,6 +44,9 @@ const canExport = client.license?.hasFeature('export')
 - Offline checks apply the token's `matching` (`default`, `strict`, `loose`) and `maxAppVersion` (status
   `AppVersionNotAllowed` when `appVersion` is newer; versions compare like the server, `test-vectors/versions.json`). `license` also shows `isExpired` (expired, but its strategy keeps it
   working), `isInGrace` / `graceUntil`, `borrowedUntil`, `maxUses` / `uses`, `isOverage` and `matching`.
+- `license.licenseExpiresAt` is the license's own expiry (null = perpetual), for showing to the user; it is never enforced.
+  `expiresAt` is what the offline check enforces: the end of grace, or null when the expiration strategy keeps the license
+  working after expiry.
 - `ERROR_CODES` lists the server's codes, including `deactivation_limit_reached`, `device_banned`, `license_locked`,
   `clock_offset`, `app_version_not_allowed`, `location_not_allowed`, `borrow_not_allowed`, `seat_cooling_down`,
   `use_limit_reached`, `virtual_machine_not_allowed` and `ip_blocked`; `errorCode` and the server's `message` come back as is.

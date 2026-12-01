@@ -64,14 +64,28 @@ public final class Fingerprints {
      * starts child processes with CREATE_NO_WINDOW, so no console window appears.
      */
     static String run(String... cmd) {
+        // The fingerprint commands keep stderr merged and ignore the exit code: changing either would change the hashes of devices
+        // that are already registered.
+        return run(false, cmd);
+    }
+
+    /** Like {@link #run(String...)}, but stderr is discarded and a non-zero exit code gives null (the virtual machine probe). */
+    static String runChecked(String... cmd) {
+        return run(true, cmd);
+    }
+
+    private static String run(boolean checked, String... cmd) {
         Process p = null;
         try {
-            p = new ProcessBuilder(cmd).redirectErrorStream(true).redirectInput(ProcessBuilder.Redirect.from(nullFile())).start();
+            ProcessBuilder b = new ProcessBuilder(cmd).redirectInput(ProcessBuilder.Redirect.from(nullFile()));
+            if (checked) b.redirectError(ProcessBuilder.Redirect.DISCARD); else b.redirectErrorStream(true);
+            p = b.start();
             Process proc = p;
             CompletableFuture<String> out = CompletableFuture.supplyAsync(() -> {
                 try { return new String(proc.getInputStream().readAllBytes(), StandardCharsets.UTF_8); } catch (IOException e) { return null; }
             });
             if (!p.waitFor(5, TimeUnit.SECONDS)) { p.destroyForcibly(); return null; }
+            if (checked && p.exitValue() != 0) return null;
             return out.get(1, TimeUnit.SECONDS);
         } catch (Exception e) {
             if (p != null) p.destroyForcibly();

@@ -21,7 +21,7 @@ from .core import (
     REVOKING_CODES, Fingerprint, decode_run_history, encode_run_history, evaluate, fingerprint_matches, hash_component, load_public_key, parse_time,
     verify_token,
 )
-from .virtualization import CREATE_NO_WINDOW, detect_virtual_machine
+from .virtualization import CREATE_NO_WINDOW, detect_virtual_machine, start_detection
 
 MESSAGES = {
     "Valid": "The license is valid.",
@@ -79,7 +79,11 @@ class License:
     key = property(lambda self: self.payload.get("licenseKey"))
     customer = property(lambda self: self.payload.get("customer"))
     kind = property(lambda self: self.payload["kind"])
+    #: The date the offline check enforces: the end of grace when the license has grace days; None when it never expires or its
+    #: expiration strategy (maintain, allow) keeps it working.
     expires_at = property(lambda self: parse_time(self.payload.get("expiresAt")))
+    #: The license's own expiry, for showing to the user (None = perpetual). Never enforced; use expires_at for the offline rule.
+    license_expires_at = property(lambda self: parse_time(self.payload.get("licenseExpiresAt")))
     offline_until = property(lambda self: parse_time(self.payload["offlineUntil"]))
     is_test = property(lambda self: self.payload.get("test") is True)
     is_floating = property(lambda self: self.payload.get("floating") is True)
@@ -228,7 +232,8 @@ class LicenseClient:
         #: True/False overrides virtual machine detection; None detects it (unless detect_virtual_machine is False: not sent).
         self._vm_override = virtual_machine
         self._detect_vm = detect_virtual_machine
-        self._vm: Optional[bool] = None
+        if virtual_machine is None and detect_virtual_machine:
+            start_detection()  # in the background: activate() and start_trial() wait for it at most 5 s
         self.last_server_message: Optional[str] = None
         self._heartbeat: Optional[threading.Timer] = None
         self._warned_test = False
@@ -248,9 +253,7 @@ class LicenseClient:
             return self._vm_override
         if not self._detect_vm:
             return None
-        if self._vm is None:
-            self._vm = detect_virtual_machine()
-        return self._vm
+        return detect_virtual_machine()  # once per process, started when the client was created
 
     @property
     def license(self) -> Optional[License]:
@@ -332,10 +335,13 @@ class LicenseClient:
         token = self._read("license.lic")
         if not token:
             return ActivationResult(False, MESSAGES["Missing"], "no_license")
-        if (verify_token(token, self._key) or {}).get("floating") is not True:
-            return ActivationResult(False, ERROR_MESSAGES["borrow_not_allowed"], "borrow_not_allowed")
+        payload = verify_token(token, self._key) or {}
+        if payload.get("trial") is True:  # a keyless trial isn't an activation: its token is never sent
+            return ActivationResult(False, "A trial can't be borrowed.", "bad_request")
         if not isinstance(hours, int) or isinstance(hours, bool) or hours < 1:  # the server enforces the license's maximum
             return ActivationResult(False, "Borrow for at least one hour.", "bad_request")
+        if payload.get("floating") is not True:
+            return ActivationResult(False, ERROR_MESSAGES["borrow_not_allowed"], "borrow_not_allowed")
         try:
             ok, data = self._post("/api/client/v2/floating/borrow",
                                   {"token": token, "fingerprint": self.fingerprint.to_json(), "hours": int(hours),
@@ -350,7 +356,14 @@ class LicenseClient:
         return ActivationResult(True, "The license is borrowed for offline use.")
 
     def return_borrow(self) -> ActivationResult:
-        """Returns a borrowed floating seat early (the same as release())."""
+        """Returns a floating seat early (releases it). On a node-locked license or a keyless trial it returns
+        borrow_not_allowed without a request, so it can never use up a deactivation."""
+        token = self._read("license.lic")
+        if not token:
+            return ActivationResult(True, "There is no license on this device.")
+        payload = verify_token(token, self._key)
+        if not payload or payload.get("floating") is not True or payload.get("trial") is True:
+            return ActivationResult(False, ERROR_MESSAGES["borrow_not_allowed"], "borrow_not_allowed")
         return self.release()
 
     def consume(self, count: int = 1) -> UseResult:
@@ -360,6 +373,8 @@ class LicenseClient:
             return UseResult(False, MESSAGES["Missing"], "no_license")
         if not isinstance(count, int) or isinstance(count, bool) or count < 1:
             return UseResult(False, "count must be at least 1.", "bad_request")
+        if (verify_token(token, self._key) or {}).get("trial") is True:  # a keyless trial isn't an activation: never sent
+            return UseResult(False, "Uses can't be recorded during a trial.", "bad_request")
         try:
             ok, data = self._post("/api/client/v2/use", {"token": token, "fingerprint": self.fingerprint.to_json(), "count": int(count)})
         except OSError:
@@ -423,6 +438,7 @@ class LicenseClient:
         body["clientTime"] = self._client_time()
 
     def _forget_if_revoked(self, data: dict) -> None:
+        """The one rule refresh(), consume() and borrow() share: a revoking code or lease_expired removes the local license."""
         if data.get("code") in REVOKING_CODES or data.get("code") == "lease_expired":
             self._stop_heartbeat()
             self._delete("license.lic")

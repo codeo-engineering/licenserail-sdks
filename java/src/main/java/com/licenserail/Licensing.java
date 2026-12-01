@@ -136,18 +136,38 @@ public final class Licensing {
         return 0;
     }
 
-    /** A version the server compares (versions.json): after trimming, 1-50 characters and the first is an ASCII digit. */
+    /**
+     * A version the server compares (versions.json): after trimming Unicode whitespace (incl. U+00A0), 1-50 UTF-16 code units and the
+     * first is an ASCII digit.
+     */
     public static boolean isVersion(String v) {
         if (v == null) return false;
-        String t = v.strip();
+        String t = trimVersion(v);
         return !t.isEmpty() && t.length() <= 50 && isAsciiDigit(t.charAt(0));
+    }
+
+    /**
+     * Trims as the server does (.NET string.Trim, char.IsWhiteSpace): U+0009-U+000D, U+0085 and the Unicode space, line and paragraph
+     * separators (incl. U+00A0 no-break space). Java's strip() leaves U+00A0, U+2007 and U+202F in place.
+     */
+    static String trimVersion(String v) {
+        int start = 0, end = v.length();
+        while (start < end && isTrimmed(v.charAt(start))) start++;
+        while (end > start && isTrimmed(v.charAt(end - 1))) end--;
+        return v.substring(start, end);
+    }
+
+    private static boolean isTrimmed(char c) {
+        if ((c >= '\u0009' && c <= '\r') || c == '\u0085') return true;
+        int t = Character.getType(c);
+        return t == Character.SPACE_SEPARATOR || t == Character.LINE_SEPARATOR || t == Character.PARAGRAPH_SEPARATOR;
     }
 
     private static boolean isAsciiDigit(char c) { return c >= '0' && c <= '9'; }
 
     /** The leading run of ASCII digits and dots, split on '.'; a part above 2147483647 counts as 0, as on the server. */
     private static int[] versionParts(String v) {
-        String t = v == null ? "" : v.strip().replaceFirst("^[vV]+", "");
+        String t = v == null ? "" : trimVersion(v).replaceFirst("^[vV]+", "");
         int end = 0;
         while (end < t.length() && (isAsciiDigit(t.charAt(end)) || t.charAt(end) == '.')) end++;
         return java.util.Arrays.stream(t.substring(0, end).split("\\.")).filter(p -> !p.isEmpty())

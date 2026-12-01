@@ -128,6 +128,9 @@ test('virtual machine rules: WSL, Linux, Windows hosts and guests', () => {
 test('detection is asynchronous and cached', async () => {
   const first = detectVirtualMachine()
   assert.ok(first instanceof Promise)
+  const started = Date.now()
+  isVirtualMachine()   // while the async probe runs: no second probe, no blocking
+  assert.ok(Date.now() - started < 1000)
   assert.equal(detectVirtualMachine(), first)
   const v = await first
   assert.ok(v === null || typeof v === 'boolean')
@@ -157,7 +160,7 @@ function harness(options = {}) {
     machineName: 'PC', keyId: 'kid-1', fingerprint: () => machine, now: () => now, fetch, virtualMachine: () => true, ...options,
   })
   return {
-    client, sent,
+    client, sent, dir,
     reply: (p) => replies.push({ status: 200, body: JSON.stringify({ token: token(p) }) }),
     replyRaw: (status, body) => replies.push({ status, body }),
     setNow: (d) => { now = d },
@@ -329,6 +332,71 @@ test('returnBorrow releases the seat', async () => {
   assert.equal(h.sent.at(-1).path, '/api/client/v2/floating/release')
   assert.equal(h.client.evaluateLocal().status, 'Missing')
   h.done()
+})
+
+test('a keyless trial is never sent to the server', async () => {
+  const h = harness()
+  const end = at(14 * 24).toISOString()
+  h.reply(payload({ kind: 'trial', trial: true, licenseKey: '', expiresAt: end, refreshAfter: end, offlineUntil: end }))
+  assert.equal((await h.client.startTrial()).success, true)
+  const stored = readFileSync(join(h.dir, 'license.lic'), 'utf8')
+  assert.equal((await h.client.consume()).errorCode, 'bad_request')
+  assert.equal((await h.client.borrow(8)).errorCode, 'bad_request')
+  await h.client.refresh()
+  assert.equal(h.sent.length, 1)   // only the trial request
+  assert.equal(readFileSync(join(h.dir, 'license.lic'), 'utf8'), stored)   // unchanged
+  assert.equal(h.client.evaluateLocal().valid, true)
+  h.done()
+})
+
+test('borrow and consume: a revoking code or lease_expired removes the license', async () => {
+  const h = harness()
+  h.reply(payload({ floating: true }))
+  await h.client.activate('KEY')
+  h.replyRaw(400, '{"code":"borrow_not_allowed","message":"Up to 24 hours."}')
+  await h.client.borrow(48)
+  assert.equal(h.client.evaluateLocal().valid, true)   // kept
+  h.replyRaw(410, '{"code":"lease_expired","message":"The lease expired."}')
+  await h.client.borrow(8)
+  assert.equal(h.client.evaluateLocal().status, 'Missing')   // as in refresh
+  assert.equal((await h.client.borrow(0)).errorCode, 'bad_request')
+  assert.equal(h.sent.length, 3)
+  h.done()
+  const c = harness()
+  c.reply(payload({ maxUses: 10 }))
+  await c.client.activate('KEY')
+  c.replyRaw(410, '{"code":"lease_expired","message":"The lease expired."}')
+  await c.client.consume()
+  assert.equal(c.client.evaluateLocal().status, 'Missing')
+  c.done()
+})
+
+test('returnBorrow only for a floating license', async () => {
+  const h = harness()
+  assert.equal((await h.client.returnBorrow()).success, true)   // no license
+  h.reply(payload())   // node-locked
+  await h.client.activate('KEY')
+  assert.equal((await h.client.returnBorrow()).errorCode, 'borrow_not_allowed')
+  assert.equal(h.client.evaluateLocal().valid, true)
+  assert.equal(h.sent.length, 1)
+  h.done()
+  const t = harness()
+  const end = at(14 * 24).toISOString()
+  t.reply(payload({ kind: 'trial', trial: true, licenseKey: '', expiresAt: end, refreshAfter: end, offlineUntil: end }))
+  await t.client.startTrial()
+  assert.equal((await t.client.returnBorrow()).errorCode, 'borrow_not_allowed')
+  assert.equal(t.client.evaluateLocal().valid, true)
+  assert.equal(t.sent.length, 1)
+  t.done()
+})
+
+test('licenseExpiresAt is shown, never enforced', () => {
+  const p = payload({ expired: true, licenseExpiresAt: at(-72).toISOString() })   // allow strategy after expiry
+  const l = new License(p)
+  assert.equal(l.expiresAt, null)
+  assert.deepEqual(l.licenseExpiresAt, at(-72))
+  assert.equal(evaluate(p, 'app', machine, t0, t0), 'Valid')
+  assert.equal(new License(payload()).licenseExpiresAt, null)
 })
 
 test('a keyed license of kind trial is an ordinary license', async () => {

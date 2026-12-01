@@ -22,16 +22,21 @@ boolean canExport = client.license() != null && client.license().hasFeature("exp
 - `startTrial()` starts (or gets back) this device's keyless trial; set `.keyId(...)` (the environment's public key id). The trial
   token is stored and checked like a license: `license().isTrial()` (the token says `trial: true`), valid until `expiresAt`, never
   refreshed. A keyed license of kind `trial` is an ordinary license: it refreshes and `deactivate()` frees its seat on the server.
-- Floating: `borrow(hours)` keeps the seat for offline use (`license().borrowedUntil()`); `deactivate()` returns it early.
+- Floating: `borrow(hours)` keeps the seat for offline use (`license().borrowedUntil()`); `returnBorrow()` (the same as releasing
+  the seat with `deactivate()`) returns it early.
 - Use counts: `consume(count)` returns `UseResult(uses, maxUses)`; `use_limit_reached` once they're used up. Without a license
-  `consume` and `borrow` return `no_license`.
+  `consume` and `borrow` return `no_license`; `consume(count < 1)`, `borrow(hours < 1)` and both during a keyless trial return
+  `bad_request` without a request. `refresh()` leaves a keyless trial as it is.
 - Offline the token's `matching` (strict/loose) and `maxAppVersion` are applied (a newer `appVersion` gives
   `Status.AppVersionNotAllowed`). `license().isExpired()` (expired but kept working), `isInGrace()`/`graceUntil()`, `maxUses()`/`uses()`
-  and `isOverage()` tell the app what to show.
+  and `isOverage()` tell the app what to show. `license().licenseExpiresAt()` is the license's own expiry for display (null =
+  perpetual); `expiresAt()` is what the offline check enforces (the end of grace; null when the license keeps working).
 - Virtual machines and containers are detected (best effort, no admin rights; hypervisor names only, not cloud vendors; WSL is not
-  virtual; once per process on a background thread, PowerShell killed after 5 s) and sent as `virtualMachine` with activations,
-  checkouts and trials (`client.virtualMachine()`); `.virtualMachine(true|false)` overrides it, `.detectVirtualMachine(false)` turns it
-  off. Every call sends the device clock as `clientTime`.
+  virtual; once per process on a background thread, started the first time an activation, checkout or trial needs it, PowerShell
+  killed after 5 s) and sent as `virtualMachine` with activations, checkouts and trials (`client.virtualMachine()`);
+  `.virtualMachine(true|false)` overrides it, `.detectVirtualMachine(false)` turns it off. `VirtualMachines.tryDetect()` returns
+  `Optional<Boolean>` (empty = unknown); `VirtualMachines.detect()` never returns null (false when unknown). Every call sends the
+  device clock as `clientTime`.
 - New in this version: `Licensing.Status.AppVersionNotAllowed`; an exhaustive `switch` over `Status` needs a case for it. The
   0.1.3 `LicenseOptions` constructor (10 parameters) still works; prefer `LicenseOptions.builder()`.
 - Server refusals come back as `errorCode` (constants in `ErrorCodes`, e.g. `device_banned`, `license_locked`, `clock_offset`,

@@ -36,7 +36,10 @@ final class License
     public function features(): array { return $this->payload['entitlements'] ?? []; }
     public function metadata(): array { return $this->payload['metadata'] ?? []; }
     public function hasFeature(string $code): bool { return in_array($code, $this->features(), true); }
+    /** When the offline check stops accepting the token: the end of grace with grace days; null when it keeps working (or perpetual). */
     public function expiresAt(): ?\DateTimeImmutable { return Licensing::time($this->payload['expiresAt'] ?? null); }
+    /** The license's own expiry, for showing to the user (null = perpetual or not sent). Never enforced: use expiresAt(). */
+    public function licenseExpiresAt(): ?\DateTimeImmutable { return Licensing::time($this->payload['licenseExpiresAt'] ?? null); }
     /** 'full' or 'trial'. */
     public function kind(): string { return (string) ($this->payload['kind'] ?? ''); }
     /**
@@ -264,14 +267,29 @@ final class LicenseClient
         if ($token === null) {
             return;
         }
-        $floating = (Licensing::verifyToken($token, $this->publicKey)['floating'] ?? false) === true;
+        $p = Licensing::verifyToken($token, $this->publicKey);
+        if ($p !== null && (new License($p))->isTrial()) {
+            // A keyless trial is never refreshed: it isn't an activation, so the server would refuse its token with invalid_token (a
+            // revoking code) and the trial would be deleted. It stays as it is.
+            return;
+        }
+        $floating = ($p['floating'] ?? false) === true;
         [$ok, $data] = $this->post($floating ? '/api/client/v2/floating/heartbeat' : '/api/client/v2/refresh',
             ['token' => $token, 'fingerprint' => $this->fingerprint, 'appVersion' => $this->appVersion, 'anomalies' => $anomalies,
                 'clientTime' => self::clientTime()]);
         $this->lastErrorCode = $ok ? null : ($data['code'] ?? null);
         if ($ok) {
             $this->saveIfValid($data['token'] ?? '');
-        } elseif ($data !== null && (in_array($data['code'] ?? '', Licensing::REVOKING_CODES, true) || ($data['code'] ?? '') === 'lease_expired')) {
+        } else {
+            $this->forgetIfRevoked($data);
+        }
+    }
+
+    /** Refresh, borrow and consume: the local license is removed only on a revoking code (or an expired floating lease). */
+    private function forgetIfRevoked(?array $data): void
+    {
+        $code = $data['code'] ?? null;
+        if ($data !== null && (in_array($code, Licensing::REVOKING_CODES, true) || $code === ErrorCodes::LEASE_EXPIRED)) {
             @unlink($this->dir . '/license.lic');
             $this->lastServerMessage = $data['message'] ?? null;
         }
@@ -306,7 +324,10 @@ final class LicenseClient
         return $r->isValid() ? new ActivationResult(true, 'The trial has started.') : new ActivationResult(false, $r->status, $r->status);
     }
 
-    /** Floating: keeps this site's seat for offline use for $hours (License::borrowedUntil()); deactivate() returns it early. */
+    /**
+     * Floating: keeps this site's seat for offline use for $hours (License::borrowedUntil()); returnBorrow() returns it early.
+     * bad_request (no request) for hours below 1 and during a keyless trial.
+     */
     public function borrow(int $hours): ActivationResult
     {
         $token = $this->read('license.lic');
@@ -314,8 +335,14 @@ final class LicenseClient
             return new ActivationResult(false, 'There is no license on this site.', ErrorCodes::NO_LICENSE);
         }
         $p = Licensing::verifyToken($token, $this->publicKey);
+        if ($p !== null && (new License($p))->isTrial()) {
+            return new ActivationResult(false, "A trial can't be borrowed.", ErrorCodes::BAD_REQUEST);
+        }
         if ($p === null || ($p['floating'] ?? false) !== true) {
             return new ActivationResult(false, 'Only a floating license can be borrowed.', ErrorCodes::BORROW_NOT_ALLOWED);
+        }
+        if ($hours < 1) {
+            return new ActivationResult(false, 'Borrow for at least one hour.', ErrorCodes::BAD_REQUEST);
         }
         [$ok, $data] = $this->post('/api/client/v2/floating/borrow', ['token' => $token, 'fingerprint' => $this->fingerprint, 'hours' => $hours,
             'appVersion' => $this->appVersion, 'clientTime' => self::clientTime()]);
@@ -323,11 +350,8 @@ final class LicenseClient
             return new ActivationResult(false, 'Borrowing the license needs an internet connection.', ErrorCodes::NETWORK);
         }
         if (!$ok) {
-            $code = $data['code'] ?? null;
-            if (in_array($code, Licensing::REVOKING_CODES, true) || $code === ErrorCodes::LEASE_EXPIRED) {
-                @unlink($this->dir . '/license.lic');
-            }
-            return new ActivationResult(false, $data['message'] ?? 'Server error.', $code);
+            $this->forgetIfRevoked($data);
+            return new ActivationResult(false, $data['message'] ?? 'Server error.', $data['code'] ?? null);
         }
         if (!$this->saveIfValid($data['token'] ?? '')) {
             return new ActivationResult(false, 'The server returned an invalid license.', ErrorCodes::INVALID_TOKEN);
@@ -335,18 +359,46 @@ final class LicenseClient
         return new ActivationResult(true, 'The license is borrowed for offline use.');
     }
 
-    /** Licenses with a use limit: counts $count uses on the server; errorCode use_limit_reached once they're used up. */
+    /**
+     * Floating: returns the (borrowed) seat early, the same as releasing it with deactivate(); the local license is removed.
+     * borrow_not_allowed (no request) when the license isn't floating, so a node-locked site is never deactivated by it.
+     */
+    public function returnBorrow(): ActivationResult
+    {
+        $token = $this->read('license.lic');
+        if ($token === null) {
+            return new ActivationResult(true, 'There is no license on this site.');
+        }
+        $p = Licensing::verifyToken($token, $this->publicKey);
+        if ($p === null || ($p['floating'] ?? false) !== true || (new License($p))->isTrial()) {
+            return new ActivationResult(false, 'Only a floating license can be borrowed and returned.', ErrorCodes::BORROW_NOT_ALLOWED);
+        }
+        return $this->deactivate();
+    }
+
+    /**
+     * Licenses with a use limit: counts $count uses on the server; errorCode use_limit_reached once they're used up. bad_request (no
+     * request) for a count below 1 and during a keyless trial.
+     */
     public function consume(int $count = 1): UseResult
     {
         $token = $this->read('license.lic');
         if ($token === null) {
             return new UseResult(false, 'There is no license on this site.', null, null, ErrorCodes::NO_LICENSE);
         }
+        if ($count < 1) {
+            return new UseResult(false, 'count must be at least 1.', null, null, ErrorCodes::BAD_REQUEST);
+        }
+        $p = Licensing::verifyToken($token, $this->publicKey);
+        if ($p !== null && (new License($p))->isTrial()) {
+            return new UseResult(false, "Uses can't be counted during a trial.", null, null, ErrorCodes::BAD_REQUEST);
+        }
         [$ok, $data] = $this->post('/api/client/v2/use', ['token' => $token, 'fingerprint' => $this->fingerprint, 'count' => $count]);
         if ($data === null) {
             return new UseResult(false, 'Could not connect to the license server.', null, null, ErrorCodes::NETWORK);
         }
         if (!$ok) {
+            $this->forgetIfRevoked($data);
             return new UseResult(false, $data['message'] ?? 'Server error.', null, null, $data['code'] ?? null);
         }
         $uses = isset($data['uses']) ? (int) $data['uses'] : null;

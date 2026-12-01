@@ -444,3 +444,132 @@ fn newer_app_version() {
     let mut c = client(&server, "newer", |_| {});
     assert_eq!(c.activate("K-1", None).error_code.as_deref(), Some("AppVersionNotAllowed"));
 }
+
+#[test]
+fn keyless_trial_is_never_sent_by_consume_borrow_or_refresh() {
+    let now = Utc::now();
+    let server = MockServer::start();
+    let trial = sign(&payload_json(now, json!({ "kind": "trial", "trial": true, "licenseKey": "", "floating": true })));
+    server.respond("/api/client/v2/trial", 200, json!({ "token": trial }));
+    server.respond("/api/client/v2/use", 403, json!({ "code": "invalid_token" }));
+    server.respond("/api/client/v2/floating/borrow", 403, json!({ "code": "invalid_token" }));
+    server.respond("/api/client/v2/floating/heartbeat", 403, json!({ "code": "invalid_token" }));
+    let mut c = client(&server, "trial-local", |_| {});
+    assert!(c.start_trial(None).success);
+    assert_eq!(c.consume(1).error_code.as_deref(), Some("bad_request"));
+    assert_eq!(c.borrow(8).error_code.as_deref(), Some("bad_request"));
+    c.refresh(None).unwrap();
+    assert_eq!(server.count(), 1, "only the trial request was sent");
+    let kept = c.license().expect("the trial is kept");
+    assert!(kept.is_trial());
+    assert_eq!(kept.issued_at.timestamp(), payload(now, json!({})).issued_at.timestamp(), "refresh returns the trial unchanged");
+    assert!(c.check().is_valid());
+}
+
+#[test]
+fn license_expires_at_is_shown_but_not_enforced() {
+    let now = Utc::now();
+    let past = now - Duration::days(3);
+    let p = payload(now, json!({ "licenseExpiresAt": ts(past), "expired": true }));
+    assert_eq!(p.license_expires_at.map(|t| t.timestamp()), Some(past.timestamp()));
+    assert_eq!(evaluate(Some(&p), "app", &fp(), now, Some(now - Duration::hours(1))), Status::Valid, "display only");
+    assert!(payload(now, json!({})).license_expires_at.is_none(), "absent: perpetual");
+
+    let server = MockServer::start();
+    server.respond("/api/client/v2/activate", 200, json!({ "token": sign(&payload_json(now, json!({ "licenseExpiresAt": ts(past), "expired": true }))) }));
+    let mut c = client(&server, "license-expires-at", |_| {});
+    assert!(c.activate("K-1", None).success);
+    assert!(c.check().license.unwrap().license_expires_at.is_some());
+}
+
+#[test]
+fn return_borrow_and_revoking_codes() {
+    let now = Utc::now();
+    let server = MockServer::start();
+    let token = sign(&payload_json(now, json!({ "floating": true })));
+    server.respond("/api/client/v2/activate", 200, json!({ "token": token }));
+    server.respond("/api/client/v2/floating/release", 200, json!({}));
+    let mut c = client(&server, "return-borrow", |_| {});
+    assert!(c.activate("K-1", None).success);
+    assert!(c.return_borrow().success);
+    server.last("/api/client/v2/floating/release");
+    assert!(c.license().is_none());
+    let before = server.count();
+    assert!(c.return_borrow().success, "no license: success");
+    assert_eq!(server.count(), before);
+
+    // Node-locked, keyless trial and a token that doesn't verify: borrow_not_allowed without a request.
+    let local = MockServer::start();
+    local.respond("/api/client/v2/activate", 200, json!({ "token": sign(&payload_json(now, json!({}))) }));
+    let mut n = client(&local, "return-borrow-node", |_| {});
+    assert!(n.activate("K-1", None).success);
+    assert_eq!(n.return_borrow().error_code.as_deref(), Some("borrow_not_allowed"));
+    assert!(n.license().is_some(), "a node-locked license is kept");
+    local.respond("/api/client/v2/trial", 200, json!({ "token": sign(&payload_json(now, json!({ "kind": "trial", "trial": true, "licenseKey": "", "floating": true }))) }));
+    let mut t = client(&local, "return-borrow-trial", |_| {});
+    assert!(t.start_trial(None).success);
+    assert_eq!(t.return_borrow().error_code.as_deref(), Some("borrow_not_allowed"));
+    assert!(t.license().is_some(), "a trial is kept");
+    let dir = temp_dir("return-borrow-bad-token");
+    std::fs::write(dir.join("license.lic"), "not.a-token").unwrap();
+    let mut bad = client(&local, "return-borrow-bad", |o| o.storage_dir = Some(dir.clone()));
+    assert_eq!(bad.return_borrow().error_code.as_deref(), Some("borrow_not_allowed"));
+    assert_eq!(local.count(), 2, "only the activation and the trial were sent");
+
+    assert!(c.activate("K-1", None).success);
+    for code in ["rate_limited", "seat_cooling_down", "clock_offset"] {
+        server.respond("/api/client/v2/floating/borrow", 403, json!({ "code": code }));
+        server.respond("/api/client/v2/use", 403, json!({ "code": code }));
+        assert_eq!(c.borrow(4).error_code.as_deref(), Some(code));
+        assert_eq!(c.consume(1).error_code.as_deref(), Some(code));
+        assert!(c.license().is_some(), "{code} keeps the license");
+    }
+    server.respond("/api/client/v2/floating/borrow", 403, json!({ "code": "activation_revoked", "message": "Removed." }));
+    assert_eq!(c.borrow(4).error_code.as_deref(), Some("activation_revoked"));
+    assert!(c.license().is_none(), "a revoking code removes the license");
+    assert_eq!(c.last_server_message.as_deref(), Some("Removed."));
+
+    // One shared rule: lease_expired removes the license in borrow, consume and refresh alike.
+    assert!(c.activate("K-1", None).success);
+    server.respond("/api/client/v2/floating/borrow", 403, json!({ "code": "lease_expired" }));
+    assert_eq!(c.borrow(4).error_code.as_deref(), Some("lease_expired"));
+    assert!(c.license().is_none(), "borrow: lease_expired removes the license");
+    assert!(c.activate("K-1", None).success);
+    server.respond("/api/client/v2/use", 403, json!({ "code": "lease_expired" }));
+    assert_eq!(c.consume(1).error_code.as_deref(), Some("lease_expired"));
+    assert!(c.license().is_none(), "consume: lease_expired removes the license");
+    assert!(c.activate("K-1", None).success);
+    server.respond("/api/client/v2/floating/heartbeat", 403, json!({ "code": "lease_expired" }));
+    c.refresh(None).unwrap();
+    assert!(c.license().is_none(), "refresh: lease_expired removes the license");
+}
+
+#[test]
+fn version_length_and_whitespace() {
+    assert!(is_version("\u{a0}2.0\u{a0}"), "NBSP is trimmed");
+    assert!(is_version("\t3.1\n"));
+    assert!(is_version("\u{2003}4\u{3000}"), "other Unicode spaces are trimmed");
+    let fifty = format!("1{}", "é".repeat(49)); // 50 UTF-16 units, 99 bytes
+    assert!(is_version(&fifty));
+    let emoji = format!("1{}", "\u{1F600}".repeat(25)); // 26 code points, 51 UTF-16 units
+    assert!(!is_version(&emoji));
+    let emoji_ok = format!("1{}", "\u{1F600}".repeat(24)); // 49 UTF-16 units
+    assert!(is_version(&emoji_ok));
+}
+
+#[test]
+fn vm_probe_starts_with_the_client_and_is_cached() {
+    let server = MockServer::start();
+    let mut c = client(&server, "vm-probe", |o| o.virtual_machine = None);
+    assert!(licenserail::virtualization::probe_started(), "LicenseClient::new starts the probe in the background");
+    let started = std::time::Instant::now();
+    let first = c.virtual_machine();
+    assert!(started.elapsed() < std::time::Duration::from_millis(6000), "waits at most until the probe's timeout");
+    let again = std::time::Instant::now();
+    assert_eq!(c.virtual_machine(), first);
+    if licenserail::virtualization::probe_finished() {
+        assert!(again.elapsed() < std::time::Duration::from_millis(100), "cached once per process");
+    }
+    let mut c2 = client(&server, "vm-probe-2", |o| o.virtual_machine = None);
+    assert_eq!(c2.virtual_machine(), first);
+}

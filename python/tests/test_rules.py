@@ -4,6 +4,7 @@ import pathlib
 import sys
 import tempfile
 import threading
+import time
 import unittest
 from datetime import datetime, timedelta, timezone
 from http.server import BaseHTTPRequestHandler, HTTPServer
@@ -16,6 +17,7 @@ from cryptography.hazmat.primitives.asymmetric.utils import decode_dss_signature
 
 from licenserail import License, LicenseClient  # noqa: E402
 from licenserail.core import Fingerprint, compare_versions, evaluate, is_version  # noqa: E402
+from licenserail import virtualization  # noqa: E402
 from licenserail.virtualization import (  # noqa: E402
     cgroup_is_container, cpuinfo_has_hypervisor, is_vm_vendor, is_wsl, linux_is_virtual, parse_windows_system, sysctl_is_vm,
 )
@@ -93,6 +95,19 @@ class Rules(unittest.TestCase):
         self.assertFalse(is_version("beta"))
         self.assertFalse(is_version(""))
 
+    def test_version_trimming_and_length(self):
+        nbsp, ideographic = chr(0xA0), chr(0x3000)
+        self.assertTrue(is_version(nbsp + "2.0" + nbsp))
+        self.assertTrue(is_version(ideographic + "2.0\t\r\n"))
+        self.assertFalse(is_version(nbsp + " \t"))
+        self.assertEqual(compare_versions(nbsp + "v2.1" + nbsp, "2.1"), 0)
+        self.assertFalse(is_version(chr(0x1C) + "1.0"))  # not whitespace for the server (Python's strip() would remove it)
+        self.assertTrue(is_version("1" * 50))
+        self.assertFalse(is_version("1" * 51))
+        astral = chr(0x1F600)  # one code point, two UTF-16 code units
+        self.assertTrue(is_version("1" + astral * 24 + "1"))  # 50 units
+        self.assertFalse(is_version("1" * 49 + astral))  # 49 code points, 51 units
+
     def test_max_app_version(self):
         p = payload(maxAppVersion="2.3")
         self.assertEqual(evaluate(p, "app", FP, NOW, NOW, "2.3.0"), "Valid")
@@ -123,6 +138,11 @@ class Rules(unittest.TestCase):
         self.assertEqual((lic.max_uses, lic.uses, lic.overage, lic.matching), (10, 4, True, "loose"))
         self.assertEqual(License(payload()).matching, "default")
         self.assertTrue(License(payload(kind="trial", trial=True)).is_trial)
+        shown = License(payload(expired=True, licenseExpiresAt="2026-11-01T00:00:00Z"))
+        self.assertEqual(shown.license_expires_at, datetime(2026, 11, 1, tzinfo=timezone.utc))
+        self.assertIsNone(shown.expires_at)  # display only: the offline check still sees no expiry
+        self.assertEqual(evaluate(shown.payload, "app", FP, NOW, NOW), "Valid")
+        self.assertIsNone(License(payload()).license_expires_at)  # perpetual
         self.assertFalse(License(payload(kind="trial")).is_trial)  # a keyed trial license is an ordinary license
 
 
@@ -174,6 +194,7 @@ class Requests(unittest.TestCase):
 
     def tearDown(self):
         self.server.httpd.shutdown()
+        self.server.httpd.server_close()
         self.dir.cleanup()
 
     def client(self, **kw):
@@ -286,12 +307,76 @@ class Requests(unittest.TestCase):
         self.assertIsNone(c.license)  # a revoking code removes it
 
     def test_trial_refresh_is_local(self):
-        self.server.responses["/api/client/v2/trial"] = (200, {"token": sign(payload(kind="trial", trial=True, licenseKey=""))})
+        trial = sign(payload(kind="trial", trial=True, licenseKey=""))
+        self.server.responses["/api/client/v2/trial"] = (200, {"token": trial})
+        self.server.responses["/api/client/v2/refresh"] = (403, {"code": "invalid_token"})
         c = self.client()
         self.assertTrue(c.start_trial().success)
-        c.refresh()
+        self.assertIsNone(c.refresh())
         self.assertEqual([p for p, _ in self.server.requests], ["/api/client/v2/trial"])
+        self.assertEqual((pathlib.Path(self.dir.name) / "license.lic").read_text(), trial)  # unchanged
+
+    def test_trial_consume_and_borrow_are_refused_locally(self):
+        trial = sign(payload(kind="trial", trial=True, licenseKey=""))
+        self.server.responses["/api/client/v2/trial"] = (200, {"token": trial})
+        for path in ("/api/client/v2/use", "/api/client/v2/floating/borrow"):
+            self.server.responses[path] = (403, {"code": "invalid_token"})
+        c = self.client()
+        self.assertTrue(c.start_trial().success)
+        u = c.consume()
+        self.assertEqual((u.success, u.error_code), (False, "bad_request"))
+        r = c.borrow(8)
+        self.assertEqual((r.success, r.error_code), (False, "bad_request"))
+        self.assertEqual([p for p, _ in self.server.requests], ["/api/client/v2/trial"])  # the trial token is never sent
+        self.assertTrue(c.check().valid)  # and the trial is kept
+
+    def test_borrow_keeps_license_on_non_revoking_codes(self):
+        self.server.responses["/api/client/v2/activate"] = (200, {"token": sign(payload(floating=True))})
+        c = self.client()
+        c.activate("K-1")
+        c._stop_heartbeat()
+        for code in ("seat_limit_reached", "rate_limited", "borrow_not_allowed"):
+            self.server.responses["/api/client/v2/floating/borrow"] = (403, {"code": code})
+            self.assertEqual(c.borrow(4).error_code, code)
+            self.assertIsNotNone(c.license, code)
+        self.server.responses["/api/client/v2/floating/borrow"] = (403, {"code": "activation_revoked", "message": "Removed."})
+        self.assertEqual(c.borrow(4).error_code, "activation_revoked")
+        self.assertIsNone(c.license)
+
+    def test_lease_expired_removes_the_license(self):
+        for path, call in (("/api/client/v2/floating/borrow", lambda c: c.borrow(4)), ("/api/client/v2/use", lambda c: c.consume())):
+            self.server.responses["/api/client/v2/activate"] = (200, {"token": sign(payload(floating=True))})
+            c = self.client()
+            c.activate("K-1")
+            c._stop_heartbeat()
+            self.server.responses[path] = (410, {"code": "lease_expired", "message": "Expired lease."})
+            self.assertEqual(call(c).error_code, "lease_expired", path)
+            self.assertIsNone(c.license, path)
+
+    def test_return_borrow_refuses_node_locked_and_trial(self):
+        self.server.responses["/api/client/v2/activate"] = (200, {"token": sign(payload())})
+        self.server.responses["/api/client/v2/trial"] = (200, {"token": sign(payload(kind="trial", trial=True, licenseKey=""))})
+        c = self.client()
+        self.assertTrue(c.return_borrow().success)  # no license: nothing to return
+        c.activate("K-1")
+        r = c.return_borrow()
+        self.assertEqual((r.success, r.error_code), (False, "borrow_not_allowed"))
         self.assertIsNotNone(c.license)
+        (pathlib.Path(self.dir.name) / "license.lic").unlink()
+        c.start_trial()
+        r = c.return_borrow()
+        self.assertEqual((r.success, r.error_code), (False, "borrow_not_allowed"))
+        self.assertIsNotNone(c.license)
+        self.assertEqual([p for p, _ in self.server.requests], ["/api/client/v2/activate", "/api/client/v2/trial"])  # nothing sent
+
+    def test_return_borrow_releases_the_seat(self):
+        self.server.responses["/api/client/v2/activate"] = (200, {"token": sign(payload(floating=True))})
+        self.server.responses["/api/client/v2/floating/release"] = (200, {})
+        c = self.client()
+        c.activate("K-1")
+        self.assertTrue(c.return_borrow().success)
+        self.assertEqual(self.server.requests[-1][0], "/api/client/v2/floating/release")
+        self.assertIsNone(c.license)
 
     def test_keyed_trial_is_ordinary(self):
         keyed = sign(payload(kind="trial"))
@@ -318,6 +403,62 @@ class Requests(unittest.TestCase):
         self.server.responses["/api/client/v2/activate"] = (200, {"token": sign(payload(maxAppVersion="1.1"))})
         r = self.client().activate("K-1")
         self.assertEqual((r.success, r.error_code), (False, "AppVersionNotAllowed"))
+
+
+class BackgroundProbe(unittest.TestCase):
+    """N-S10: the probe starts on a background thread when the client is created; activation waits for it at most 5 s."""
+
+    def setUp(self):
+        self.saved = (virtualization._probe, virtualization._detect, virtualization.PROBE_TIMEOUT)
+        virtualization._probe = virtualization._Probe()
+        self.calls = 0
+        self.release = threading.Event()
+        self.server = Server()
+        self.dir = tempfile.TemporaryDirectory()
+
+        def slow_detect():
+            self.calls += 1
+            self.release.wait(5)
+            return True
+
+        virtualization._detect = slow_detect
+
+    def tearDown(self):
+        self.release.set()
+        virtualization._probe, virtualization._detect, virtualization.PROBE_TIMEOUT = self.saved
+        self.server.httpd.shutdown()
+        self.server.httpd.server_close()
+        self.dir.cleanup()
+
+    def client(self):
+        return LicenseClient(self.server.url, "ten_x", "app", PEM, storage_dir=self.dir.name, fingerprint=lambda: FP, now=lambda: NOW)
+
+    def test_starts_at_creation_and_runs_once(self):
+        self.client()
+        self.assertIsNotNone(virtualization._probe.thread)  # started without any call
+        self.client()
+        self.release.set()
+        self.assertTrue(virtualization._probe.done.wait(2))
+        self.assertEqual(self.calls, 1)
+        self.server.responses["/api/client/v2/activate"] = (200, {"token": sign(payload())})
+        self.assertTrue(self.client().activate("K-1").success)
+        self.assertEqual(self.server.last("/api/client/v2/activate")["virtualMachine"], True)
+        self.assertEqual(self.calls, 1)
+
+    def test_activation_waits_at_most_the_timeout(self):
+        virtualization.PROBE_TIMEOUT = 0.3
+        self.server.responses["/api/client/v2/activate"] = (200, {"token": sign(payload())})
+        c = self.client()
+        started = time.monotonic()
+        self.assertTrue(c.activate("K-1").success)
+        self.assertLess(time.monotonic() - started, 2)
+        self.assertNotIn("virtualMachine", self.server.last("/api/client/v2/activate"))  # timed out: not sent
+        self.assertEqual(virtualization.PROBE_TIMEOUT, 0.3)
+
+    def test_not_started_when_overridden_or_disabled(self):
+        LicenseClient(self.server.url, "ten_x", "app", PEM, storage_dir=self.dir.name, fingerprint=lambda: FP, virtual_machine=False)
+        LicenseClient(self.server.url, "ten_x", "app", PEM, storage_dir=self.dir.name, fingerprint=lambda: FP, detect_virtual_machine=False)
+        self.assertIsNone(virtualization._probe.thread)
 
 
 if __name__ == "__main__":

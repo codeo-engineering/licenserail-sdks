@@ -137,20 +137,41 @@ final class Licensing
         return 0;
     }
 
-    /** A version the server compares (versions.json): after trimming, 1-50 characters and the first is an ASCII digit. */
+    /**
+     * A version the server compares (versions.json): after trimming Unicode whitespace (incl. U+00A0), 1-50 UTF-16 code units and the
+     * first is an ASCII digit. UTF-8 in.
+     */
     public static function isVersion(?string $v): bool
     {
         if ($v === null) {
             return false;
         }
-        $t = trim($v, " \t\n\r\0\x0B\x0C");
-        return $t !== '' && strlen($t) <= 50 && preg_match('/^[0-9]/', $t) === 1;
+        $t = self::trimVersion($v);
+        return $t !== '' && self::utf16Length($t) <= 50 && preg_match('/^[0-9]/', $t) === 1;
+    }
+
+    /** Whitespace as the server trims it (.NET char.IsWhiteSpace): U+0009-U+000D, U+0085 and the Unicode space separators. */
+    private const SPACE = '[\x{0009}-\x{000D}\x{0020}\x{0085}\x{00A0}\x{1680}\x{2000}-\x{200A}\x{2028}\x{2029}\x{202F}\x{205F}\x{3000}]';
+
+    /** Trims as the server does; text that isn't valid UTF-8 loses ASCII whitespace only. */
+    private static function trimVersion(string $v): string
+    {
+        $t = preg_replace('/^' . self::SPACE . '+|' . self::SPACE . '+$/u', '', $v);
+        return $t ?? trim($v, " \t\n\r\x0B\x0C");
+    }
+
+    /** The length the server counts: UTF-16 code units (a code point above U+FFFF counts 2); bytes when it isn't valid UTF-8. */
+    private static function utf16Length(string $t): int
+    {
+        $all = preg_match_all('/./su', $t);
+        $astral = preg_match_all('/[\x{10000}-\x{10FFFF}]/u', $t);
+        return $all === false || $astral === false ? strlen($t) : $all + $astral;
     }
 
     /** The leading run of ASCII digits and dots, split on '.'; a part above 2147483647 counts as 0, as on the server. */
     private static function versionParts(string $v): array
     {
-        preg_match('/^[0-9.]*/', ltrim(trim($v, " \t\n\r\0\x0B\x0C"), 'vV'), $m);
+        preg_match('/^[0-9.]*/', ltrim(self::trimVersion($v), 'vV'), $m);
         $parts = array_values(array_filter(explode('.', $m[0]), static fn(string $p): bool => $p !== ''));
         return array_map(static function (string $p): int {
             $d = ltrim($p, '0');

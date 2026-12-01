@@ -133,7 +133,6 @@ pub struct LicenseClient {
     key: VerifyingKey,
     dir: PathBuf,
     fp: Option<Fingerprint>,
-    vm: Option<bool>,
     agent: ureq::Agent,
     /// Why the server removed the license, if it did.
     pub last_server_message: Option<String>,
@@ -171,7 +170,11 @@ impl LicenseClient {
             base.join("licenserail").join(&opts.product)
         });
         let agent = ureq::AgentBuilder::new().timeout(opts.timeout).build();
-        Ok(LicenseClient { fp: opts.fingerprint.clone(), opts, key, dir, vm: None, agent, last_server_message: None })
+        if opts.virtual_machine.is_none() && opts.detect_virtual_machine {
+            // Off the caller's thread, once per process; activation and trial wait for it at most until its 5-second timeout.
+            crate::virtualization::start_probe();
+        }
+        Ok(LicenseClient { fp: opts.fingerprint.clone(), opts, key, dir, agent, last_server_message: None })
     }
 
     fn fingerprint(&mut self) -> Fingerprint {
@@ -189,10 +192,7 @@ impl LicenseClient {
         if !self.opts.detect_virtual_machine {
             return None;
         }
-        if self.vm.is_none() {
-            self.vm = crate::virtualization::detect_cached();
-        }
-        self.vm
+        crate::virtualization::detect_cached()
     }
 
     pub fn license(&self) -> Option<Payload> {
@@ -286,15 +286,20 @@ impl LicenseClient {
     }
 
     /// Floating: keeps this device's seat for offline use for `hours` (up to the license's limit); stores the new token.
-    /// Checked locally first: no license gives `no_license`, a license that isn't floating `borrow_not_allowed`, 0 hours
-    /// `bad_request` (the server enforces the license's maximum).
+    /// Checked locally first: no license gives `no_license`, a keyless trial or 0 hours `bad_request`, a license that isn't
+    /// floating `borrow_not_allowed` (the server enforces the license's maximum). Only revoking codes remove the local license.
     pub fn borrow(&mut self, hours: u32) -> ActivationResult {
         let Some(token) = self.read("license.lic") else { return fail("no_license", "No license is activated on this device.") };
-        if !verify_token(&token, &self.key).map_or(false, |p| p.is_floating()) {
-            return fail("borrow_not_allowed", &error_message("borrow_not_allowed", None));
+        let payload = verify_token(&token, &self.key);
+        if payload.as_ref().map_or(false, |p| p.is_trial()) {
+            // A keyless trial isn't an activation: its token is never sent to the server.
+            return fail("bad_request", "A trial can't be borrowed.");
         }
         if hours < 1 {
             return fail("bad_request", "Borrow for at least one hour.");
+        }
+        if !payload.map_or(false, |p| p.is_floating()) {
+            return fail("borrow_not_allowed", &error_message("borrow_not_allowed", None));
         }
         let body = json!({ "token": token, "fingerprint": self.fingerprint(), "hours": hours, "appVersion": self.opts.app_version,
             "clientTime": client_time() });
@@ -314,15 +319,25 @@ impl LicenseClient {
         }
     }
 
-    /// Gives a borrowed floating seat back early (the same as `deactivate`).
+    /// Gives a floating seat back early (releases it, like `deactivate`). With no license it succeeds; a token that doesn't
+    /// verify, a node-locked license or a keyless trial gives `borrow_not_allowed` without a request (so it never uses up a
+    /// move).
     pub fn return_borrow(&mut self) -> ActivationResult {
-        self.deactivate()
+        let Some(token) = self.read("license.lic") else { return ok("There is no license on this device.") };
+        match verify_token(&token, &self.key) {
+            Some(p) if p.is_floating() && !p.is_trial() => self.deactivate(),
+            _ => fail("borrow_not_allowed", "Only a floating license's seat can be returned."),
+        }
     }
 
     /// Use counting: records `count` uses of the license; error code `use_limit_reached` when they're used up, `bad_request`
-    /// (without a request) for a count of 0. Only revoking codes remove the local license.
+    /// (without a request) for a count of 0 or a keyless trial. Only revoking codes remove the local license.
     pub fn consume(&mut self, count: u32) -> UseResult {
         let Some(token) = self.read("license.lic") else { return use_fail("no_license", "No license is activated on this device.") };
+        if verify_token(&token, &self.key).map_or(false, |p| p.is_trial()) {
+            // A keyless trial isn't an activation: its token is never sent to the server (/use would answer invalid_token).
+            return use_fail("bad_request", "A trial has no uses to record.");
+        }
         if count < 1 {
             return use_fail("bad_request", "count must be at least 1.");
         }
@@ -417,6 +432,7 @@ impl LicenseClient {
         }
     }
 
+    /// The one rule refresh, heartbeat, consume and borrow share: a revoking code or `lease_expired` removes the local license.
     fn forget_if_revoked(&mut self, v: &Value) {
         let code = v["code"].as_str().unwrap_or("");
         if REVOKING_CODES.contains(&code) || code == "lease_expired" {

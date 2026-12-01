@@ -139,18 +139,34 @@ def parse_time(value: Optional[str]) -> Optional[datetime]:
     return dt if dt.tzinfo else dt.replace(tzinfo=timezone.utc)
 
 
+#: Whitespace trimmed from versions: the same set as .NET's char.IsWhiteSpace (Unicode whitespace incl. U+00A0 no-break space,
+#: tabs and newlines). Python's str.strip() also removes U+001C-U+001F, which the server keeps, so the set is explicit.
+_VERSION_WHITESPACE = "".join(map(chr, (0x09, 0x0A, 0x0B, 0x0C, 0x0D, 0x20, 0x85, 0xA0, 0x1680, *range(0x2000, 0x200B), 0x2028, 0x2029,
+                                         0x202F, 0x205F, 0x3000)))
+
+
+def _trim_version(v: Optional[str]) -> str:
+    return (v or "").strip(_VERSION_WHITESPACE)
+
+
+def _utf16_length(text: str) -> int:
+    """Length in UTF-16 code units (what the server counts): characters outside the BMP count as 2."""
+    return len(text.encode("utf-16-le")) // 2
+
+
 def _version_parts(v: Optional[str]) -> list[int]:
     """test-vectors/versions.json: the leading run of ASCII digits and dots after a 'v'; a part above 2147483647 counts as 0."""
-    core = re.match(r"[0-9.]*", (v or "").strip().lstrip("vV")).group(0)
+    core = re.match(r"[0-9.]*", _trim_version(v).lstrip("vV")).group(0)
     return [int(p) if int(p) <= 2147483647 else 0 for p in core.split(".") if p]
 
 
 def is_version(v: Optional[str]) -> bool:
-    """A version the server accepts: after trimming, 1-50 characters starting with an ASCII digit ("1.10.2", "2.0-beta")."""
+    """A version the server accepts: after trimming Unicode whitespace, 1-50 UTF-16 code units starting with an ASCII digit
+    ("1.10.2", "2.0-beta")."""
     if not isinstance(v, str):
         return False
-    t = v.strip()
-    return 0 < len(t) <= 50 and "0" <= t[0] <= "9"
+    t = _trim_version(v)
+    return 0 < _utf16_length(t) <= 50 and "0" <= t[0] <= "9"
 
 
 def compare_versions(a: str, b: str) -> int:

@@ -76,6 +76,12 @@ $check(!Licensing::appVersionAllowed(['maxAppVersion' => '2.0'], '2.0.1'), '2.0.
 $check(Licensing::appVersionAllowed(['maxAppVersion' => '2.0'], null), 'no app version: allowed');
 $check(Licensing::appVersionAllowed([], '9.9'), 'no maxAppVersion: allowed');
 $check(Licensing::compareVersions("1.0\n", "\t1.0 ") === 0 && Licensing::isVersion("\n2.0\r\n"), 'trims newlines and tabs');
+$check(Licensing::isVersion("\u{00A0}\u{2007}\u{202F}\u{3000}\u{2028}1.0\u{2029}\u{0085}") && Licensing::compareVersions("\u{00A0}v1.2\u{00A0}", '1.2') === 0,
+    'trims Unicode whitespace (NBSP, figure/narrow spaces, separators, NEL)');
+$check(!Licensing::isVersion("\u{200B}1.0") && !Licensing::isVersion("\x001.0") && !Licensing::isVersion("\x1C1.0"), 'zero-width space, NUL and U+001C are not whitespace');
+$check(Licensing::isVersion('1' . str_repeat("\u{00E9}", 49)) && !Licensing::isVersion('1' . str_repeat("\u{00E9}", 49) . 'x')
+    && !Licensing::isVersion('1' . str_repeat("\u{1F600}", 25)) && Licensing::isVersion('1' . str_repeat("\u{1F600}", 24)), '50 UTF-16 code units, not bytes');
+$check(Licensing::isVersion("1.0\xC2") && !Licensing::isVersion("\u{00A0}"), 'invalid UTF-8 still checked');
 $check(Licensing::compareVersions('2.3000000000', '2.5') < 0 && Licensing::compareVersions('1.0.2147483647', '1.0.2147483646') > 0, 'int32 overflow part is 0');
 
 // ------------------------------------------------------------------ signed tokens
@@ -130,6 +136,11 @@ $check((new License($grace))->isInGrace() && (new License($grace))->graceUntil()
 $extra = new License($verify(['borrowedUntil' => $graceEnd, 'maxUses' => 10, 'uses' => 4, 'overage' => true, 'matching' => 'loose']));
 $check($extra->borrowedUntil() == new DateTimeImmutable($graceEnd) && $extra->maxUses() === 10 && $extra->uses() === 4, 'borrowedUntil/maxUses/uses');
 $check($extra->isOverage() && $extra->matching() === 'loose' && !$extra->isTrial(), 'overage/matching');
+$realEnd = gmdate('c', time() - 10 * 86400);
+$dated = $verify(['expired' => true, 'licenseExpiresAt' => $realEnd]);
+$check((new License($dated))->licenseExpiresAt() == new DateTimeImmutable($realEnd) && (new License($dated))->expiresAt() === null
+    && Licensing::evaluate($dated, 'app', $device, $now, $seen) === 'Valid', 'licenseExpiresAt exposed, never enforced');
+$check((new License($verify([])))->licenseExpiresAt() === null, 'licenseExpiresAt absent = perpetual');
 
 // ------------------------------------------------------------------ client through a mock transport
 $calls = [];
@@ -160,7 +171,13 @@ $before = count($calls);
 $refreshing = new LicenseClient(['serverUrl' => 'https://licensing.test', 'vendor' => 'ten_x', 'product' => 'app', 'publicKeyPem' => $pem,
     'refreshOnStartup' => true, 'storageDir' => $dir, 'fingerprint' => $device, 'transport' => $transport]);
 $check($refreshing->check()->isValid() && count($calls) === $before, 'trial: check() is valid and never refreshes');
-$check($client->borrow(2)->errorCode === ErrorCodes::BORROW_NOT_ALLOWED && count($calls) === $before, 'borrow needs a floating license');
+$check($client->borrow(2)->errorCode === ErrorCodes::BAD_REQUEST && count($calls) === $before, 'keyless trial: borrow is bad_request, no request');
+$check($client->consume()->errorCode === ErrorCodes::BAD_REQUEST && count($calls) === $before, 'keyless trial: consume is bad_request, no request');
+$check($client->returnBorrow()->errorCode === ErrorCodes::BORROW_NOT_ALLOWED && count($calls) === $before, 'keyless trial: returnBorrow, no request');
+$replies[] = [403, '{"code":"invalid_token","message":"Not an activation."}'];
+$client->refresh();
+$check(count($calls) === $before && $client->license()?->isTrial() === true, 'keyless trial: refresh() sends nothing and keeps the trial');
+$replies = [];
 $replies[] = [403, '{"code":"virtual_machine_not_allowed","message":"No trials on virtual machines."}'];
 $check($client->startTrial()->errorCode === ErrorCodes::VIRTUAL_MACHINE_NOT_ALLOWED, 'trial refusal surfaced');
 
@@ -189,6 +206,11 @@ $check($bb['hours'] === 8 && $bb['appVersion'] === '1.2.0' && $isClientTime($bb[
 $check($client->license()->borrowedUntil() == new DateTimeImmutable($until), 'borrowed token stored');
 $replies[] = [400, '{"code":"borrow_not_allowed","message":"Up to 4 hours."}'];
 $check($client->borrow(100)->errorCode === ErrorCodes::BORROW_NOT_ALLOWED && $client->license() !== null, 'borrow_not_allowed surfaced, license kept');
+$n0 = count($calls);
+$check($client->borrow(0)->errorCode === ErrorCodes::BAD_REQUEST && $client->borrow(-3)->errorCode === ErrorCodes::BAD_REQUEST && count($calls) === $n0,
+    'borrow(hours < 1): bad_request, no request');
+$check($client->consume(0)->errorCode === ErrorCodes::BAD_REQUEST && $client->consume(-1)->errorCode === ErrorCodes::BAD_REQUEST && count($calls) === $n0,
+    'consume(count < 1): bad_request, no request');
 
 $replies[] = [200, '{"uses":3,"maxUses":10}'];
 $u = $client->consume(3);
@@ -196,7 +218,21 @@ $check($u->success && $u->uses === 3 && $u->maxUses === 10, 'consume result');
 $check(str_ends_with($last()['url'], '/api/client/v2/use') && $last()['body']['count'] === 3 && is_string($last()['body']['token']), 'use body');
 $replies[] = [403, '{"code":"use_limit_reached","message":"All uses of this license are used up."}'];
 $full = $client->consume();
-$check(!$full->success && $full->errorCode === ErrorCodes::USE_LIMIT_REACHED && $last()['body']['count'] === 1, 'use_limit_reached surfaced');
+$check(!$full->success && $full->errorCode === ErrorCodes::USE_LIMIT_REACHED && $last()['body']['count'] === 1 && $client->license() !== null,
+    'use_limit_reached surfaced, license kept');
+
+// returnBorrow = release of the floating seat; revoking codes from use/borrow remove the license.
+$replies[] = [204, ''];
+$check($client->returnBorrow()->success && str_ends_with($last()['url'], '/api/client/v2/floating/release') && $client->license() === null,
+    'returnBorrow releases the floating seat');
+$replies[] = [200, json_encode(['token' => $sign($payload(['floating' => true]))])];
+$client->activate('LR-TEST');
+$replies[] = [403, '{"code":"license_revoked","message":"Revoked."}'];
+$check($client->consume()->errorCode === ErrorCodes::LICENSE_REVOKED && $client->license() === null, 'consume: a revoking code removes the license');
+$replies[] = [200, json_encode(['token' => $sign($payload(['floating' => true]))])];
+$client->activate('LR-TEST');
+$replies[] = [403, '{"code":"license_suspended","message":"Suspended."}'];
+$check($client->borrow(2)->errorCode === ErrorCodes::LICENSE_SUSPENDED && $client->license() === null, 'borrow: a revoking code removes the license');
 
 $dir2 = $dir . '-2';
 $off = new LicenseClient(['serverUrl' => 'https://licensing.test', 'vendor' => 'ten_x', 'product' => 'app', 'publicKeyPem' => $pem,
@@ -240,6 +276,11 @@ $k->activate('LR-TRIAL');
 $n = count($calls);
 $check($k->check()->isValid() && count($calls) === $n, 'keyless trial: check() never refreshes');
 $check($k->deactivate()->success && count($calls) === $n && $k->license() === null, 'keyless trial: deactivate is local');
+$replies[] = [200, json_encode(['token' => $sign($payload([]))])];
+$k->activate('LR-TEST');
+$n = count($calls);
+$check($k->returnBorrow()->errorCode === ErrorCodes::BORROW_NOT_ALLOWED && count($calls) === $n && $k->license() !== null,
+    'returnBorrow on a node-locked license: borrow_not_allowed, no request');
 
 foreach ([$dir, $dir2, $dir3] as $d) {
     array_map('unlink', glob("$d/*") ?: []);

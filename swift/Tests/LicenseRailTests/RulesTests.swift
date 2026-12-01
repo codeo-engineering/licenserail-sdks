@@ -1,4 +1,8 @@
+#if canImport(CryptoKit)
 import CryptoKit
+#else
+import Crypto
+#endif
 import Foundation
 import XCTest
 @testable import LicenseRail
@@ -105,6 +109,17 @@ final class RulesTests: XCTestCase {
         XCTAssertLessThan(Licensing.compareVersions("2.3000000000", "2.5"), 0, "a part above Int32.max is 0")
         XCTAssertGreaterThan(Licensing.compareVersions("1.0.2147483647", "1.0.2147483646"), 0)
         XCTAssertFalse(Licensing.isVersion("\u{0663}.\u{0661}"), "ASCII digits only")
+        XCTAssertTrue(Licensing.isVersion("\u{00A0}\u{2007}\u{202F}\u{3000}\u{2028}1.0\u{2029}\u{0085}"), "trims Unicode whitespace")
+        XCTAssertEqual(Licensing.compareVersions("\u{00A0}v1.2\u{00A0}", "1.2"), 0)
+        XCTAssertFalse(Licensing.isVersion("\u{200B}1.0"), "zero-width space is not whitespace")
+        XCTAssertFalse(Licensing.isVersion("\u{001C}1.0"), "U+001C is not whitespace")
+        let e49 = String(repeating: "\u{00E9}", count: 49)
+        XCTAssertTrue(Licensing.isVersion("1" + e49))
+        XCTAssertFalse(Licensing.isVersion("1" + e49 + "x"))
+        XCTAssertFalse(Licensing.isVersion("1" + String(repeating: "\u{1F600}", count: 25)), "a surrogate pair counts 2")
+        XCTAssertTrue(Licensing.isVersion("1" + String(repeating: "\u{1F600}", count: 24)))
+        // 50 graphemes but 51 UTF-16 units (e + combining acute): the server counts units.
+        XCTAssertFalse(Licensing.isVersion("1" + String(repeating: "e\u{0301}", count: 25)), "UTF-16 units, not characters")
     }
 
     func testTokenRules() throws {
@@ -141,6 +156,13 @@ final class RulesTests: XCTestCase {
         XCTAssertTrue(extra.isOverage)
         XCTAssertEqual(extra.matching, "loose")
         XCTAssertFalse(extra.isTrial)
+
+        let realEnd = iso(now - 10 * 86_400)
+        let dated = try XCTUnwrap(try verify(["expired": true, "licenseExpiresAt": realEnd]))
+        XCTAssertEqual(dated.licenseExpiresAt, Licensing.date(realEnd))
+        XCTAssertNil(dated.expiresAt)
+        XCTAssertEqual(Licensing.evaluate(dated, product: "app", machine: device, now: now, lastSeen: seen), .valid, "licenseExpiresAt is never enforced")
+        XCTAssertNil(try verify([:])?.licenseExpiresAt, "absent = perpetual")
     }
 
     private final class Server {
@@ -190,8 +212,15 @@ final class RulesTests: XCTestCase {
         let checked = await refreshing.check()
         XCTAssertTrue(checked.isValid)
         XCTAssertEqual(server.calls.count, before, "a trial is never refreshed")
-        let notFloating = await c.borrow(hours: 2)
-        XCTAssertEqual(notFloating.errorCode, "borrow_not_allowed")
+        let trialBorrow = await c.borrow(hours: 2), trialUse = await c.consume(), trialReturn = await c.returnBorrow()
+        XCTAssertEqual(trialBorrow.errorCode, "bad_request")
+        XCTAssertEqual(trialUse.errorCode, "bad_request")
+        XCTAssertEqual(trialReturn.errorCode, "borrow_not_allowed")
+        server.replies.append((403, ["code": "invalid_token", "message": "Not an activation."]))
+        try await c.refresh()
+        XCTAssertEqual(server.calls.count, before, "keyless trial: no request for borrow, consume, returnBorrow or refresh")
+        XCTAssertEqual(c.license?.isTrial, true, "refresh() keeps the trial")
+        server.replies.removeAll()
 
         server.replies.append((403, ["code": "virtual_machine_not_allowed", "message": "No trials on virtual machines."]))
         let refused = await c.startTrial()
@@ -229,6 +258,11 @@ final class RulesTests: XCTestCase {
         let tooLong = await c.borrow(hours: 100)
         XCTAssertEqual(tooLong.errorCode, "borrow_not_allowed")
         XCTAssertNotNil(c.license)
+        let n0 = server.calls.count
+        let zeroHours = await c.borrow(hours: 0), negativeHours = await c.borrow(hours: -3)
+        let zeroUses = await c.consume(count: 0), negativeUses = await c.consume(count: -1)
+        XCTAssertEqual([zeroHours.errorCode, negativeHours.errorCode, zeroUses.errorCode, negativeUses.errorCode], Array(repeating: "bad_request", count: 4))
+        XCTAssertEqual(server.calls.count, n0, "hours/count below 1: no request")
 
         server.replies.append((200, ["uses": 3, "maxUses": 10]))
         let u = await c.consume(count: 3)
@@ -241,6 +275,25 @@ final class RulesTests: XCTestCase {
         let full = await c.consume()
         XCTAssertEqual(full.errorCode, "use_limit_reached")
         XCTAssertEqual(server.last["count"] as? Int, 1)
+        XCTAssertNotNil(c.license, "use_limit_reached keeps the license")
+
+        server.replies.append((200, [:]))
+        let returned = await c.returnBorrow()
+        XCTAssertTrue(returned.success, returned.message)
+        XCTAssertEqual(server.lastPath, "/api/client/v2/floating/release")
+        XCTAssertNil(c.license)
+        server.replies.append((200, ["token": try sign(["floating": true])]))
+        _ = await c.activate(licenseKey: "LR-TEST")
+        server.replies.append((403, ["code": "license_revoked", "message": "Revoked."]))
+        let revokedUse = await c.consume()
+        XCTAssertEqual(revokedUse.errorCode, "license_revoked")
+        XCTAssertNil(c.license, "consume: a revoking code removes the license")
+        server.replies.append((200, ["token": try sign(["floating": true])]))
+        _ = await c.activate(licenseKey: "LR-TEST")
+        server.replies.append((403, ["code": "license_suspended", "message": "Suspended."]))
+        let suspendedBorrow = await c.borrow(hours: 2)
+        XCTAssertEqual(suspendedBorrow.errorCode, "license_suspended")
+        XCTAssertNil(c.license, "borrow: a revoking code removes the license")
 
         let dir2 = dir.appendingPathComponent("off")
         let off = try client(server, dir: dir2, virtualMachine: nil, detect: false)
@@ -305,5 +358,13 @@ final class RulesTests: XCTestCase {
         XCTAssertTrue(trialRemoved.success)
         XCTAssertEqual(server.calls.count, n)
         XCTAssertNil(k.license)
+
+        server.replies.append((200, ["token": try sign([:])]))
+        _ = await k.activate(licenseKey: "LR-TEST")
+        n = server.calls.count
+        let notFloating = await k.returnBorrow()
+        XCTAssertEqual(notFloating.errorCode, "borrow_not_allowed")
+        XCTAssertEqual(server.calls.count, n, "returnBorrow on a node-locked license: no request")
+        XCTAssertNotNil(k.license)
     }
 }

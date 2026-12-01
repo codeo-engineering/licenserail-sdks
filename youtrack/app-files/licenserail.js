@@ -180,7 +180,8 @@ function deactivate(ctx) {
  * Licenses with a use limit: consumes `count` uses (default 1) on the license server. Like refresh, the answer arrives later:
  * `status(ctx)` then shows `uses` / `maxUses`, or `lastError` (`use_limit_reached` when they are used up). Returns false
  * without a request when the count is not a whole number of at least 1 (`bad_request`) or there is no license
- * (`no_license`); the reason is stored as `lastError`. The license is removed only on a revoking code.
+ * (`no_license`), or when it is a keyless trial (`bad_request`: a trial is never sent to the server); the reason is stored as
+ * `lastError`. The license is removed only on a revoking code or lease_expired (the same rule as refresh).
  */
 function consume(ctx, count) {
   const n = count === undefined ? 1 : count;
@@ -194,9 +195,35 @@ function consume(ctx, count) {
     writeState(ctx, { lastError: { code: 'no_license', message: 'There is no license on this YouTrack instance.' } });
     return false;
   }
+  const payload = core.verifyToken(token, config.publicKeyPem);
+  if (payload && payload.trial === true) {
+    writeState(ctx, { lastError: { code: 'bad_request', message: 'A trial has no uses to consume.' } });
+    return false;
+  }
   writeState(ctx, { pending: 'consume', lastAttemptAt: new Date().toISOString() });
   send(ctx, core.consumeRequest(Object.assign(t, { token: token, count: n })), USED, false);
   return true;
+}
+
+/**
+ * Returns a borrowed floating seat early (releases the seat; the answer arrives later, like deactivate). On a node-locked license
+ * or a keyless trial it sends nothing, stores `borrow_not_allowed` as `lastError` and returns false, so it can never use up a
+ * deactivation. Without a license it returns false and sends nothing.
+ */
+function returnBorrow(ctx) {
+  const token = props(ctx)[PROPERTY.token];
+  if (!token) return false;
+  const payload = core.verifyToken(token, config.publicKeyPem);
+  if (!payload || payload.floating !== true || payload.trial === true) {
+    writeState(ctx, { lastError: { code: 'borrow_not_allowed', message: 'Only a floating license can be borrowed and returned.' } });
+    return false;
+  }
+  return deactivate(ctx);
+}
+
+/** The one rule (refresh, consume, borrow) for removing the local license: a revoking code or lease_expired. */
+function removesLicense(r) {
+  return r.revokesLocalLicense || r.code === 'lease_expired';
 }
 
 /** Admin page data: never the token or the key. */
@@ -209,7 +236,10 @@ function status(ctx) {
     valid: license.valid,
     isTrial: s ? s.isTrial : false,
     isTest: s ? s.isTest : false,
+    // What the offline check enforces (end of grace; null when the strategy keeps the license working after expiry).
     expiresAt: s && s.expiresAt ? s.expiresAt.toISOString() : null,
+    // The license's own expiry, for showing to the admin (null = perpetual); never enforced.
+    licenseExpiresAt: s && s.licenseExpiresAt ? s.licenseExpiresAt.toISOString() : null,
     entitlements: s ? s.entitlements : [],
     hostUsers: hostUsers() === undefined ? null : hostUsers(),
     maxHostUsers: s ? s.maxHostUsers : null,
@@ -257,7 +287,7 @@ asyncFunctions[RESPONSE] = function (ctx) {
     return;
   }
   if (!r.ok) {
-    if (r.revokesLocalLicense) props(ctx)[PROPERTY.token] = null;
+    if (removesLicense(r)) props(ctx)[PROPERTY.token] = null;
     writeState(ctx, { pending: null, lastError: { code: r.code, message: r.message } });
   }
 };
@@ -280,7 +310,7 @@ asyncFunctions[USED] = function (ctx) {
     writeState(ctx, { pending: null, lastError: null, lastSuccessAt: new Date().toISOString(), uses: r.uses, maxUses: r.maxUses });
     return;
   }
-  if (r.revokesLocalLicense) props(ctx)[PROPERTY.token] = null;   // any other refusal keeps the license
+  if (removesLicense(r)) props(ctx)[PROPERTY.token] = null;   // any other refusal keeps the license
   writeState(ctx, { pending: null, lastError: { code: r.code, message: r.message } });
 };
 
@@ -293,6 +323,7 @@ module.exports = {
   refresh: refresh,
   deactivate: deactivate,
   consume: consume,
+  returnBorrow: returnBorrow,
   status: status,
   asyncFunctions: asyncFunctions,
 };
