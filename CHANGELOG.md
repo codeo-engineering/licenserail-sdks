@@ -4,6 +4,22 @@ One version per working day with changes. All packages share the version; only t
 others stay on their last published version. The day's last commit carries the tag `vX.Y.Z` (Go: `go/vX.Y.Z`, CLI: `cli/vX.Y.Z`
 when they are released).
 
+## 0.1.4 — 2026-12-01
+
+Published: none yet.
+
+License rules in every SDK (.NET, TypeScript, embedded, YouTrack, Python, Go, Rust, Java, C++, Swift, PHP):
+- Virtual machine and container detection as in the spec (whole-word hypervisor names, Linux hypervisor flag and container markers, WSL is not virtual; once per process, 5 s timeout, no console window; PHP off by default), sent as `virtualMachine`
+- `clientTime` with activate, refresh, checkout, heartbeat, trial and borrow
+- Keyless `startTrial` in the desktop SDKs (keyless only when the token says `trial: true`; keyed licenses of kind "trial" refresh and deactivate normally)
+- Offline: the token's `matching` (test-vectors/match-strategies.json) and `maxAppVersion` (test-vectors/versions.json, new status `AppVersionNotAllowed`); `expired`, grace, borrowed, uses and overage exposed
+- `borrow(hours)`, `returnBorrow()`, `consume(count)`; new error codes incl. `no_license`; YouTrack `consume(ctx, count)`
+- CI runs the C++ and PHP rule tests; the YouTrack build works on any path
+
+Breaking for code that relies on exhaustive status switches (new `AppVersionNotAllowed`), Rust `Options` struct literals (use
+`..Options::default()`), C++ `detect_virtual_machine()` / Swift `VirtualMachine.detect()` now return an optional, and the C++ ABI
+of prebuilt shared libraries (the C interface is unchanged apart from additions).
+
 ## 0.1.3 — 2026-11-30
 
 Published: none yet (the CLI change ships with the next CLI release).
