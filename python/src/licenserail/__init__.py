@@ -11,4 +11,4 @@ __all__ = [
     "REVOKING_CODES", "UseResult", "collect_fingerprint", "compare_versions", "detect_virtual_machine", "error_message", "evaluate",
     "fingerprint_matches", "hash_component", "is_version", "load_public_key", "start_detection", "verify_token", "verify_webhook",
 ]
-__version__ = "0.1.4"
+__version__ = "0.1.5"

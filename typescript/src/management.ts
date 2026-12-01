@@ -43,6 +43,15 @@ export class ManagementClient {
     leaseMinutes?: number; features?: string[]; metadata?: Record<string, unknown>; quantity?: number; licensee?: string; notes?: string
   }) => this.request('POST', '/licenses', body)
   getLicense = (id: string) => this.request('GET', `/licenses/${id}`)
+  /**
+   * Starts a trial for an email address you verified: one per person and product ("+tags", Gmail dots and case are the same
+   * person; throwaway mail services are refused unless allowDisposable). Returns the trial license; send its key to the user.
+   */
+  createEmailTrial = (body: { productId: string; email: string; name?: string; days?: number; maxActivations?: number; features?: string[]; allowDisposable?: boolean }) =>
+    this.request('POST', '/trials/email', body)
+  /** Whether an email address already had a trial of the product. */
+  checkEmailTrial = (productId: string, email: string) =>
+    this.request('GET', `/trials/email?productId=${encodeURIComponent(productId)}&email=${encodeURIComponent(email)}`)
   updateLicense = (id: string, patch: Record<string, unknown>) => this.request('PATCH', `/licenses/${id}`, patch)
   suspendLicense = (id: string) => this.request('POST', `/licenses/${id}/suspend`)
   resumeLicense = (id: string) => this.request('POST', `/licenses/${id}/resume`)

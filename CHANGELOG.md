@@ -4,6 +4,13 @@ One version per working day with changes. All packages share the version; only t
 others stay on their last published version. The day's last commit carries the tag `vX.Y.Z` (Go: `go/vX.Y.Z`, CLI: `cli/vX.Y.Z`
 when they are released).
 
+## 0.1.5 — 2026-12-01
+
+Published: none yet.
+
+- Management clients: start and check trials for verified emails (`CreateEmailTrialAsync` / `CheckEmailTrialAsync` in .NET,
+  `createEmailTrial` / `checkEmailTrial` in TypeScript, `create_email_trial` / `check_email_trial` in Python)
+
 ## 0.1.4 — 2026-12-01
 
 Published: none yet.

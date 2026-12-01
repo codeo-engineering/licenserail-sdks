@@ -43,6 +43,19 @@ public sealed class ManagementClient(string apiKey, Uri? baseUrl = null, string?
         RequestAsync(HttpMethod.Post, "/customers", new { name }, null, ct);
     public Task<JsonNode?> CreateLicensesAsync(object body, CancellationToken ct = default) => RequestAsync(HttpMethod.Post, "/licenses", body, null, ct);
     public Task<JsonNode?> GetLicenseAsync(string id, CancellationToken ct = default) => RequestAsync(HttpMethod.Get, $"/licenses/{id}", null, null, ct);
+
+    /// <summary>
+    /// Starts a trial for an email address you verified (one per person and product; "+tags", Gmail dots and case count as the same
+    /// person; throwaway mail services are refused unless allowed). Returns the trial license; send its key to the user. 409
+    /// trial_already_used when that person already had one.
+    /// </summary>
+    public Task<JsonNode?> CreateEmailTrialAsync(string productId, string email, string? name = null, int? days = null, bool allowDisposable = false,
+        CancellationToken ct = default) =>
+        RequestAsync(HttpMethod.Post, "/trials/email", new { productId, email, name, days, allowDisposable }, null, ct);
+
+    /// <summary>Whether an email address already had a trial of the product.</summary>
+    public Task<JsonNode?> CheckEmailTrialAsync(string productId, string email, CancellationToken ct = default) =>
+        RequestAsync(HttpMethod.Get, $"/trials/email?productId={Uri.EscapeDataString(productId)}&email={Uri.EscapeDataString(email)}", null, null, ct);
     public Task<JsonNode?> RevokeLicenseAsync(string id, string? approvalId = null, CancellationToken ct = default) =>
         RequestAsync(HttpMethod.Post, $"/licenses/{id}/revoke", null, approvalId is null ? null : new Dictionary<string, string> { ["Approval-Id"] = approvalId }, ct);
 

@@ -55,6 +55,16 @@ class ManagementClient:
     def get_license(self, license_id: str) -> dict:
         return self.request("GET", f"/licenses/{license_id}")
 
+    def create_email_trial(self, product_id: str, email: str, **fields) -> dict:
+        """Start a trial for an email address you verified: one per person and product ("+tags", Gmail dots and case are the
+        same person; throwaway mail services are refused unless allowDisposable=True). Returns the trial license."""
+        return self.request("POST", "/trials/email", {"productId": product_id, "email": email, **fields})
+
+    def check_email_trial(self, product_id: str, email: str) -> dict:
+        """Whether an email address already had a trial of the product."""
+        from urllib.parse import urlencode
+        return self.request("GET", "/trials/email?" + urlencode({"productId": product_id, "email": email}))
+
     def update_license(self, license_id: str, **patch) -> dict:
         return self.request("PATCH", f"/licenses/{license_id}", patch)
 
