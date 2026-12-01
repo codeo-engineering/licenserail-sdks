@@ -5,6 +5,7 @@ import { join } from 'node:path'
 import {
   decodeRunHistory,
   encodeRunHistory,
+  ERROR_CODES,
   evaluate,
   fingerprintMatches,
   importPublicKey,
@@ -15,6 +16,7 @@ import {
   type LicenseStatus,
 } from './core.js'
 import { collectFingerprint } from './fingerprint.js'
+import { isVirtualMachine as detectVirtualMachine } from './vm.js'
 
 export interface LicenseClientOptions {
   /** Base URL of the licensing service, e.g. https://api.licenserail.com */
@@ -25,8 +27,11 @@ export interface LicenseClientOptions {
   vendor: string
   /** The environment's public key (PEM); verifies license files offline. */
   publicKeyPem: string
+  /** The environment's signing key id (public, shown with the public key); needed only for startTrial(). */
+  keyId?: string
   /** Where the license file and run history live; default: a per-user folder. */
   storageDir?: string
+  /** The app's version: sent to the server and checked offline against the license's maxAppVersion. */
   appVersion?: string
   /** Refresh online on every check() (default false: only when the token says it is due). */
   refreshOnStartup?: boolean
@@ -39,10 +44,23 @@ export interface LicenseClientOptions {
   /** Overrides fetch (tests, proxies). */
   fetch?: typeof fetch
   machineName?: string
+  /** Overrides virtual machine detection: a fixed answer, or your own detector. */
+  virtualMachine?: boolean | (() => boolean)
+  /** Detect virtual machines and containers and send the result (default true). false: `virtualMachine` is not sent. */
+  detectVirtualMachine?: boolean
 }
 
 export interface ActivationResult {
   success: boolean
+  errorCode?: string
+  message: string
+}
+
+/** Result of consume(): the license's use counter after the use, or why it was refused. */
+export interface UseResult {
+  success: boolean
+  uses?: number
+  maxUses?: number
   errorCode?: string
   message: string
 }
@@ -56,6 +74,7 @@ export interface CheckResult {
 const notIdentified: ActivationResult = {
   success: false, errorCode: 'device_not_identified', message: "This device can't be identified, so a license can't be activated on it.",
 }
+const offline = (message = 'Could not connect to the license server.'): ActivationResult => ({ success: false, errorCode: ERROR_CODES.network, message })
 
 /** Read-only view of the current license. */
 export class License {
@@ -70,6 +89,25 @@ export class License {
   get features(): string[] { return this.payload.entitlements ?? [] }
   get metadata(): Record<string, unknown> { return this.payload.metadata ?? {} }
   hasFeature(code: string): boolean { return this.features.includes(code) }
+  /** A keyless trial (startTrial()). */
+  get isTrial() { return this.payload.trial === true || this.payload.kind === 'trial' }
+  /** Device matching applied offline: 'default', 'strict' or 'loose'. */
+  get matching(): string { return this.payload.matching ?? 'default' }
+  /** The newest app version this license may run; null = any. */
+  get maxAppVersion(): string | null { return this.payload.maxAppVersion ?? null }
+  /** The license has expired but keeps working (expiration strategy maintain or allow); show a renewal notice. */
+  get isExpired() { return this.payload.expired === true }
+  /** The license expired and works until graceUntil (grace period). */
+  get isInGrace() { return !!this.payload.graceUntil }
+  get graceUntil(): Date | null { return this.payload.graceUntil ? new Date(this.payload.graceUntil) : null }
+  /** Floating: the seat is borrowed for offline use until this time. */
+  get borrowedUntil(): Date | null { return this.payload.borrowedUntil ? new Date(this.payload.borrowedUntil) : null }
+  get isBorrowed() { return !!this.payload.borrowedUntil }
+  /** Use counting: the license's limit, and the uses when the token was issued. */
+  get maxUses(): number | null { return this.payload.maxUses ?? null }
+  get uses(): number | null { return this.payload.uses ?? null }
+  /** More devices are active than the license's seats (overdraft). */
+  get isOverage() { return this.payload.overage === true }
 }
 
 const messages: Record<LicenseStatus, string> = {
@@ -83,11 +121,15 @@ const messages: Record<LicenseStatus, string> = {
   ClockTampered: "The device's clock looks wrong. Correct it and connect to the internet.",
   Unverified: 'Connect to the internet to verify the license.',
   Suspended: 'The license has been suspended.',
+  AppVersionNotAllowed: 'This version of the app is newer than the license covers. Contact your software vendor to upgrade.',
 }
+
+type Reply = { ok: boolean; status: number; token?: string; json?: Record<string, unknown>; error?: { code: string; message: string } }
 
 /**
  * The licensing client for a vendor's app: offline verification on every start, online refresh when due, activation,
- * deactivation and floating leases. Never put an API key in client code; this class needs only the public key.
+ * deactivation, keyless trials, floating leases (with borrowing) and use counting. Never put an API key in client code; this
+ * class needs only the public key.
  */
 export class LicenseClient {
   private readonly options: Required<Pick<LicenseClientOptions, 'serverUrl' | 'vendor' | 'product' | 'timeoutMs'>> & LicenseClientOptions
@@ -108,11 +150,27 @@ export class LicenseClient {
   }
 
   private now(): Date { return this.options.now?.() ?? new Date() }
+  /** The device clock (UTC, ISO 8601) sent as `clientTime`; the server refuses requests whose clock is too far off. */
+  private clientTime(): string { return this.now().toISOString() }
   private fingerprint(): Fingerprint { return (this.fp ??= this.options.fingerprint?.() ?? collectFingerprint(this.options.vendor, this.options.product)) }
   /** Whether a license for this device would match it again; if not, activating would only use up a seat. */
   private identified(): boolean { return fingerprintMatches(this.fingerprint(), this.fingerprint()) }
   private get tokenPath() { return join(this.dir, 'license.lic') }
   private get historyPath() { return join(this.dir, 'license.seen') }
+
+  /** What requests carry as `virtualMachine`: null (not sent) when detection is off and no answer is set. */
+  private virtualMachineField(): boolean | null {
+    const o = this.options.virtualMachine
+    if (typeof o === 'boolean') return o
+    if (typeof o === 'function') return o()
+    return this.options.detectVirtualMachine === false ? null : detectVirtualMachine()
+  }
+
+  /**
+   * Whether the app runs in a virtual machine or container (best effort): the `virtualMachine` option if set, otherwise
+   * detected (false when detection is off). Sent with activations, floating checkouts and trials.
+   */
+  isVirtualMachine(): boolean { return this.virtualMachineField() === true }
 
   /** The current license after the last check, or null. */
   get license(): License | null {
@@ -127,7 +185,7 @@ export class LicenseClient {
     const payload = verifyToken(token, this.key)
     const lastSeen = decodeRunHistory(this.read(this.historyPath), this.options.vendor, this.options.product, this.fingerprint())
     const now = this.now()
-    const status = evaluate(payload, this.options.product, this.fingerprint(), now, lastSeen)
+    const status = evaluate(payload, this.options.product, this.fingerprint(), now, lastSeen, this.options.appVersion)
     if ((status === 'Valid' || status === 'Expired' || status === 'OfflineTooLong') && (!lastSeen || now > lastSeen))
       this.write(this.historyPath, encodeRunHistory(now, this.options.vendor, this.options.product, this.fingerprint()))
     if (payload?.test && !this.warnedTest) {
@@ -140,8 +198,9 @@ export class LicenseClient {
   /** Call on startup: evaluates offline and refreshes online when due or when only the server can clear the state. */
   async check(): Promise<CheckResult> {
     let result = this.evaluateLocal()
+    if (result.license?.payload.trial === true) return result   // trials are never refreshed; startTrial() asks again
     const due = result.valid && (this.options.refreshOnStartup || this.now() >= new Date(result.license!.payload.refreshAfter))
-    if (due || ['Expired', 'Suspended', 'OfflineTooLong', 'ClockTampered', 'Unverified'].includes(result.status)) {
+    if (due || ['Expired', 'Suspended', 'OfflineTooLong', 'ClockTampered', 'Unverified', 'AppVersionNotAllowed'].includes(result.status)) {
       try {
         await this.refresh(result.status === 'ClockTampered' ? ['clock_rollback'] : result.status === 'Unverified' ? ['history_missing'] : undefined)
       } catch {
@@ -152,17 +211,22 @@ export class LicenseClient {
     return result
   }
 
+  private activationBody(licenseKey: string, machineName?: string) {
+    return {
+      licenseKey: licenseKey.trim(), product: this.options.product, fingerprint: this.fingerprint(),
+      machineName: machineName ?? this.options.machineName ?? hostname(), appVersion: this.options.appVersion ?? null,
+      virtualMachine: this.virtualMachineField(), clientTime: this.clientTime(),
+    }
+  }
+
   /** Activates `licenseKey` on this device (or checks out a floating lease if the license is floating). */
   async activate(licenseKey: string, machineName?: string): Promise<ActivationResult> {
     if (!licenseKey?.trim()) return { success: false, errorCode: 'bad_request', message: 'Enter the license key.' }
     if (!this.identified()) return notIdentified
-    const body = {
-      licenseKey: licenseKey.trim(), product: this.options.product, fingerprint: this.fingerprint(),
-      machineName: machineName ?? this.options.machineName ?? hostname(), appVersion: this.options.appVersion ?? null,
-    }
+    const body = this.activationBody(licenseKey, machineName)
     let r = await this.post('/api/client/v2/activate', body).catch(() => null)
     if (r && !r.ok && r.error?.code === 'bad_request' && /floating/i.test(r.error.message)) r = await this.post('/api/client/v2/floating/checkout', body).catch(() => null)
-    if (!r) return { success: false, errorCode: 'network', message: 'Could not connect to the license server.' }
+    if (!r) return offline()
     if (!r.ok) return { success: false, errorCode: r.error?.code, message: r.error?.message ?? `Server error (${r.status}).` }
     if (!this.saveIfValid(r.token!)) return { success: false, errorCode: 'invalid_token', message: 'The server returned an invalid license.' }
     const result = this.evaluateLocal()
@@ -173,16 +237,72 @@ export class LicenseClient {
   /** Checks out a floating seat and keeps it alive with heartbeats until release(). */
   async checkout(licenseKey: string): Promise<ActivationResult> {
     if (!this.identified()) return notIdentified
-    const body = { licenseKey: licenseKey.trim(), product: this.options.product, fingerprint: this.fingerprint(), machineName: this.options.machineName ?? hostname(), appVersion: this.options.appVersion ?? null }
-    const r = await this.post('/api/client/v2/floating/checkout', body).catch(() => null)
-    if (!r) return { success: false, errorCode: 'network', message: 'Could not connect to the license server.' }
+    const r = await this.post('/api/client/v2/floating/checkout', this.activationBody(licenseKey)).catch(() => null)
+    if (!r) return offline()
     if (!r.ok) return { success: false, errorCode: r.error?.code, message: r.error?.message ?? `Server error (${r.status}).` }
     this.saveIfValid(r.token!)
     this.startHeartbeat()
     return { success: true, message: 'Floating license checked out.' }
   }
 
-  /** Releases a floating seat. */
+  /**
+   * Starts this device's keyless trial, or gets the running one back (the server keeps one trial per device and product). Needs
+   * the `keyId` option. The trial token is stored and checked like a license (kind "trial"); it is never refreshed.
+   */
+  async startTrial(): Promise<ActivationResult> {
+    if (!this.options.keyId) return { success: false, errorCode: 'bad_request', message: "Set keyId (the environment's signing key id) to start trials." }
+    if (!this.identified()) return { ...notIdentified, message: "This device can't be identified, so a trial can't start on it." }
+    const r = await this.post('/api/client/v2/trial', {
+      keyId: this.options.keyId, product: this.options.product, fingerprint: this.fingerprint(),
+      machineName: this.options.machineName ?? hostname(), appVersion: this.options.appVersion ?? null,
+      virtualMachine: this.virtualMachineField(), clientTime: this.clientTime(),
+    }).catch(() => null)
+    if (!r) return offline()
+    if (!r.ok) return { success: false, errorCode: r.error?.code, message: r.error?.message ?? `Server error (${r.status}).` }
+    if (!this.saveIfValid(r.token!)) return { success: false, errorCode: 'invalid_token', message: 'The server returned an invalid license.' }
+    const result = this.evaluateLocal()
+    return result.valid ? { success: true, message: 'The trial has started.' } : { success: false, errorCode: result.status, message: messages[result.status] }
+  }
+
+  /** Floating: keeps this device's seat for offline use for `hours` (up to the license's limit). Return it early with release(). */
+  async borrow(hours: number): Promise<ActivationResult> {
+    if (!Number.isInteger(hours) || hours < 1) return { success: false, errorCode: 'bad_request', message: 'Borrow for a whole number of hours (at least 1).' }
+    const token = this.read(this.tokenPath)
+    if (!token || verifyToken(token, this.key)?.floating !== true)
+      return { success: false, errorCode: ERROR_CODES.borrowNotAllowed, message: 'Only a checked-out floating license can be borrowed.' }
+    const r = await this.post('/api/client/v2/floating/borrow', {
+      token, fingerprint: this.fingerprint(), hours, appVersion: this.options.appVersion ?? null, clientTime: this.clientTime(),
+    }).catch(() => null)
+    if (!r) return offline('Borrowing a license needs an internet connection.')
+    if (!r.ok) {
+      if (r.error && (REVOKING_CODES.has(r.error.code) || r.error.code === 'lease_expired')) {
+        this.stopHeartbeat()
+        this.clear()
+        this.lastServerMessage = r.error.message
+      }
+      return { success: false, errorCode: r.error?.code, message: r.error?.message ?? `Server error (${r.status}).` }
+    }
+    if (!this.saveIfValid(r.token!)) return { success: false, errorCode: 'invalid_token', message: 'The server returned an invalid license.' }
+    const result = this.evaluateLocal()
+    return result.valid
+      ? { success: true, message: `The license is borrowed until ${result.license?.borrowedUntil?.toISOString() ?? '?'}.` }
+      : { success: false, errorCode: result.status, message: messages[result.status] }
+  }
+
+  /** Licenses with a use limit: consumes `count` uses on the server; refused with use_limit_reached when they are used up. */
+  async consume(count = 1): Promise<UseResult> {
+    if (!Number.isInteger(count) || count < 1) return { success: false, errorCode: 'bad_request', message: 'Consume a whole number of uses (at least 1).' }
+    const token = this.read(this.tokenPath)
+    if (!token) return { success: false, errorCode: 'invalid_token', message: 'There is no license on this device.' }
+    const r = await this.post('/api/client/v2/use', { token, fingerprint: this.fingerprint(), count }).catch(() => null)
+    if (!r) return { success: false, errorCode: ERROR_CODES.network, message: 'Could not connect to the license server.' }
+    if (!r.ok) return { success: false, errorCode: r.error?.code, message: r.error?.message ?? `Server error (${r.status}).` }
+    const uses = typeof r.json?.uses === 'number' ? r.json.uses : undefined
+    const maxUses = typeof r.json?.maxUses === 'number' ? r.json.maxUses : undefined
+    return { success: true, uses, maxUses, message: `${uses} of ${maxUses} uses.` }
+  }
+
+  /** Releases a floating seat (also returns a borrowed seat early). */
   async release(): Promise<ActivationResult> {
     this.stopHeartbeat()
     return this.deactivate()
@@ -193,9 +313,14 @@ export class LicenseClient {
     this.stopHeartbeat()
     const token = this.read(this.tokenPath)
     if (!token) return { success: true, message: 'There is no license on this device.' }
-    const floating = verifyToken(token, this.key)?.floating === true
+    const payload = verifyToken(token, this.key)
+    if (payload?.trial === true) {
+      this.clear()   // a trial has no seat to free
+      return { success: true, message: 'The license has been removed from this device.' }
+    }
+    const floating = payload?.floating === true
     const r = await this.post(floating ? '/api/client/v2/floating/release' : '/api/client/v2/deactivate', { token, fingerprint: this.fingerprint() }).catch(() => null)
-    if (!r) return { success: false, errorCode: 'network', message: 'Removing the license needs an internet connection.' }
+    if (!r) return offline('Removing the license needs an internet connection.')
     if (!r.ok && !(r.error && REVOKING_CODES.has(r.error.code)))
       return { success: false, errorCode: r.error?.code, message: r.error?.message ?? `Server error (${r.status}).` }
     this.clear()
@@ -204,20 +329,21 @@ export class LicenseClient {
       : { success: false, errorCode: 'wrong_machine', message: r.error!.message }
   }
 
-  /** Asks the server for a fresh token now (floating licenses: a heartbeat). */
+  /** Asks the server for a fresh token now (floating licenses: a heartbeat). Trials are never refreshed. */
   async refresh(anomalies?: string[]): Promise<void> {
     const token = this.read(this.tokenPath)
     if (!token) return
-    const floating = verifyToken(token, this.key)?.floating === true
+    const payload = verifyToken(token, this.key)
+    if (payload?.trial === true) return
+    const floating = payload?.floating === true
     const r = await this.post(floating ? '/api/client/v2/floating/heartbeat' : '/api/client/v2/refresh',
-      { token, fingerprint: this.fingerprint(), appVersion: this.options.appVersion ?? null, anomalies: anomalies ?? null })
+      { token, fingerprint: this.fingerprint(), appVersion: this.options.appVersion ?? null, anomalies: anomalies ?? null, clientTime: this.clientTime() })
     if (r.ok) this.saveIfValid(r.token!)
-    else if (r.error && REVOKING_CODES.has(r.error.code)) {
+    else if (r.error && (REVOKING_CODES.has(r.error.code) || r.error.code === 'lease_expired')) {
       this.clear()
       this.lastServerMessage = r.error.message
-    } else if (r.error?.code === 'lease_expired') {
-      this.clear()
-      this.lastServerMessage = r.error.message
+    } else if (r.error) {
+      this.lastServerMessage = r.error.message   // e.g. clock_offset or app_version_not_allowed: the license stays
     }
   }
 
@@ -240,7 +366,7 @@ export class LicenseClient {
     this.heartbeat = null
   }
 
-  private async post(path: string, body: unknown): Promise<{ ok: boolean; status: number; token?: string; error?: { code: string; message: string } }> {
+  private async post(path: string, body: unknown): Promise<Reply> {
     const controller = new AbortController()
     const timer = setTimeout(() => controller.abort(), this.options.timeoutMs)
     try {
@@ -249,7 +375,7 @@ export class LicenseClient {
       })
       const text = await res.text()
       const json = text ? JSON.parse(text) : {}
-      return res.ok ? { ok: true, status: res.status, token: json.token } : { ok: false, status: res.status, error: json.code ? json : undefined }
+      return res.ok ? { ok: true, status: res.status, token: json.token, json } : { ok: false, status: res.status, error: json.code ? json : undefined }
     } finally {
       clearTimeout(timer)
     }

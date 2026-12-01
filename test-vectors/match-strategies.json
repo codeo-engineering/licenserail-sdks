@@ -1,0 +1,252 @@
+{
+  "description": "registered.Matches(presented, strategy), the token's 'matching' field (absent = default). default: as match.json. strict: every part the registered fingerprint has (not 'none'/empty) must be equal, and it must have at least one. loose: any one part equal. os: when both sides have one they must be equal (case-insensitive). Host installations (os youtrack) always match exactly: same platform and machineId, whatever the strategy.",
+  "cases": [
+    {
+      "name": "strict: identical",
+      "strategy": "strict",
+      "registered": {
+        "machineId": "a",
+        "diskId": "b",
+        "hostName": "c",
+        "boardId": "d",
+        "os": "windows"
+      },
+      "presented": {
+        "machineId": "a",
+        "diskId": "b",
+        "hostName": "c",
+        "boardId": "d",
+        "os": "windows"
+      },
+      "matches": true
+    },
+    {
+      "name": "strict: one part changed",
+      "strategy": "strict",
+      "registered": {
+        "machineId": "a",
+        "diskId": "b",
+        "hostName": "c",
+        "boardId": "d",
+        "os": "windows"
+      },
+      "presented": {
+        "machineId": "a",
+        "diskId": "b",
+        "hostName": "x",
+        "boardId": "d",
+        "os": "windows"
+      },
+      "matches": false
+    },
+    {
+      "name": "strict: registered 'none' parts are not required",
+      "strategy": "strict",
+      "registered": {
+        "machineId": "a",
+        "diskId": "b",
+        "hostName": "c",
+        "boardId": "none",
+        "os": "windows"
+      },
+      "presented": {
+        "machineId": "a",
+        "diskId": "b",
+        "hostName": "c",
+        "boardId": "zzz",
+        "os": "windows"
+      },
+      "matches": true
+    },
+    {
+      "name": "strict: nothing registered never matches",
+      "strategy": "strict",
+      "registered": {
+        "machineId": "none",
+        "diskId": "none",
+        "hostName": "none",
+        "boardId": "none",
+        "os": "windows"
+      },
+      "presented": {
+        "machineId": "none",
+        "diskId": "none",
+        "hostName": "none",
+        "boardId": "none",
+        "os": "windows"
+      },
+      "matches": false
+    },
+    {
+      "name": "strict: other os",
+      "strategy": "strict",
+      "registered": {
+        "machineId": "a",
+        "diskId": "b",
+        "hostName": "c",
+        "boardId": "d",
+        "os": "windows"
+      },
+      "presented": {
+        "machineId": "a",
+        "diskId": "b",
+        "hostName": "c",
+        "boardId": "d",
+        "os": "linux"
+      },
+      "matches": false
+    },
+    {
+      "name": "loose: one part",
+      "strategy": "loose",
+      "registered": {
+        "machineId": "a",
+        "diskId": "b",
+        "hostName": "c",
+        "boardId": "d",
+        "os": "windows"
+      },
+      "presented": {
+        "machineId": "x",
+        "diskId": "y",
+        "hostName": "c",
+        "boardId": "z",
+        "os": "windows"
+      },
+      "matches": true
+    },
+    {
+      "name": "loose: nothing in common",
+      "strategy": "loose",
+      "registered": {
+        "machineId": "a",
+        "diskId": "b",
+        "hostName": "c",
+        "boardId": "d",
+        "os": "windows"
+      },
+      "presented": {
+        "machineId": "w",
+        "diskId": "x",
+        "hostName": "y",
+        "boardId": "z",
+        "os": "windows"
+      },
+      "matches": false
+    },
+    {
+      "name": "loose: 'none' never matches",
+      "strategy": "loose",
+      "registered": {
+        "machineId": "none",
+        "diskId": "b",
+        "hostName": "c",
+        "boardId": "d",
+        "os": "windows"
+      },
+      "presented": {
+        "machineId": "none",
+        "diskId": "x",
+        "hostName": "y",
+        "boardId": "z",
+        "os": "windows"
+      },
+      "matches": false
+    },
+    {
+      "name": "loose: other os",
+      "strategy": "loose",
+      "registered": {
+        "machineId": "a",
+        "diskId": "b",
+        "hostName": "c",
+        "boardId": "d",
+        "os": "windows"
+      },
+      "presented": {
+        "machineId": "a",
+        "diskId": "b",
+        "hostName": "c",
+        "boardId": "d",
+        "os": "macos"
+      },
+      "matches": false
+    },
+    {
+      "name": "default: board + one",
+      "strategy": "default",
+      "registered": {
+        "machineId": "a",
+        "diskId": "b",
+        "hostName": "c",
+        "boardId": "d",
+        "os": "windows"
+      },
+      "presented": {
+        "machineId": "x",
+        "diskId": "y",
+        "hostName": "c",
+        "boardId": "d",
+        "os": "windows"
+      },
+      "matches": true
+    },
+    {
+      "name": "default: board alone",
+      "strategy": "default",
+      "registered": {
+        "machineId": "a",
+        "diskId": "b",
+        "hostName": "c",
+        "boardId": "d",
+        "os": "windows"
+      },
+      "presented": {
+        "machineId": "x",
+        "diskId": "y",
+        "hostName": "z",
+        "boardId": "d",
+        "os": "windows"
+      },
+      "matches": false
+    },
+    {
+      "name": "host installation: exact even when loose",
+      "strategy": "loose",
+      "registered": {
+        "machineId": "i",
+        "diskId": "none",
+        "hostName": "none",
+        "boardId": "none",
+        "os": "youtrack"
+      },
+      "presented": {
+        "machineId": "i",
+        "diskId": "none",
+        "hostName": "none",
+        "boardId": "none",
+        "os": "YouTrack"
+      },
+      "matches": true
+    },
+    {
+      "name": "host installation: other id even when loose",
+      "strategy": "loose",
+      "registered": {
+        "machineId": "i",
+        "diskId": "none",
+        "hostName": "none",
+        "boardId": "none",
+        "os": "youtrack"
+      },
+      "presented": {
+        "machineId": "j",
+        "diskId": "none",
+        "hostName": "none",
+        "boardId": "none",
+        "os": "youtrack"
+      },
+      "matches": false
+    }
+  ]
+}

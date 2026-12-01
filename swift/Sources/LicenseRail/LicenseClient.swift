@@ -13,6 +13,15 @@ public struct ActivationResult {
     public let message: String
 }
 
+/// `consume(count:)`: the license's use counter after the use (nil when the server wasn't reached or refused).
+public struct UseResult {
+    public let success: Bool
+    public let uses: Int?
+    public let maxUses: Int?
+    public let errorCode: String?
+    public let message: String
+}
+
 public struct CheckResult {
     public let status: LicenseStatus
     public let license: LicensePayload?
@@ -21,6 +30,9 @@ public struct CheckResult {
 
 /// Licensing for macOS and iOS apps. Needs only the public key; never ship an API key.
 public final class LicenseClient {
+    /// POSTs a JSON body; returns the HTTP status and body. Throws when the server can't be reached.
+    public typealias Transport = (_ url: URL, _ body: Data) async throws -> (status: Int, body: Data)
+
     public struct Options {
         public var serverURL: URL
         /// Your organization ID from the dashboard (ten_...; part of every device identity).
@@ -31,11 +43,21 @@ public final class LicenseClient {
         public var storageDirectory: URL?
         public var refreshOnStartup = false
         public var fingerprint: Fingerprint?
+        /// The environment's signing key id (public; from the dashboard or `licenserail init`); needed by `startTrial()`.
+        public var keyId: String?
+        /// Sent as `virtualMachine` with activations, checkouts and trials instead of detecting it.
+        public var virtualMachine: Bool?
+        /// false: no detection and no `virtualMachine` field (the server treats it as not checked).
+        public var detectVirtualMachine = true
+        /// Replaces URLSession (tests, custom networking).
+        public var transport: Transport?
 
         public init(serverURL: URL, vendor: String, product: String, appVersion: String? = nil, publicKeyPEM: String, storageDirectory: URL? = nil,
-                    refreshOnStartup: Bool = false, fingerprint: Fingerprint? = nil) {
+                    refreshOnStartup: Bool = false, fingerprint: Fingerprint? = nil, keyId: String? = nil, virtualMachine: Bool? = nil,
+                    detectVirtualMachine: Bool = true, transport: Transport? = nil) {
             self.serverURL = serverURL; self.vendor = vendor; self.product = product; self.appVersion = appVersion; self.publicKeyPEM = publicKeyPEM
             self.storageDirectory = storageDirectory; self.refreshOnStartup = refreshOnStartup; self.fingerprint = fingerprint
+            self.keyId = keyId; self.virtualMachine = virtualMachine; self.detectVirtualMachine = detectVirtualMachine; self.transport = transport
         }
     }
 
@@ -44,6 +66,18 @@ public final class LicenseClient {
     private let dir: URL
     private lazy var fp: Fingerprint = options.fingerprint ?? LicenseClient.collectFingerprint(vendor: options.vendor, product: options.product)
     public private(set) var lastServerMessage: String?
+    /// The error code of the last refused refresh or heartbeat (e.g. clock_offset, app_version_not_allowed); nil after a success.
+    public private(set) var lastErrorCode: String?
+    /// Whether the app runs on a virtual machine (macOS) or in the simulator (iOS), detected once, as sent to the server. The options'
+    /// `virtualMachine` wins; nil when detection is turned off.
+    public private(set) lazy var virtualMachine: Bool? = options.virtualMachine ?? (options.detectVirtualMachine ? VirtualMachine.detect() : nil)
+
+    /// The device clock as the server checks it: UTC, ISO 8601, whole seconds.
+    static func clientTime(_ date: Date = Date()) -> String {
+        let f = ISO8601DateFormatter()
+        f.formatOptions = [.withInternetDateTime]
+        return f.string(from: date)
+    }
 
     public init(options: Options) throws {
         self.options = options
@@ -59,7 +93,7 @@ public final class LicenseClient {
         let p = Licensing.verify(token: token, key: key)
         let last = decodeHistory(read("license.seen"))
         let now = Date()
-        let s = Licensing.evaluate(p, product: options.product, machine: fp, now: now, lastSeen: last)
+        let s = Licensing.evaluate(p, product: options.product, machine: fp, now: now, lastSeen: last, appVersion: options.appVersion)
         if [.valid, .expired, .offlineTooLong].contains(s), last.map({ now > $0 }) ?? true { write("license.seen", encodeHistory(now)) }
         return CheckResult(status: s, license: p)
     }
@@ -68,7 +102,13 @@ public final class LicenseClient {
     public func check() async -> CheckResult {
         var r = evaluateLocal()
         let due = r.isValid && (options.refreshOnStartup || Date() >= r.license!.refreshAfter)
-        if due || [.expired, .suspended, .offlineTooLong, .clockTampered, .unverified].contains(r.status) {
+        if r.license?.isTrial == true {
+            // A trial is never refreshed: its token is valid until it ends. Only the run history needs the server: ask for the trial again.
+            if r.status == .unverified || r.status == .clockTampered {
+                _ = await startTrial()
+                r = evaluateLocal()
+            }
+        } else if due || [.expired, .suspended, .offlineTooLong, .clockTampered, .unverified, .appVersionNotAllowed].contains(r.status) {
             let anomalies: [String]? = r.status == .clockTampered ? ["clock_rollback"] : r.status == .unverified ? ["history_missing"] : nil
             try? await refresh(anomalies: anomalies)
             r = evaluateLocal()
@@ -87,6 +127,8 @@ public final class LicenseClient {
         var body: [String: Any] = ["licenseKey": k, "product": options.product, "fingerprint": fpJSON(),
                                    "machineName": machineName ?? ProcessInfo.processInfo.hostName]
         body["appVersion"] = options.appVersion
+        body["virtualMachine"] = virtualMachine
+        body["clientTime"] = LicenseClient.clientTime()
         do {
             var (ok, data) = try await post("/api/client/v2/activate", body)
             if !ok, data["code"] as? String == "bad_request", (data["message"] as? String ?? "").lowercased().contains("floating") {
@@ -106,7 +148,12 @@ public final class LicenseClient {
 
     public func deactivate() async -> ActivationResult {
         guard let token = read("license.lic") else { return ActivationResult(success: true, errorCode: nil, message: "There is no license on this device.") }
-        let floating = Licensing.verify(token: token, key: key)?.isFloating == true
+        let p = Licensing.verify(token: token, key: key)
+        if p?.isTrial == true {  // a trial has no seat to free
+            delete("license.lic")
+            return ActivationResult(success: true, errorCode: nil, message: "The license has been removed from this device.")
+        }
+        let floating = p?.isFloating == true
         do {
             let (ok, data) = try await post(floating ? "/api/client/v2/floating/release" : "/api/client/v2/deactivate", ["token": token, "fingerprint": fpJSON()])
             let code = data["code"] as? String
@@ -127,12 +174,82 @@ public final class LicenseClient {
         var body: [String: Any] = ["token": token, "fingerprint": fpJSON()]
         body["appVersion"] = options.appVersion
         body["anomalies"] = anomalies
+        body["clientTime"] = LicenseClient.clientTime()
         let (ok, data) = try await post(floating ? "/api/client/v2/floating/heartbeat" : "/api/client/v2/refresh", body)
         let code = data["code"] as? String ?? ""
+        lastErrorCode = ok ? nil : code
         if ok { _ = saveIfValid(data["token"] as? String ?? "") }
         else if Licensing.revokingCodes.contains(code) || code == "lease_expired" {
             delete("license.lic")
             lastServerMessage = data["message"] as? String
+        }
+    }
+
+    /// Starts (or gets back) this device's keyless trial (needs `keyId` in the options). The trial token is stored and checked like a
+    /// license (`isTrial`); it ends at `expiresAt` and is never refreshed.
+    public func startTrial() async -> ActivationResult {
+        guard let keyId = options.keyId, !keyId.trimmingCharacters(in: .whitespaces).isEmpty else {
+            return ActivationResult(success: false, errorCode: "bad_request", message: "Set keyId in the options to start a trial.")
+        }
+        guard fp.matches(fp) else {
+            return ActivationResult(success: false, errorCode: "device_not_identified", message: "This device can't be identified, so a trial can't start on it.")
+        }
+        var body: [String: Any] = ["keyId": keyId, "product": options.product, "fingerprint": fpJSON(), "machineName": ProcessInfo.processInfo.hostName,
+                                   "clientTime": LicenseClient.clientTime()]
+        body["appVersion"] = options.appVersion
+        body["virtualMachine"] = virtualMachine
+        do {
+            let (ok, data) = try await post("/api/client/v2/trial", body)
+            guard ok else { return ActivationResult(success: false, errorCode: data["code"] as? String, message: data["message"] as? String ?? "Server error.") }
+            guard saveIfValid(data["token"] as? String ?? "") else {
+                return ActivationResult(success: false, errorCode: "invalid_token", message: "The server returned an invalid license.")
+            }
+        } catch {
+            return ActivationResult(success: false, errorCode: "network", message: "Could not connect to the license server.")
+        }
+        let r = evaluateLocal()
+        return r.isValid ? ActivationResult(success: true, errorCode: nil, message: "The trial has started.")
+            : ActivationResult(success: false, errorCode: r.status.rawValue, message: r.status.rawValue)
+    }
+
+    /// Floating: keeps this device's seat for offline use for `hours` (up to the license's limit; `borrowedUntil` says until when).
+    /// `deactivate()` returns it early.
+    public func borrow(hours: Int) async -> ActivationResult {
+        guard let token = read("license.lic"), Licensing.verify(token: token, key: key)?.isFloating == true else {
+            return ActivationResult(success: false, errorCode: "borrow_not_allowed", message: "Only a floating license can be borrowed.")
+        }
+        var body: [String: Any] = ["token": token, "fingerprint": fpJSON(), "hours": hours, "clientTime": LicenseClient.clientTime()]
+        body["appVersion"] = options.appVersion
+        do {
+            let (ok, data) = try await post("/api/client/v2/floating/borrow", body)
+            guard ok else {
+                let code = data["code"] as? String ?? ""
+                if Licensing.revokingCodes.contains(code) || code == "lease_expired" { delete("license.lic") }
+                return ActivationResult(success: false, errorCode: code, message: data["message"] as? String ?? "Server error.")
+            }
+            guard saveIfValid(data["token"] as? String ?? "") else {
+                return ActivationResult(success: false, errorCode: "invalid_token", message: "The server returned an invalid license.")
+            }
+        } catch {
+            return ActivationResult(success: false, errorCode: "network", message: "Borrowing the license needs an internet connection.")
+        }
+        return ActivationResult(success: true, errorCode: nil, message: "The license is borrowed for offline use.")
+    }
+
+    /// Licenses with a use limit: counts `count` uses on the server; errorCode use_limit_reached once they're used up.
+    public func consume(count: Int = 1) async -> UseResult {
+        guard let token = read("license.lic") else {
+            return UseResult(success: false, uses: nil, maxUses: nil, errorCode: "no_license", message: "There is no license on this device.")
+        }
+        do {
+            let (ok, data) = try await post("/api/client/v2/use", ["token": token, "fingerprint": fpJSON(), "count": count])
+            guard ok else {
+                return UseResult(success: false, uses: nil, maxUses: nil, errorCode: data["code"] as? String, message: data["message"] as? String ?? "Server error.")
+            }
+            let uses = data["uses"] as? Int, max = data["maxUses"] as? Int
+            return UseResult(success: true, uses: uses, maxUses: max, errorCode: nil, message: "\(uses ?? 0) of \(max ?? 0) uses.")
+        } catch {
+            return UseResult(success: false, uses: nil, maxUses: nil, errorCode: "network", message: "Could not connect to the license server.")
         }
     }
 
@@ -143,13 +260,21 @@ public final class LicenseClient {
     }
 
     private func post(_ path: String, _ body: [String: Any]) async throws -> (Bool, [String: Any]) {
-        var req = URLRequest(url: options.serverURL.appendingPathComponent(path))
-        req.httpMethod = "POST"
-        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
-        req.httpBody = try JSONSerialization.data(withJSONObject: body)
-        req.timeoutInterval = 10
-        let (data, response) = try await URLSession.shared.data(for: req)
-        let status = (response as? HTTPURLResponse)?.statusCode ?? 0
+        let url = options.serverURL.appendingPathComponent(path)
+        let payload = try JSONSerialization.data(withJSONObject: body)
+        let result: (status: Int, body: Data)
+        if let transport = options.transport {
+            result = try await transport(url, payload)
+        } else {
+            var req = URLRequest(url: url)
+            req.httpMethod = "POST"
+            req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+            req.httpBody = payload
+            req.timeoutInterval = 10
+            let (d, response) = try await URLSession.shared.data(for: req)
+            result = ((response as? HTTPURLResponse)?.statusCode ?? 0, d)
+        }
+        let status = result.status, data = result.body
         let ok = (200..<300).contains(status)
         let json = data.isEmpty ? [:] : (try? JSONSerialization.jsonObject(with: data)) as? [String: Any]
         // Not our server (a captive portal, a proxy): the same as being offline.

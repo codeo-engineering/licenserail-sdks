@@ -40,6 +40,13 @@ final class VectorTests: XCTestCase {
         }
     }
 
+    func testMatchStrategies() throws {
+        for case let c as [String: Any] in try load("match-strategies.json")["cases"] as! [Any] {
+            XCTAssertEqual(fp(c["registered"] as! [String: Any]).matches(fp(c["presented"] as! [String: Any]), strategy: c["strategy"] as? String),
+                           c["matches"] as! Bool, c["name"] as! String)
+        }
+    }
+
     func testEvaluate() throws {
         let v = try load("evaluate.json")
         let key = try Licensing.publicKey(pem: v["publicKeyPem"] as! String)

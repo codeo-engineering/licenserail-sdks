@@ -42,6 +42,7 @@ const LABELS = {
   Unverified: 'Waiting for the first check',
   InvalidSignature: 'Invalid license data',
   WrongProduct: 'The license is for another app',
+  AppVersionNotAllowed: 'This app version is newer than the license covers',
 }
 
 function render(s) {
@@ -49,6 +50,12 @@ function render(s) {
   const label = s.valid && s.isTrial ? 'Trial' : (LABELS[s.status] ?? s.status)
   lines.push(`<p class="state ${s.valid ? 'ok' : 'bad'}">${label}${s.isTest ? ' (test)' : ''}</p>`)
   if (s.expiresAt) lines.push(`<p>${s.valid ? 'Valid until' : 'Ended'} ${new Date(s.expiresAt).toLocaleDateString()}</p>`)
+  if (s.valid && s.expired) lines.push('<p class="warn">The license has expired; this version keeps working. Renew it for updates.</p>')
+  if (s.valid && s.inGrace && s.graceUntil) lines.push(`<p class="warn">The license has expired; it keeps working until ${new Date(s.graceUntil).toLocaleDateString()}.</p>`)
+  if (s.status === 'AppVersionNotAllowed' && s.maxAppVersion) {
+    lines.push(`<p>The license covers versions up to ${escapeHtml(s.maxAppVersion)}; this is ${escapeHtml(s.appVersion ?? '?')}.</p>`)
+  }
+  if (s.maxUses !== null && s.maxUses !== undefined) lines.push(`<p>Uses: ${s.uses ?? 0} of ${s.maxUses}</p>`)
   if (s.maxHostUsers !== null) {
     lines.push(`<p${s.hostUsersOverLimit ? ' class="warn"' : ''}>Users: ${s.hostUsers ?? '?'} of ${s.maxHostUsers} allowed</p>`)
   }

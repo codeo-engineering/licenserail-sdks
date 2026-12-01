@@ -38,17 +38,22 @@ await client.refresh()                          // when the token asks for it; k
 await client.deactivate()                       // release this installation
 ```
 
-`summary` has `isTrial`, `expiresAt`, `entitlements`, `metadata`, `maxHostUsers`, `hostUserPolicy` and
-`hostUsersOverLimit`. Pass `hostUsers: () => count` when the license is priced per host user.
+`summary` has `isTrial`, `expiresAt`, `entitlements`, `metadata`, `maxHostUsers`, `hostUserPolicy`,
+`hostUsersOverLimit`, `expired` (expired, but its expiration strategy keeps it working), `inGrace` / `graceUntil`,
+`maxAppVersion`, `maxUses` / `uses`, `borrowedUntil`, `overage` and `matching`. Pass `hostUsers: () => count` when the license
+is priced per host user. `state()` checks `appVersion` against the license's `maxAppVersion` (status `AppVersionNotAllowed`)
+and applies the token's `matching` (installations always match exactly). Every request carries the device clock as
+`clientTime`; the server refuses requests when it is far off (`clock_offset`).
 
 ## Core functions (any host)
 
 | Function | Purpose |
 |---|---|
 | `verifyToken(token, pem)` / `verifyTokenAsync(token, pem)` | Signature check; returns the payload or null |
-| `evaluate(payload, product, fingerprint, now, lastSeen)` | Offline status, identical in every LicenseRail SDK |
+| `evaluate(payload, product, fingerprint, now, lastSeen, appVersion?)` | Offline status, identical in every LicenseRail SDK (token `matching`, `maxAppVersion`) |
+| `fingerprintMatches(registered, presented, strategy?)`, `compareVersions(a, b)` | Device matching (`default`, `strict`, `loose`) and the server's version order |
 | `summarize(payload, hostUsers?)`, `hasFeature(payload, code)` | What to show and which features to unlock |
-| `activateRequest`, `refreshRequest`, `deactivateRequest`, `trialRequest` | `{method, url, headers, body}` to send |
+| `activateRequest`, `refreshRequest`, `deactivateRequest`, `trialRequest` | `{method, url, headers, body}` to send; `clientTime` defaults to now (`null` leaves it out) |
 | `readResponse(status, body)` | Token, or an error with `revokesLocalLicense` / `retryLater` |
 | `refreshDueAt(payload)` | When to refresh (null for trials) |
 

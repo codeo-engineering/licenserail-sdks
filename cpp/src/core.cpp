@@ -8,6 +8,7 @@
 #include <cctype>
 #include <cstdio>
 #include <cstring>
+#include <utility>
 #include <nlohmann/json.hpp>
 
 namespace licenserail {
@@ -24,6 +25,7 @@ const char* to_string(Status s) {
         case Status::ClockTampered: return "ClockTampered";
         case Status::Unverified: return "Unverified";
         case Status::Suspended: return "Suspended";
+        case Status::AppVersionNotAllowed: return "AppVersionNotAllowed";
     }
     return "Unknown";
 }
@@ -41,11 +43,124 @@ static std::string lower(std::string s) {
     return s;
 }
 
-bool Fingerprint::matches(const Fingerprint& p) const {
+static bool is_host(const Fingerprint& f) { return lower(f.os) == "youtrack"; }
+
+bool Fingerprint::matches(const Fingerprint& p, const std::string& strategy) const {
+    // Installations have one id: same platform and exactly the same id, whatever the strategy.
+    if (is_host(*this) || is_host(p)) return lower(os) == lower(p.os) && same(machine_id, p.machine_id);
     if (!os.empty() && !p.os.empty() && lower(os) != lower(p.os)) return false;
+    if (strategy == "strict" || strategy == "loose") {
+        const std::pair<const std::string*, const std::string*> parts[] = {
+            {&machine_id, &p.machine_id}, {&disk_id, &p.disk_id}, {&host_name, &p.host_name}, {&board_id, &p.board_id}};
+        int have = 0, equal = 0;
+        for (const auto& [mine, theirs] : parts)
+            if (available(*mine)) { have++; if (same(*mine, *theirs)) equal++; }
+        return strategy == "strict" ? have > 0 && equal == have : equal > 0;
+    }
     int n = (same(machine_id, p.machine_id) ? 1 : 0) + (same(disk_id, p.disk_id) ? 1 : 0) + (same(host_name, p.host_name) ? 1 : 0);
     return available(board_id) ? same(board_id, p.board_id) && n >= 1 : n >= 2;
 }
+
+static std::vector<int> version_parts(const std::string& v) {
+    std::string t = v;
+    t.erase(0, t.find_first_not_of(" \t\r\n"));
+    t.erase(0, t.find_first_not_of("vV"));
+    size_t end = 0;
+    while (end < t.size() && (std::isdigit(static_cast<unsigned char>(t[end])) || t[end] == '.')) end++;
+    std::vector<int> parts;
+    std::string cur;
+    for (size_t i = 0; i <= end; i++) {
+        if (i == end || t[i] == '.') {
+            if (!cur.empty()) parts.push_back(cur.size() > 9 ? 0 : std::stoi(cur));
+            cur.clear();
+        } else {
+            cur += t[i];
+        }
+    }
+    return parts;
+}
+
+int compare_versions(const std::string& a, const std::string& b) {
+    auto x = version_parts(a), y = version_parts(b);
+    for (size_t i = 0; i < std::max(x.size(), y.size()); i++) {
+        int l = i < x.size() ? x[i] : 0, r = i < y.size() ? y[i] : 0;
+        if (l != r) return l < r ? -1 : 1;
+    }
+    return 0;
+}
+
+bool is_version(const std::string& v) {
+    auto first = v.find_first_not_of(" \t\r\n");
+    return !v.empty() && v.size() <= 50 && first != std::string::npos && std::isdigit(static_cast<unsigned char>(v[first])) && !version_parts(v).empty();
+}
+
+bool app_version_allowed(const std::string& max_version, const std::string& app_version) {
+    return !is_version(max_version) || !is_version(app_version) || compare_versions(app_version, max_version) <= 0;
+}
+
+static bool contains(const std::string& haystack, const char* needle) { return haystack.find(needle) != std::string::npos; }
+
+namespace vm {
+
+bool is_virtual_hardware(const std::string& manufacturer, const std::string& model) {
+    std::string m = lower(manufacturer), p = lower(model);
+    if (contains(m, "microsoft") && contains(p, "virtual machine")) return true;  // Hyper-V, Azure
+    std::string both = m + " " + p;
+    for (const char* v : {"vmware", "virtualbox", "innotek", "qemu", "kvm", "xen", "parallels", "bochs", "bhyve", "amazon ec2", "google compute engine",
+                          "openstack", "hvm domu"})
+        if (contains(both, v)) return true;
+    return false;
+}
+
+static std::vector<std::string> lines(const std::string& s) {
+    std::vector<std::string> out;
+    std::string cur;
+    for (char c : s) {
+        if (c == '\n') { out.push_back(cur); cur.clear(); }
+        else if (c != '\r') cur += c;
+    }
+    if (!cur.empty()) out.push_back(cur);
+    return out;
+}
+
+static std::string trim(std::string s) {
+    s.erase(0, s.find_first_not_of(" \t\r\n"));
+    s.erase(s.find_last_not_of(" \t\r\n") + 1);
+    return s;
+}
+
+bool from_windows(const std::string& output) {
+    auto l = lines(trim(output));
+    return !l.empty() && is_virtual_hardware(trim(l[0]), l.size() > 1 ? trim(l[1]) : "");
+}
+
+bool has_hypervisor_flag(const std::string& cpuinfo) {
+    for (const auto& line : lines(cpuinfo)) {
+        std::string l = lower(line);
+        auto colon = l.find(':');
+        if (l.rfind("flags", 0) == 0 && colon != std::string::npos && contains(" " + l.substr(colon + 1) + " ", " hypervisor ")) return true;
+    }
+    return false;
+}
+
+bool is_container(bool marker_file, const std::string& cgroup) {
+    if (marker_file) return true;
+    std::string c = lower(cgroup);
+    for (const char* v : {"docker", "kubepods", "containerd", "lxc", "libpod"})
+        if (contains(c, v)) return true;
+    return false;
+}
+
+bool from_linux(const std::string& sys_vendor, const std::string& product_name, const std::string& cpuinfo, bool marker_file, const std::string& cgroup) {
+    return is_virtual_hardware(sys_vendor, product_name) || has_hypervisor_flag(cpuinfo) || is_container(marker_file, cgroup);
+}
+
+bool from_sysctl(const std::string& output) {
+    std::string t = trim(output);
+    return !t.empty() && t.back() == '1' && (t.size() == 1 || !std::isdigit(static_cast<unsigned char>(t[t.size() - 2])));
+}
+
+}  // namespace vm
 
 bool Payload::has_feature(const std::string& code) const {
     return std::find(entitlements.begin(), entitlements.end(), code) != entitlements.end();
@@ -126,6 +241,26 @@ std::optional<int64_t> parse_time(const std::string& s) {
     return secs * 1000 + ms;
 }
 
+std::string format_time(int64_t ms) {
+    int64_t secs = ms >= 0 ? ms / 1000 : (ms - 999) / 1000;
+    int64_t days = secs >= 0 ? secs / 86400 : (secs - 86399) / 86400;
+    int64_t rem = secs - days * 86400;
+    // civil_from_days (Howard Hinnant)
+    int64_t z = days + 719468;
+    const int64_t era = (z >= 0 ? z : z - 146096) / 146097;
+    const unsigned doe = static_cast<unsigned>(z - era * 146097);
+    const unsigned yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
+    const unsigned doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    const unsigned mp = (5 * doy + 2) / 153;
+    const unsigned d = doy - (153 * mp + 2) / 5 + 1;
+    const unsigned m = mp < 10 ? mp + 3 : mp - 9;
+    const int64_t y = static_cast<int64_t>(yoe) + era * 400 + (m <= 2);
+    char buf[32];
+    std::snprintf(buf, sizeof buf, "%04d-%02u-%02uT%02d:%02d:%02dZ", static_cast<int>(y), m, d, static_cast<int>(rem / 3600),
+                  static_cast<int>(rem % 3600 / 60), static_cast<int>(rem % 60));
+    return buf;
+}
+
 std::optional<Payload> verify_token(const std::string& token, const std::string& pem) {
     std::string t = token;
     t.erase(0, t.find_first_not_of(" \t\r\n"));
@@ -150,10 +285,14 @@ std::optional<Payload> verify_token(const std::string& token, const std::string&
     mbedtls_pk_free(&pk);
     if (!ok) return std::nullopt;
 
-    auto j = nlohmann::json::parse(*body, nullptr, false);
-    if (j.is_discarded() || !j.is_object() || !j.contains("fingerprint")) return std::nullopt;
+    return parse_payload(*body);
+}
+
+std::optional<Payload> parse_payload(const std::string& body) {
+    auto j = nlohmann::json::parse(body, nullptr, false);
+    if (j.is_discarded() || !j.is_object() || !j.contains("fingerprint") || !j["fingerprint"].is_object()) return std::nullopt;
     Payload p;
-    p.json = *body;
+    p.json = body;
     auto str = [&](const nlohmann::json& o, const char* k) { return o.contains(k) && o[k].is_string() ? o[k].get<std::string>() : std::string(); };
     p.license_key = str(j, "licenseKey");
     p.product = str(j, "product");
@@ -170,6 +309,18 @@ std::optional<Payload> verify_token(const std::string& token, const std::string&
     p.floating = j.contains("floating") && j["floating"].is_boolean() && j["floating"].get<bool>();
     if (j.contains("entitlements") && j["entitlements"].is_array())
         for (const auto& e : j["entitlements"]) if (e.is_string()) p.entitlements.push_back(e.get<std::string>());
+    auto flag = [&](const char* k) { return j.contains(k) && j[k].is_boolean() && j[k].get<bool>(); };
+    auto time = [&](const char* k) { return j.contains(k) && j[k].is_string() ? parse_time(j[k].get<std::string>()) : std::nullopt; };
+    auto number = [&](const char* k) { return j.contains(k) && j[k].is_number_integer() ? std::optional<int>(j[k].get<int>()) : std::nullopt; };
+    p.matching = str(j, "matching");
+    p.max_app_version = str(j, "maxAppVersion");
+    p.expired = flag("expired");
+    p.overage = flag("overage");
+    p.trial = flag("trial");
+    p.grace_until_ms = time("graceUntil");
+    p.borrowed_until_ms = time("borrowedUntil");
+    p.max_uses = number("maxUses");
+    p.uses = number("uses");
     return p;
 }
 
@@ -208,11 +359,13 @@ std::string hash_component(const std::string& vendor, const std::string& product
     return sha256_hex(vendor + ":" + product + ":" + part + ":" + upper_utf8(t));
 }
 
-Status evaluate(const std::optional<Payload>& p, const std::string& product, const Fingerprint& machine, int64_t now, std::optional<int64_t> last_seen) {
+Status evaluate(const std::optional<Payload>& p, const std::string& product, const Fingerprint& machine, int64_t now, std::optional<int64_t> last_seen,
+                const std::string& app_version) {
     if (!p) return Status::InvalidSignature;
     if (lower(p->product) != lower(product)) return Status::WrongProduct;
-    if (!p->fingerprint.matches(machine)) return Status::WrongMachine;
+    if (!p->fingerprint.matches(machine, p->matching)) return Status::WrongMachine;
     if (p->suspended) return Status::Suspended;
+    if (!app_version_allowed(p->max_app_version, app_version)) return Status::AppVersionNotAllowed;
     if (!last_seen) return Status::Unverified;
     if (now + 86400000LL < p->issued_at_ms || now + 600000LL < *last_seen) return Status::ClockTampered;
     if (p->expires_at_ms && now >= *p->expires_at_ms) return Status::Expired;

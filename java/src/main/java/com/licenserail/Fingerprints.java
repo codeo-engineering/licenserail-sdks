@@ -58,7 +58,7 @@ public final class Fingerprints {
         try { String v = Files.readString(Path.of(path)).trim(); return v.isEmpty() ? null : v; } catch (IOException | SecurityException e) { return null; }
     }
 
-    private static String run(String... cmd) {
+    static String run(String... cmd) {
         try {
             Process p = new ProcessBuilder(cmd).redirectErrorStream(true).start();
             String out = new String(p.getInputStream().readAllBytes(), StandardCharsets.UTF_8);

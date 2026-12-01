@@ -10,6 +10,9 @@ export interface Fingerprint {
   os?: string | null
 }
 
+/** Device matching: 'default' (board id + one other, or 2 of 3), 'strict' (every registered part) or 'loose' (any one part). */
+export type MatchingStrategy = 'default' | 'strict' | 'loose'
+
 /** The signed license content (token payload). v2 fields are optional. */
 export interface LicensePayload {
   licenseId: string
@@ -30,6 +33,23 @@ export interface LicensePayload {
   metadata?: Record<string, unknown>
   floating?: boolean
   leaseExpiresAt?: string
+  /** Device matching applied offline: 'strict' or 'loose'; absent = default. */
+  matching?: MatchingStrategy | string
+  /** The newest app version this license may run; absent = any. */
+  maxAppVersion?: string
+  /** The license has expired but its strategy keeps it working (maintain or allow); expiresAt is then absent. */
+  expired?: boolean
+  /** The license expired and works until this time (grace); expiresAt is the same moment. */
+  graceUntil?: string
+  /** Floating: the seat is borrowed for offline use until this time. */
+  borrowedUntil?: string
+  /** Use counting: the license's limit, and the uses when the token was issued. */
+  maxUses?: number
+  uses?: number
+  /** More devices are active than the license's seats (overdraft). */
+  overage?: boolean
+  /** A keyless trial: valid until expiresAt, never refreshed. */
+  trial?: boolean
 }
 
 export type LicenseStatus =
@@ -43,6 +63,8 @@ export type LicenseStatus =
   | 'ClockTampered'
   | 'Unverified'
   | 'Suspended'
+  /** The app is newer than the license's maxAppVersion. */
+  | 'AppVersionNotAllowed'
 
 export const UNAVAILABLE = 'none'
 /** The clock going back slightly during NTP sync is normal. */
@@ -54,6 +76,53 @@ export const ISSUED_AT_TOLERANCE_MS = 24 * 60 * 60 * 1000
 export const REVOKING_CODES = new Set([
   'license_not_found', 'license_suspended', 'license_expired', 'activation_revoked', 'wrong_machine', 'invalid_token', 'license_revoked',
 ])
+
+/** The `code` values the client API returns (`ActivationResult.errorCode`, `UseResult.errorCode`). */
+export const ERROR_CODES = {
+  badRequest: 'bad_request',
+  network: 'network',
+  licenseNotFound: 'license_not_found',
+  wrongProduct: 'wrong_product',
+  licenseSuspended: 'license_suspended',
+  licenseExpired: 'license_expired',
+  licenseRevoked: 'license_revoked',
+  licenseInUse: 'license_in_use',
+  activationRevoked: 'activation_revoked',
+  wrongMachine: 'wrong_machine',
+  invalidToken: 'invalid_token',
+  seatLimitReached: 'seat_limit_reached',
+  leaseExpired: 'lease_expired',
+  tenantSuspended: 'tenant_suspended',
+  insufficientBalance: 'insufficient_balance',
+  rateLimited: 'rate_limited',
+  deviceNotIdentified: 'device_not_identified',
+  trialUnavailable: 'trial_unavailable',
+  trialEnded: 'trial_ended',
+  /** The vendor blocked the address the request came from. */
+  ipBlocked: 'ip_blocked',
+  /** This device used up the license's lifetime deactivations; only the vendor can free the seat. */
+  deactivationLimitReached: 'deactivation_limit_reached',
+  /** The vendor banned this device from the license. */
+  deviceBanned: 'device_banned',
+  /** Too many failed activations: new devices are locked until the vendor unlocks the license. */
+  licenseLocked: 'license_locked',
+  /** The device clock is too far from the server's. */
+  clockOffset: 'clock_offset',
+  /** The app version is older than the product's minimum or newer than the license's maximum. */
+  appVersionNotAllowed: 'app_version_not_allowed',
+  /** The license can't be used from this country or network. */
+  locationNotAllowed: 'location_not_allowed',
+  /** Borrowing is off for the license, or more hours were asked than it allows. */
+  borrowNotAllowed: 'borrow_not_allowed',
+  /** A seat was just released by another device and can't be taken yet. */
+  seatCoolingDown: 'seat_cooling_down',
+  /** All uses of the license are used up. */
+  useLimitReached: 'use_limit_reached',
+  /** The product doesn't allow new activations or trials on virtual machines. */
+  virtualMachineNotAllowed: 'virtual_machine_not_allowed',
+} as const
+
+export type ErrorCode = (typeof ERROR_CODES)[keyof typeof ERROR_CODES]
 
 function fromBase64Url(text: string): Buffer {
   if (!/^[A-Za-z0-9_-]*$/.test(text) || text.length % 4 === 1) throw new Error('invalid base64url')
@@ -94,12 +163,31 @@ export function hashComponent(vendor: string, product: string, part: 'machine' |
   return createHash('sha256').update(`${vendor}:${product}:${part}:${raw.trim().toUpperCase()}`, 'utf8').digest('hex')
 }
 
+/** Host platforms whose installations are licensed like devices (an app inside YouTrack, not a computer). */
+export const HOST_PLATFORMS: readonly string[] = ['youtrack']
+
 const available = (v: string | null | undefined): v is string => !!v && v !== UNAVAILABLE
 const same = (a: string | null | undefined, b: string | null | undefined) => available(a) && a === b
+const isHostInstallation = (f: Fingerprint) => !!f.os && HOST_PLATFORMS.includes(f.os.toLowerCase())
 
-/** Whether `presented` is the device `registered` was issued for (call on the registered fingerprint). */
-export function fingerprintMatches(registered: Fingerprint, presented: Fingerprint): boolean {
+/**
+ * Whether `presented` is the device `registered` was issued for (call on the registered fingerprint). `strategy` is the token's
+ * `matching` field: default (board id + one other part, or 2 of 3 without a board id), 'strict' (every part the registered device
+ * has) or 'loose' (any one part). When both sides name an operating system it must be the same; host installations always
+ * match exactly (same platform and id).
+ */
+export function fingerprintMatches(registered: Fingerprint, presented: Fingerprint, strategy?: MatchingStrategy | string | null): boolean {
+  if (isHostInstallation(registered) || isHostInstallation(presented))
+    return (registered.os ?? '').toLowerCase() === (presented.os ?? '').toLowerCase() && same(registered.machineId, presented.machineId)
   if (registered.os && presented.os && registered.os.toLowerCase() !== presented.os.toLowerCase()) return false
+  if (strategy === 'strict' || strategy === 'loose') {
+    const parts: [string, string][] = [
+      [registered.machineId, presented.machineId], [registered.diskId, presented.diskId],
+      [registered.hostName, presented.hostName], [registered.boardId, presented.boardId],
+    ]
+    const mine = parts.filter(([r]) => available(r))
+    return strategy === 'strict' ? mine.length > 0 && mine.every(([r, p]) => same(r, p)) : mine.some(([r, p]) => same(r, p))
+  }
   let matches = 0
   if (same(registered.machineId, presented.machineId)) matches++
   if (same(registered.diskId, presented.diskId)) matches++
@@ -107,12 +195,45 @@ export function fingerprintMatches(registered: Fingerprint, presented: Fingerpri
   return available(registered.boardId) ? same(registered.boardId, presented.boardId) && matches >= 1 : matches >= 2
 }
 
-/** Offline check, identical in every SDK (see the shared test vectors). */
-export function evaluate(payload: LicensePayload | null, product: string, machine: Fingerprint, now: Date, lastSeen: Date | null): LicenseStatus {
+function versionParts(v: string): number[] {
+  const core = /^[\d.]*/.exec(v.trim().replace(/^[vV]+/, ''))![0]
+  return core.split('.').filter((p) => p !== '').map((p) => (/^\d{1,9}$/.test(p) ? Number(p) : 0))
+}
+
+/** A dotted version the server compares (starts with a digit, at most 50 characters). */
+export function isVersion(v: string | null | undefined): v is string {
+  return typeof v === 'string' && v.length > 0 && v.length <= 50 && /^\d/.test(v.trim()) && versionParts(v).length > 0
+}
+
+/** "1.10.2" > "1.9"; missing parts are 0; anything after the numbers (-beta, +build) is ignored. Same as the server. */
+export function compareVersions(a: string, b: string): number {
+  const x = versionParts(a)
+  const y = versionParts(b)
+  for (let i = 0; i < Math.max(x.length, y.length); i++) {
+    const d = (x[i] ?? 0) - (y[i] ?? 0)
+    if (d !== 0) return d < 0 ? -1 : 1
+  }
+  return 0
+}
+
+/** Whether `appVersion` may run under a license limited to `maxAppVersion` (unknown or missing versions aren't refused). */
+export function appVersionAllowed(maxAppVersion: string | null | undefined, appVersion: string | null | undefined): boolean {
+  return !isVersion(maxAppVersion) || !isVersion(appVersion) || compareVersions(appVersion, maxAppVersion) <= 0
+}
+
+/**
+ * Offline check, identical in every SDK (see the shared test vectors). `appVersion` (optional) is checked against the token's
+ * `maxAppVersion`. Grace (`graceUntil`) and expired-but-kept licenses (`expired: true`) need nothing extra: the server sets
+ * `expiresAt` to the end of grace, or leaves it out.
+ */
+export function evaluate(
+  payload: LicensePayload | null, product: string, machine: Fingerprint, now: Date, lastSeen: Date | null, appVersion?: string | null,
+): LicenseStatus {
   if (!payload) return 'InvalidSignature'
   if (payload.product.toLowerCase() !== product.toLowerCase()) return 'WrongProduct'
-  if (!fingerprintMatches(payload.fingerprint, machine)) return 'WrongMachine'
+  if (!fingerprintMatches(payload.fingerprint, machine, payload.matching)) return 'WrongMachine'
   if (payload.suspended) return 'Suspended'
+  if (!appVersionAllowed(payload.maxAppVersion, appVersion)) return 'AppVersionNotAllowed'
   if (!lastSeen) return 'Unverified'
   const t = now.getTime()
   if (t + ISSUED_AT_TOLERANCE_MS < Date.parse(payload.issuedAt) || t + CLOCK_TOLERANCE_MS < lastSeen.getTime()) return 'ClockTampered'

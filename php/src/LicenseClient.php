@@ -19,6 +19,13 @@ final class CheckResult
     }
 }
 
+/** consume(): the license's use counter after the use (null when the server wasn't reached or refused). */
+final class UseResult
+{
+    public function __construct(public readonly bool $success, public readonly string $message, public readonly ?int $uses = null,
+        public readonly ?int $maxUses = null, public readonly ?string $errorCode = null) {}
+}
+
 final class License
 {
     public function __construct(public readonly array $payload) {}
@@ -29,6 +36,27 @@ final class License
     public function features(): array { return $this->payload['entitlements'] ?? []; }
     public function metadata(): array { return $this->payload['metadata'] ?? []; }
     public function hasFeature(string $code): bool { return in_array($code, $this->features(), true); }
+    public function expiresAt(): ?\DateTimeImmutable { return Licensing::time($this->payload['expiresAt'] ?? null); }
+    /** 'full' or 'trial'. */
+    public function kind(): string { return (string) ($this->payload['kind'] ?? ''); }
+    /** A keyless trial (startTrial): valid until expiresAt, never refreshed. */
+    public function isTrial(): bool { return ($this->payload['trial'] ?? false) === true || ($this->payload['kind'] ?? '') === 'trial'; }
+    /** Device matching applied offline: 'strict', 'loose' or null (default). */
+    public function matching(): ?string { return $this->payload['matching'] ?? null; }
+    /** The newest app version this license may run (null = any). */
+    public function maxAppVersion(): ?string { return $this->payload['maxAppVersion'] ?? null; }
+    /** The license has expired but keeps working (expiration strategy maintain or allow); expiresAt is then null. */
+    public function isExpired(): bool { return ($this->payload['expired'] ?? false) === true; }
+    /** The license expired and works until this time (grace period); null when not in grace. */
+    public function graceUntil(): ?\DateTimeImmutable { return Licensing::time($this->payload['graceUntil'] ?? null); }
+    public function isInGrace(): bool { return isset($this->payload['graceUntil']); }
+    /** Floating: the seat is borrowed for offline use until this time. */
+    public function borrowedUntil(): ?\DateTimeImmutable { return Licensing::time($this->payload['borrowedUntil'] ?? null); }
+    /** Use counting: the license's limit and the uses so far when the token was issued (null = not counted). */
+    public function maxUses(): ?int { return isset($this->payload['maxUses']) ? (int) $this->payload['maxUses'] : null; }
+    public function uses(): ?int { return isset($this->payload['uses']) ? (int) $this->payload['uses'] : null; }
+    /** More devices are active than the license's seats (overdraft). */
+    public function isOverage(): bool { return ($this->payload['overage'] ?? false) === true; }
 }
 
 /**
@@ -48,9 +76,23 @@ final class LicenseClient
     private bool $refreshOnStartup;
     private ?array $fingerprint;
     private int $timeout;
+    private ?string $keyId;
+    private ?bool $virtualMachine;
+    private bool $detectVirtualMachine;
+    private bool $virtualMachineChecked = false;
+    /** @var null|callable(string,string,int):?array{0:int,1:string} */
+    private $transport;
     public ?string $lastServerMessage = null;
+    /** The error code of the last refused refresh or heartbeat (e.g. clock_offset, app_version_not_allowed); null after a success. */
+    public ?string $lastErrorCode = null;
 
-    /** @param array{serverUrl:string,vendor:string,product:string,publicKeyPem:string,storageDir?:string,appVersion?:string,refreshOnStartup?:bool,fingerprint?:array,siteUrl?:string,timeout?:int} $options */
+    /**
+     * keyId: the environment's public signing key id (startTrial). virtualMachine: sent instead of detecting it. detectVirtualMachine:
+     * false sends no virtualMachine field. transport: fn(string $url, string $json, int $timeout): ?array [status, body], null when
+     * the server couldn't be reached (default: wp_remote_post or PHP streams).
+     *
+     * @param array{serverUrl:string,vendor:string,product:string,publicKeyPem:string,storageDir?:string,appVersion?:string,refreshOnStartup?:bool,fingerprint?:array,siteUrl?:string,timeout?:int,keyId?:string,virtualMachine?:bool,detectVirtualMachine?:bool,transport?:callable} $options
+     */
     public function __construct(array $options)
     {
         foreach (['serverUrl', 'vendor', 'product', 'publicKeyPem'] as $k) {
@@ -65,6 +107,10 @@ final class LicenseClient
         $this->appVersion = $options['appVersion'] ?? null;
         $this->refreshOnStartup = $options['refreshOnStartup'] ?? false;
         $this->timeout = $options['timeout'] ?? 10;
+        $this->keyId = $options['keyId'] ?? null;
+        $this->virtualMachine = $options['virtualMachine'] ?? null;
+        $this->detectVirtualMachine = $options['detectVirtualMachine'] ?? true;
+        $this->transport = $options['transport'] ?? null;
         $default = function_exists('wp_upload_dir') ? wp_upload_dir()['basedir'] . '/licenserail/' . $this->product : sys_get_temp_dir() . '/licenserail/' . $this->product;
         $this->dir = $options['storageDir'] ?? $default;
         $this->fingerprint = $options['fingerprint'] ?? $this->siteFingerprint($options['siteUrl'] ?? null);
@@ -92,6 +138,25 @@ final class LicenseClient
         ];
     }
 
+    /**
+     * Whether the site runs on a virtual machine or in a container (detected once, best effort), as sent with activations, floating
+     * checkouts and trials. The virtualMachine option wins; null when detection is turned off.
+     */
+    public function virtualMachine(): ?bool
+    {
+        if (!$this->virtualMachineChecked) {
+            $this->virtualMachine ??= $this->detectVirtualMachine ? VirtualMachine::detect() : null;
+            $this->virtualMachineChecked = true;
+        }
+        return $this->virtualMachine;
+    }
+
+    /** The server clock check: UTC, ISO 8601, whole seconds. */
+    private static function clientTime(): string
+    {
+        return gmdate('Y-m-d\TH:i:s\Z');
+    }
+
     public function license(): ?License
     {
         $p = Licensing::verifyToken($this->read('license.lic'), $this->publicKey);
@@ -107,7 +172,7 @@ final class LicenseClient
         $p = Licensing::verifyToken($token, $this->publicKey);
         $last = $this->decodeHistory($this->read('license.seen'));
         $now = new \DateTimeImmutable('now', new \DateTimeZone('UTC'));
-        $status = Licensing::evaluate($p, $this->product, $this->fingerprint, $now, $last);
+        $status = Licensing::evaluate($p, $this->product, $this->fingerprint, $now, $last, $this->appVersion);
         if (in_array($status, ['Valid', 'Expired', 'OfflineTooLong'], true) && ($last === null || $now > $last)) {
             $this->write('license.seen', $this->encodeHistory($now));
         }
@@ -119,7 +184,13 @@ final class LicenseClient
     {
         $r = $this->evaluateLocal();
         $due = $r->isValid() && ($this->refreshOnStartup || new \DateTimeImmutable() >= Licensing::time($r->license->payload['refreshAfter']));
-        if ($due || in_array($r->status, ['Expired', 'Suspended', 'OfflineTooLong', 'ClockTampered', 'Unverified'], true)) {
+        if ($r->license !== null && $r->license->isTrial()) {
+            // A trial is never refreshed: its token is valid until it ends. Only the run history needs the server: ask for the trial again.
+            if (in_array($r->status, ['Unverified', 'ClockTampered'], true)) {
+                $this->startTrial();
+                $r = $this->evaluateLocal();
+            }
+        } elseif ($due || in_array($r->status, ['Expired', 'Suspended', 'OfflineTooLong', 'ClockTampered', 'Unverified', 'AppVersionNotAllowed'], true)) {
             $anomalies = $r->status === 'ClockTampered' ? ['clock_rollback'] : ($r->status === 'Unverified' ? ['history_missing'] : null);
             $this->refresh($anomalies);
             $r = $this->evaluateLocal();
@@ -137,6 +208,10 @@ final class LicenseClient
         }
         $body = ['licenseKey' => trim($licenseKey), 'product' => $this->product, 'fingerprint' => $this->fingerprint,
             'machineName' => $machineName ?? (string) gethostname(), 'appVersion' => $this->appVersion];
+        if ($this->virtualMachine() !== null) {
+            $body['virtualMachine'] = $this->virtualMachine();
+        }
+        $body['clientTime'] = self::clientTime();
         [$ok, $data] = $this->post('/api/client/v2/activate', $body);
         if (!$ok && ($data['code'] ?? '') === 'bad_request' && stripos($data['message'] ?? '', 'floating') !== false) {
             [$ok, $data] = $this->post('/api/client/v2/floating/checkout', $body);
@@ -160,7 +235,12 @@ final class LicenseClient
         if ($token === null) {
             return new ActivationResult(true, 'There is no license on this site.');
         }
-        $floating = (Licensing::verifyToken($token, $this->publicKey)['floating'] ?? false) === true;
+        $p = Licensing::verifyToken($token, $this->publicKey);
+        if ($p !== null && (new License($p))->isTrial()) { // a trial has no seat to free
+            @unlink($this->dir . '/license.lic');
+            return new ActivationResult(true, 'The license has been removed from this site.');
+        }
+        $floating = ($p['floating'] ?? false) === true;
         [$ok, $data] = $this->post($floating ? '/api/client/v2/floating/release' : '/api/client/v2/deactivate', ['token' => $token, 'fingerprint' => $this->fingerprint]);
         if ($data === null && !$ok) {
             return new ActivationResult(false, 'Removing the license needs an internet connection.', 'network');
@@ -181,7 +261,9 @@ final class LicenseClient
         }
         $floating = (Licensing::verifyToken($token, $this->publicKey)['floating'] ?? false) === true;
         [$ok, $data] = $this->post($floating ? '/api/client/v2/floating/heartbeat' : '/api/client/v2/refresh',
-            ['token' => $token, 'fingerprint' => $this->fingerprint, 'appVersion' => $this->appVersion, 'anomalies' => $anomalies]);
+            ['token' => $token, 'fingerprint' => $this->fingerprint, 'appVersion' => $this->appVersion, 'anomalies' => $anomalies,
+                'clientTime' => self::clientTime()]);
+        $this->lastErrorCode = $ok ? null : ($data['code'] ?? null);
         if ($ok) {
             $this->saveIfValid($data['token'] ?? '');
         } elseif ($data !== null && (in_array($data['code'] ?? '', Licensing::REVOKING_CODES, true) || ($data['code'] ?? '') === 'lease_expired')) {
@@ -190,11 +272,91 @@ final class LicenseClient
         }
     }
 
+    /** Starts (or gets back) this site's keyless trial (needs the keyId option); stored and checked like a license, kind 'trial'. */
+    public function startTrial(): ActivationResult
+    {
+        if ($this->keyId === null || trim($this->keyId) === '') {
+            return new ActivationResult(false, 'Set the keyId option to start a trial.', ErrorCodes::BAD_REQUEST);
+        }
+        if (!Licensing::matches($this->fingerprint, $this->fingerprint)) {
+            return new ActivationResult(false, "This device can't be identified, so a trial can't start on it.", ErrorCodes::DEVICE_NOT_IDENTIFIED);
+        }
+        $body = ['keyId' => $this->keyId, 'product' => $this->product, 'fingerprint' => $this->fingerprint, 'machineName' => (string) gethostname(),
+            'appVersion' => $this->appVersion];
+        if ($this->virtualMachine() !== null) {
+            $body['virtualMachine'] = $this->virtualMachine();
+        }
+        $body['clientTime'] = self::clientTime();
+        [$ok, $data] = $this->post('/api/client/v2/trial', $body);
+        if ($data === null) {
+            return new ActivationResult(false, 'Could not connect to the license server.', ErrorCodes::NETWORK);
+        }
+        if (!$ok) {
+            return new ActivationResult(false, $data['message'] ?? 'Server error.', $data['code'] ?? null);
+        }
+        if (!$this->saveIfValid($data['token'] ?? '')) {
+            return new ActivationResult(false, 'The server returned an invalid license.', ErrorCodes::INVALID_TOKEN);
+        }
+        $r = $this->evaluateLocal();
+        return $r->isValid() ? new ActivationResult(true, 'The trial has started.') : new ActivationResult(false, $r->status, $r->status);
+    }
+
+    /** Floating: keeps this site's seat for offline use for $hours (License::borrowedUntil()); deactivate() returns it early. */
+    public function borrow(int $hours): ActivationResult
+    {
+        $token = $this->read('license.lic');
+        $p = Licensing::verifyToken($token, $this->publicKey);
+        if ($p === null || ($p['floating'] ?? false) !== true) {
+            return new ActivationResult(false, 'Only a floating license can be borrowed.', ErrorCodes::BORROW_NOT_ALLOWED);
+        }
+        [$ok, $data] = $this->post('/api/client/v2/floating/borrow', ['token' => $token, 'fingerprint' => $this->fingerprint, 'hours' => $hours,
+            'appVersion' => $this->appVersion, 'clientTime' => self::clientTime()]);
+        if ($data === null) {
+            return new ActivationResult(false, 'Borrowing the license needs an internet connection.', ErrorCodes::NETWORK);
+        }
+        if (!$ok) {
+            $code = $data['code'] ?? null;
+            if (in_array($code, Licensing::REVOKING_CODES, true) || $code === ErrorCodes::LEASE_EXPIRED) {
+                @unlink($this->dir . '/license.lic');
+            }
+            return new ActivationResult(false, $data['message'] ?? 'Server error.', $code);
+        }
+        if (!$this->saveIfValid($data['token'] ?? '')) {
+            return new ActivationResult(false, 'The server returned an invalid license.', ErrorCodes::INVALID_TOKEN);
+        }
+        return new ActivationResult(true, 'The license is borrowed for offline use.');
+    }
+
+    /** Licenses with a use limit: counts $count uses on the server; errorCode use_limit_reached once they're used up. */
+    public function consume(int $count = 1): UseResult
+    {
+        $token = $this->read('license.lic');
+        if ($token === null) {
+            return new UseResult(false, 'There is no license on this site.', null, null, 'no_license');
+        }
+        [$ok, $data] = $this->post('/api/client/v2/use', ['token' => $token, 'fingerprint' => $this->fingerprint, 'count' => $count]);
+        if ($data === null) {
+            return new UseResult(false, 'Could not connect to the license server.', null, null, ErrorCodes::NETWORK);
+        }
+        if (!$ok) {
+            return new UseResult(false, $data['message'] ?? 'Server error.', null, null, $data['code'] ?? null);
+        }
+        $uses = isset($data['uses']) ? (int) $data['uses'] : null;
+        $max = isset($data['maxUses']) ? (int) $data['maxUses'] : null;
+        return new UseResult(true, "$uses of $max uses.", $uses, $max);
+    }
+
     /** @return array{0:bool,1:?array} [ok, decoded body] — body null when the server couldn't be reached. */
     private function post(string $path, array $body): array
     {
         $json = json_encode($body, JSON_UNESCAPED_SLASHES);
-        if (function_exists('wp_remote_post')) {
+        if ($this->transport !== null) {
+            $r = ($this->transport)($this->server . $path, $json, $this->timeout);
+            if ($r === null) {
+                return [false, null];
+            }
+            [$status, $text] = $r;
+        } elseif (function_exists('wp_remote_post')) {
             $r = wp_remote_post($this->server . $path, ['headers' => ['Content-Type' => 'application/json'], 'body' => $json, 'timeout' => $this->timeout]);
             if (is_wp_error($r)) {
                 return [false, null];

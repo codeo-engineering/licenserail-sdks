@@ -31,6 +31,18 @@ function headers(fingerprint: Fingerprint): Record<string, string> {
   return h
 }
 
+/**
+ * The device clock sent as `clientTime` (UTC, ISO 8601); the server refuses requests whose clock is too far from its own.
+ * Undefined means now; null leaves it out.
+ */
+export type ClientTime = Date | string | null | undefined
+
+function clientTime(t: ClientTime): string | undefined {
+  if (t === null) return undefined
+  if (typeof t === 'string') return t
+  return (t || new Date()).toISOString()
+}
+
 function clean<T extends object>(o: T): T {
   const out = {} as T
   for (const k of Object.keys(o) as (keyof T)[]) if (o[k] !== undefined && o[k] !== null) out[k] = o[k]
@@ -51,6 +63,8 @@ export interface ActivateOptions extends Target {
   hostUsers?: number
   /** Floating license: check out a lease instead of activating. */
   floating?: boolean
+  /** Default: now. */
+  clientTime?: ClientTime
 }
 
 export function activateRequest(o: ActivateOptions): HttpRequestDescription {
@@ -63,7 +77,7 @@ export function activateRequest(o: ActivateOptions): HttpRequestDescription {
     headers: h,
     body: JSON.stringify(clean({
       product: o.product, fingerprint: o.fingerprint, licenseKey: inHeader ? undefined : o.licenseKey,
-      machineName: o.machineName, appVersion: o.appVersion, hostUsers: o.hostUsers,
+      machineName: o.machineName, appVersion: o.appVersion, hostUsers: o.hostUsers, clientTime: clientTime(o.clientTime),
     })),
   }
 }
@@ -74,6 +88,8 @@ export interface RefreshOptions extends Target {
   hostUsers?: number
   anomalies?: string[]
   floating?: boolean
+  /** Default: now. */
+  clientTime?: ClientTime
 }
 
 export function refreshRequest(o: RefreshOptions): HttpRequestDescription {
@@ -82,7 +98,7 @@ export function refreshRequest(o: RefreshOptions): HttpRequestDescription {
     url: url(o.apiUrl, o.floating ? '/floating/heartbeat' : '/refresh'),
     headers: headers(o.fingerprint),
     // appVersion is a required field of the refresh request (null allowed).
-    body: JSON.stringify({ ...clean({ token: o.token, fingerprint: o.fingerprint, anomalies: o.anomalies, hostUsers: o.hostUsers }), appVersion: o.appVersion ?? null }),
+    body: JSON.stringify({ ...clean({ token: o.token, fingerprint: o.fingerprint, anomalies: o.anomalies, hostUsers: o.hostUsers, clientTime: clientTime(o.clientTime) }), appVersion: o.appVersion ?? null }),
   }
 }
 
@@ -112,6 +128,8 @@ export interface TrialOptions extends Target {
   machineName?: string
   appVersion?: string
   hostUsers?: number
+  /** Default: now. */
+  clientTime?: ClientTime
 }
 
 export function trialRequest(o: TrialOptions): HttpRequestDescription {
@@ -121,7 +139,7 @@ export function trialRequest(o: TrialOptions): HttpRequestDescription {
     headers: headers(o.fingerprint),
     body: JSON.stringify(clean({
       keyId: o.keyId, product: o.product, fingerprint: o.fingerprint, machineName: o.machineName, appVersion: o.appVersion, hostUsers: o.hostUsers,
-      host: o.host,
+      host: o.host, clientTime: clientTime(o.clientTime),
     })),
   }
 }

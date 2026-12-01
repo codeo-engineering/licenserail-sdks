@@ -43,8 +43,11 @@ exports.httpHandler = {
 ```
 
 `check(ctx)` returns `{ valid, status, summary }`; `summary` has `isTrial`, `expiresAt`, `entitlements`, `metadata`,
-`maxHostUsers`, `hostUserPolicy` and `hostUsersOverLimit`. The License page and its endpoints are for administrators only
-and never return the key or the token.
+`maxHostUsers`, `hostUserPolicy`, `hostUsersOverLimit`, `expired` (expired but kept working), `inGrace` / `graceUntil`,
+`maxAppVersion`, `maxUses` / `uses`, `borrowedUntil`, `overage` and `matching`. `status` is `AppVersionNotAllowed` when
+`appVersion` in `licenserail-config.js` is newer than the license's `maxAppVersion`. Requests carry the instance's clock
+(`clientTime`); the server refuses them when it is far off (`clock_offset`). The License page and its endpoints are for
+administrators only and never return the key or the token.
 
 ## How it works
 

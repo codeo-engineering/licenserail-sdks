@@ -47,6 +47,18 @@ fn matching() {
 }
 
 #[test]
+fn matching_strategies() {
+    let cases = load("match-strategies.json");
+    let cases = cases["cases"].as_array().unwrap();
+    assert!(!cases.is_empty());
+    for c in cases {
+        let r: Fingerprint = serde_json::from_value(c["registered"].clone()).unwrap();
+        let p: Fingerprint = serde_json::from_value(c["presented"].clone()).unwrap();
+        assert_eq!(r.matches_with(&p, c["strategy"].as_str()), c["matches"].as_bool().unwrap(), "{}", c["name"]);
+    }
+}
+
+#[test]
 fn evaluation() {
     let v = load("evaluate.json");
     let key = parse_public_key(v["publicKeyPem"].as_str().unwrap()).unwrap();

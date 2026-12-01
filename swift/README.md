@@ -18,6 +18,18 @@ let canExport = client.license?.hasFeature("export") == true
   state (expired, suspended, offline too long, clock problems).
 - `activate(key)` on the license screen; floating licenses are checked out and kept alive automatically where the platform allows.
 - `deactivate()` frees the seat (needs internet).
+- `startTrial()` starts (or gets back) this device's keyless trial; set `keyId:` (the environment's public key id). The trial token is
+  stored and checked like a license: `license?.isTrial`, valid until `expiresAt`, never refreshed.
+- Floating: `borrow(hours:)` keeps the seat for offline use (`license?.borrowedUntil`); `deactivate()` returns it early.
+- Use counts: `consume(count:)` returns a `UseResult` (`uses`, `maxUses`); `use_limit_reached` once they're used up.
+- Offline the token's `matching` (strict/loose) and `maxAppVersion` are applied (a newer `appVersion` gives `.appVersionNotAllowed`).
+  `isExpired` (expired but kept working), `isInGrace`/`graceUntil`, `maxUses`/`uses` and `isOverage` tell the app what to show.
+- Virtual machines (macOS `kern.hv_vmm_present`; on iOS the simulator) are detected and sent as `virtualMachine` with activations,
+  checkouts and trials (`client.virtualMachine`); `virtualMachine: true|false` overrides it, `detectVirtualMachine: false` turns it off.
+  Every call sends the device clock as `clientTime`.
+- Server refusals come back as `errorCode` (`device_banned`, `license_locked`, `clock_offset`, `app_version_not_allowed`,
+  `location_not_allowed`, `seat_cooling_down`, `deactivation_limit_reached`, `virtual_machine_not_allowed`, `ip_blocked`...); they keep
+  the local license. `lastErrorCode` holds the last refused refresh. `transport:` replaces URLSession.
 - On `license_not_found`, `license_suspended`, `license_revoked`, `license_expired`, `activation_revoked`, `wrong_machine` and
   `invalid_token` the local license is removed; other errors (network, `402`) keep it.
 - Get the public key with `licenserail public-key --pem` or `licenserail init swift`.

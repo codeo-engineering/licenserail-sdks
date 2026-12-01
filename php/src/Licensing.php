@@ -75,12 +75,36 @@ final class Licensing
         return self::available($a) && $a === $b;
     }
 
-    public static function matches(array $registered, array $presented): bool
+    /** Platforms whose apps run inside a host (an installation, not a computer); they always match exactly. */
+    public const HOST_PLATFORMS = ['youtrack'];
+
+    /**
+     * Whether $presented is the device $registered was issued for. $strategy is the token's 'matching': null/'default' (board id +
+     * one other, or 2 of 3), 'strict' (every registered part equal) or 'loose' (any one part). See match-strategies.json.
+     */
+    public static function matches(array $registered, array $presented, ?string $strategy = null): bool
     {
         $ro = $registered['os'] ?? null;
         $po = $presented['os'] ?? null;
+        $isHost = static fn(?string $os): bool => $os !== null && in_array(strtolower($os), self::HOST_PLATFORMS, true);
+        if ($isHost($ro) || $isHost($po)) {
+            return $ro !== null && $po !== null && strcasecmp($ro, $po) === 0 && self::same($registered['machineId'] ?? null, $presented['machineId'] ?? null);
+        }
         if ($ro && $po && strcasecmp($ro, $po) !== 0) {
             return false;
+        }
+        if ($strategy === 'strict' || $strategy === 'loose') {
+            $have = 0;
+            $equal = 0;
+            foreach (['machineId', 'diskId', 'hostName', 'boardId'] as $k) {
+                if (self::available($registered[$k] ?? null)) {
+                    $have++;
+                    if (self::same($registered[$k], $presented[$k] ?? null)) {
+                        $equal++;
+                    }
+                }
+            }
+            return $strategy === 'strict' ? $have > 0 && $equal === $have : $equal > 0;
         }
         $n = 0;
         foreach (['machineId', 'diskId', 'hostName'] as $k) {
@@ -99,12 +123,52 @@ final class Licensing
         return $iso === null ? null : new \DateTimeImmutable(preg_replace('/(\.\d{6})\d+/', '$1', $iso));
     }
 
-    public static function evaluate(?array $payload, string $product, array $machine, \DateTimeImmutable $now, ?\DateTimeImmutable $lastSeen): string
+    /** "1.10.2" > "1.9"; missing parts are 0; a leading v and anything after the numbers (-beta, +build) are ignored. */
+    public static function compareVersions(string $a, string $b): int
+    {
+        $x = self::versionParts($a);
+        $y = self::versionParts($b);
+        for ($i = 0; $i < max(count($x), count($y)); $i++) {
+            $c = ($x[$i] ?? 0) <=> ($y[$i] ?? 0);
+            if ($c !== 0) {
+                return $c;
+            }
+        }
+        return 0;
+    }
+
+    /** A version the server compares: starts with a digit, at most 50 characters. */
+    public static function isVersion(?string $v): bool
+    {
+        return $v !== null && $v !== '' && strlen($v) <= 50 && ctype_digit(substr(trim($v), 0, 1)) && self::versionParts($v) !== [];
+    }
+
+    private static function versionParts(string $v): array
+    {
+        preg_match('/^[\d.]*/', ltrim(trim($v), 'vV'), $m);
+        return array_map('intval', array_values(array_filter(explode('.', $m[0]), static fn(string $p): bool => $p !== '')));
+    }
+
+    /** False when $appVersion is newer than the token's maxAppVersion (absent or not a version on either side: allowed). */
+    public static function appVersionAllowed(?array $payload, ?string $appVersion): bool
+    {
+        $max = $payload['maxAppVersion'] ?? null;
+        return !is_string($max) || !self::isVersion($max) || !self::isVersion($appVersion) || self::compareVersions($appVersion, $max) <= 0;
+    }
+
+    /**
+     * The offline check. The token's 'matching' is applied, and $appVersion (null = not checked) against its maxAppVersion
+     * ('AppVersionNotAllowed'). Tokens with 'expired' => true (maintain/allow) or 'graceUntil' stay 'Valid'.
+     */
+    public static function evaluate(?array $payload, string $product, array $machine, \DateTimeImmutable $now, ?\DateTimeImmutable $lastSeen,
+        ?string $appVersion = null): string
     {
         if ($payload === null) return 'InvalidSignature';
         if (strcasecmp((string) ($payload['product'] ?? ''), $product) !== 0) return 'WrongProduct';
-        if (!self::matches($payload['fingerprint'], $machine)) return 'WrongMachine';
+        $matching = $payload['matching'] ?? null;
+        if (!self::matches($payload['fingerprint'], $machine, is_string($matching) ? $matching : null)) return 'WrongMachine';
         if (!empty($payload['suspended'])) return 'Suspended';
+        if (!self::appVersionAllowed($payload, $appVersion)) return 'AppVersionNotAllowed';
         if ($lastSeen === null) return 'Unverified';
         if ($now->modify('+1 day') < self::time($payload['issuedAt']) || $now->modify('+10 minutes') < $lastSeen) return 'ClockTampered';
         $expires = self::time($payload['expiresAt'] ?? null);

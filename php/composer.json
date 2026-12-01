@@ -6,5 +6,5 @@
   "authors": [{ "name": "Codeo Solutions Limited" }],
   "require": { "php": ">=8.1", "ext-openssl": "*", "ext-json": "*" },
   "autoload": { "classmap": ["src/"] },
-  "scripts": { "test": "php tests/vectors.php" }
+  "scripts": { "test": ["php tests/vectors.php", "php tests/rules.php"] }
 }

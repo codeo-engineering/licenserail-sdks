@@ -47,7 +47,12 @@ const (
 	ClockTampered    Status = "ClockTampered"
 	Unverified       Status = "Unverified"
 	Suspended        Status = "Suspended"
+	// AppVersionNotAllowed: the app's version is newer than the token's maxAppVersion.
+	AppVersionNotAllowed Status = "AppVersionNotAllowed"
 )
+
+// HostPlatforms are platforms whose apps run inside a host (an installation, not a computer); they match exactly.
+var HostPlatforms = map[string]bool{"youtrack": true}
 
 // Fingerprint holds the hashed device components.
 type Fingerprint struct {
@@ -78,7 +83,32 @@ type Payload struct {
 	Metadata       map[string]interface{} `json:"metadata,omitempty"`
 	Floating       bool                   `json:"floating,omitempty"`
 	LeaseExpiresAt *time.Time             `json:"leaseExpiresAt,omitempty"`
+	// Trial is true for a keyless trial (never refreshed).
+	Trial bool `json:"trial,omitempty"`
+	// Matching is the device matching applied offline: "strict", "loose" or empty (default).
+	Matching string `json:"matching,omitempty"`
+	// MaxAppVersion is the newest app version the license may run; empty = any.
+	MaxAppVersion string `json:"maxAppVersion,omitempty"`
+	// Expired: the license expired but its strategy keeps it working (ExpiresAt is then nil).
+	Expired bool `json:"expired,omitempty"`
+	// GraceUntil: the license expired and works until this time (ExpiresAt is the same moment).
+	GraceUntil *time.Time `json:"graceUntil,omitempty"`
+	// BorrowedUntil: floating, the seat is borrowed for offline use until this time.
+	BorrowedUntil *time.Time `json:"borrowedUntil,omitempty"`
+	MaxUses       *int       `json:"maxUses,omitempty"`
+	Uses          *int       `json:"uses,omitempty"`
+	// Overage: more devices are active than the license's seats (overdraft).
+	Overage bool `json:"overage,omitempty"`
 }
+
+// IsTrial reports a keyless trial or a license of kind "trial".
+func (p *Payload) IsTrial() bool { return p.Trial || p.Kind == "trial" }
+
+// InGrace reports that the license expired and works until GraceUntil.
+func (p *Payload) InGrace() bool { return p.GraceUntil != nil }
+
+// IsBorrowed reports a borrowed floating seat.
+func (p *Payload) IsBorrowed() bool { return p.BorrowedUntil != nil }
 
 // HasFeature reports whether the license enables the feature code.
 func (p *Payload) HasFeature(code string) bool {
@@ -150,8 +180,40 @@ func HashComponent(vendor, product, part, raw string) string {
 func available(v string) bool { return v != "" && v != Unavailable }
 func same(a, b string) bool    { return available(a) && a == b }
 
+func (f Fingerprint) isHost() bool { return f.OS != "" && HostPlatforms[strings.ToLower(f.OS)] }
+
 // Matches reports whether presented is the device registered was issued for (call on the registered fingerprint).
 func (registered Fingerprint) Matches(presented Fingerprint) bool {
+	return registered.MatchesWith(presented, "")
+}
+
+// MatchesWith applies a matching strategy (the token's "matching"): "" or "default" (board id + one other, or 2 of 3 without
+// a board id), "strict" (every part the registered fingerprint has) or "loose" (any one part). Host installations match exactly.
+func (registered Fingerprint) MatchesWith(presented Fingerprint, strategy string) bool {
+	host := registered.isHost() || presented.isHost()
+	if (strategy == "strict" || strategy == "loose") && !host {
+		if registered.OS != "" && presented.OS != "" && !strings.EqualFold(registered.OS, presented.OS) {
+			return false
+		}
+		pairs := [][2]string{{registered.MachineID, presented.MachineID}, {registered.DiskID, presented.DiskID},
+			{registered.HostName, presented.HostName}, {registered.BoardID, presented.BoardID}}
+		count, equal := 0, 0
+		for _, p := range pairs {
+			if available(p[0]) {
+				count++
+				if same(p[0], p[1]) {
+					equal++
+				}
+			}
+		}
+		if strategy == "strict" {
+			return count > 0 && equal == count
+		}
+		return equal > 0
+	}
+	if host {
+		return strings.EqualFold(registered.OS, presented.OS) && same(registered.MachineID, presented.MachineID)
+	}
 	if registered.OS != "" && presented.OS != "" && !strings.EqualFold(registered.OS, presented.OS) {
 		return false
 	}
@@ -171,17 +233,72 @@ func (registered Fingerprint) Matches(presented Fingerprint) bool {
 	return n >= 2
 }
 
+func versionParts(v string) []int {
+	v = strings.TrimLeft(strings.TrimSpace(v), "vV")
+	end := 0
+	for end < len(v) && (v[end] == '.' || (v[end] >= '0' && v[end] <= '9')) {
+		end++
+	}
+	var parts []int
+	for _, s := range strings.Split(v[:end], ".") {
+		if s == "" {
+			continue
+		}
+		n, err := strconv.ParseInt(s, 10, 32)
+		if err != nil {
+			n = 0
+		}
+		parts = append(parts, int(n))
+	}
+	return parts
+}
+
+// IsVersion reports a dotted numeric version ("1.10.2", "2.0-beta") as the server accepts it.
+func IsVersion(v string) bool {
+	t := strings.TrimSpace(v)
+	return len(v) > 0 && len(v) <= 50 && t != "" && t[0] >= '0' && t[0] <= '9' && len(versionParts(v)) > 0
+}
+
+// CompareVersions returns -1, 0 or 1: "1.10.2" > "1.9"; missing parts are 0; anything after the numbers (-beta) is ignored.
+func CompareVersions(a, b string) int {
+	x, y := versionParts(a), versionParts(b)
+	for i := 0; i < len(x) || i < len(y); i++ {
+		p, q := 0, 0
+		if i < len(x) {
+			p = x[i]
+		}
+		if i < len(y) {
+			q = y[i]
+		}
+		if p != q {
+			if p < q {
+				return -1
+			}
+			return 1
+		}
+	}
+	return 0
+}
+
 // Evaluate is the offline check (identical in every SDK). lastSeen nil means the run history is missing.
 func Evaluate(p *Payload, product string, machine Fingerprint, now time.Time, lastSeen *time.Time) Status {
+	return EvaluateApp(p, product, machine, now, lastSeen, "")
+}
+
+// EvaluateApp is Evaluate that also compares appVersion with the token's maxAppVersion (empty appVersion: not checked).
+// The token's matching picks the device rule; expired: true (no expiresAt) and graceUntil stay Valid.
+func EvaluateApp(p *Payload, product string, machine Fingerprint, now time.Time, lastSeen *time.Time, appVersion string) Status {
 	switch {
 	case p == nil:
 		return InvalidSignature
 	case !strings.EqualFold(p.Product, product):
 		return WrongProduct
-	case !p.Fingerprint.Matches(machine):
+	case !p.Fingerprint.MatchesWith(machine, p.Matching):
 		return WrongMachine
 	case p.Suspended:
 		return Suspended
+	case IsVersion(appVersion) && IsVersion(p.MaxAppVersion) && CompareVersions(appVersion, p.MaxAppVersion) > 0:
+		return AppVersionNotAllowed
 	case lastSeen == nil:
 		return Unverified
 	case now.Add(issuedAtTolerance).Before(p.IssuedAt) || now.Add(clockTolerance).Before(*lastSeen):

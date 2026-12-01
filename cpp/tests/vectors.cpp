@@ -40,6 +40,9 @@ int main(int argc, char** argv) {
     }
     for (const auto& c : load(dir, "match.json")["cases"])
         check(fp(c["registered"]).matches(fp(c["presented"])) == c["matches"].get<bool>(), "match " + c["name"].get<std::string>());
+    for (const auto& c : load(dir, "match-strategies.json")["cases"])
+        check(fp(c["registered"]).matches(fp(c["presented"]), c["strategy"].get<std::string>()) == c["matches"].get<bool>(),
+              "match-strategies " + c["name"].get<std::string>());
 
     json ev = load(dir, "evaluate.json");
     for (const auto& c : ev["cases"]) {

@@ -19,8 +19,23 @@ $canExport = $client->license()?->hasFeature('export');
   state (expired, suspended, offline too long, clock problems).
 - `activate(key)` on the license screen; floating licenses are checked out and kept alive automatically where the platform allows.
 - `deactivate()` frees the seat (needs internet).
+- `startTrial()` starts (or gets back) this site's keyless trial; pass `'keyId'` (the environment's public key id). The trial token is
+  stored and checked like a license: `license()->isTrial()`, valid until `expiresAt`, never refreshed.
+- Floating: `borrow($hours)` keeps the seat for offline use (`license()->borrowedUntil()`); `deactivate()` returns it early.
+- Use counts: `consume($count)` returns a `UseResult` (`uses`, `maxUses`); `use_limit_reached` once they're used up.
+- Offline the token's `matching` (strict/loose) and `maxAppVersion` are applied (a newer `appVersion` gives `AppVersionNotAllowed`).
+  `license()->isExpired()` (expired but kept working), `isInGrace()`/`graceUntil()`, `maxUses()`/`uses()` and `isOverage()` tell the
+  plugin what to show.
+- On Linux the server is checked for a virtual machine or container (DMI, cpuinfo, container markers; best effort) and
+  `virtualMachine` is sent with activations, checkouts and trials (`$client->virtualMachine()`). `'virtualMachine' => true|false`
+  overrides it, `'detectVirtualMachine' => false` turns it off. Every call sends the server's clock as `clientTime`.
+- Server refusals come back as `errorCode` (constants in `ErrorCodes`, e.g. `device_banned`, `license_locked`, `clock_offset`,
+  `app_version_not_allowed`, `location_not_allowed`, `seat_cooling_down`, `deactivation_limit_reached`, `virtual_machine_not_allowed`,
+  `ip_blocked`); they keep the local license. `$client->lastErrorCode` holds the last refused refresh.
+- `'transport' => fn(string $url, string $json, int $timeout): ?array` replaces the HTTP call (`[status, body]`, null = offline).
 - On `license_not_found`, `license_suspended`, `license_revoked`, `license_expired`, `activation_revoked`, `wrong_machine` and
   `invalid_token` the local license is removed; other errors (network, `402`) keep it.
 - Get the public key with `licenserail public-key --pem` or `licenserail init php`.
 
-Developed in [licenserail-sdks](https://github.com/codeo-engineering/licenserail-sdks) (`php/`); this code is copied from there on every release, send changes there.
+Developed in [licenserail-sdks](https://github.com/codeo-engineering/licenserail-sdks) (`php/`); this code is copied from there on every release, send changes there. Tests: `composer test`
+(shared vectors in `../test-vectors`, plus `tests/rules.php`).

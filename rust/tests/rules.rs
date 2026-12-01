@@ -1,0 +1,353 @@
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use base64::Engine;
+use chrono::{DateTime, Duration, SecondsFormat, Utc};
+use licenserail::virtualization::{cgroup_is_container, cpuinfo_has_hypervisor, is_vm_vendor, parse_windows_system, sysctl_is_vm};
+use licenserail::{compare_versions, evaluate, evaluate_app, is_version, Fingerprint, LicenseClient, Options, Payload, Status, ERROR_MESSAGES};
+use p256::ecdsa::signature::Signer;
+use p256::ecdsa::{Signature, SigningKey};
+use serde_json::{json, Value};
+use std::cmp::Ordering;
+use std::collections::HashMap;
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::TcpListener;
+use std::sync::{Arc, Mutex};
+
+// A fixed P-256 test key pair (test only).
+const PRIVATE_KEY: &str = "1d3f5a7b9c2e4f6a8b0c1d2e3f405162738495a6b7c8d9e0f1a2b3c4d5e6f708";
+const PUBLIC_KEY: &str = "-----BEGIN PUBLIC KEY-----
+MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEVInx6mJYsTolYTr6UtiPd6XuJ02w
+u19uq9BZMMxOsT6SWjvwcvOEVDFBQoxd4r3OWgW92LmEIV2td/gauOpJMw==
+-----END PUBLIC KEY-----
+";
+
+fn fp() -> Fingerprint {
+    Fingerprint { machine_id: "m".into(), disk_id: "d".into(), host_name: "h".into(), board_id: "b".into(), os: Some("windows".into()) }
+}
+
+fn ts(t: DateTime<Utc>) -> String {
+    t.to_rfc3339_opts(SecondsFormat::Secs, true)
+}
+
+/// A payload as JSON; `extra` overrides or adds fields.
+fn payload_json(now: DateTime<Utc>, extra: Value) -> Value {
+    let mut p = json!({
+        "licenseId": "l", "activationId": "a", "licenseKey": "K", "product": "app", "customer": "C", "kind": "full",
+        "issuedAt": ts(now - Duration::days(1)), "refreshAfter": ts(now + Duration::days(9)), "offlineUntil": ts(now + Duration::days(19)),
+        "fingerprint": fp(), "suspended": false
+    });
+    for (k, v) in extra.as_object().unwrap() {
+        p[k] = v.clone();
+    }
+    p
+}
+
+fn payload(now: DateTime<Utc>, extra: Value) -> Payload {
+    serde_json::from_value(payload_json(now, extra)).unwrap()
+}
+
+fn sign(p: &Value) -> String {
+    let key = SigningKey::from_slice(&hex::decode(PRIVATE_KEY).unwrap()).unwrap();
+    let body = URL_SAFE_NO_PAD.encode(serde_json::to_vec(p).unwrap());
+    let sig: Signature = key.sign(body.as_bytes());
+    format!("{body}.{}", URL_SAFE_NO_PAD.encode(sig.to_bytes()))
+}
+
+#[test]
+fn detection_parsing() {
+    for (maker, model) in [
+        ("VMware, Inc.", "VMware Virtual Platform"),
+        ("innotek GmbH", "VirtualBox"),
+        ("QEMU", "Standard PC (Q35 + ICH9, 2009)"),
+        ("Red Hat", "KVM"),
+        ("Xen", "HVM domU"),
+        ("Parallels Software International Inc.", "Parallels Virtual Platform"),
+        ("Microsoft Corporation", "Virtual Machine"),
+        ("Amazon EC2", "t3.micro"),
+        ("Google", "Google Compute Engine"),
+    ] {
+        assert!(is_vm_vendor(maker, model), "{maker} {model}");
+    }
+    for (maker, model) in [("Dell Inc.", "XPS 15 9530"), ("Microsoft Corporation", "Surface Laptop 5"), ("LENOVO", "20XW"), ("", "")] {
+        assert!(!is_vm_vendor(maker, model), "{maker} {model}");
+    }
+    assert_eq!(parse_windows_system("\r\nMicrosoft Corporation|Virtual Machine\r\n"), ("Microsoft Corporation".to_string(), "Virtual Machine".to_string()));
+    assert!(cpuinfo_has_hypervisor("processor\t: 0\nflags\t\t: fpu vme hypervisor lahf_lm\n"));
+    assert!(!cpuinfo_has_hypervisor("flags\t: fpu vme\nmodel name\t: hypervisor-free\n"));
+    assert!(cgroup_is_container("12:pids:/docker/3f2a\n"));
+    assert!(cgroup_is_container("0::/kubepods/pod1"));
+    assert!(!cgroup_is_container("0::/init.scope\n"));
+    assert!(sysctl_is_vm("1\n"));
+    assert!(!sysctl_is_vm("0\n"));
+    assert!(!sysctl_is_vm(""));
+}
+
+#[test]
+fn versions() {
+    assert_eq!(compare_versions("1.10.2", "1.9"), Ordering::Greater);
+    assert_eq!(compare_versions("2.0", "2.0.0"), Ordering::Equal);
+    assert_eq!(compare_versions("2.0-beta", "2.0"), Ordering::Equal);
+    assert_eq!(compare_versions("1.2", "1.2.1"), Ordering::Less);
+    assert!(is_version("1.0"));
+    assert!(!is_version("beta"));
+    assert!(!is_version(""));
+}
+
+#[test]
+fn evaluate_rules() {
+    let now = Utc::now();
+    let p = payload(now, json!({ "maxAppVersion": "2.3" }));
+    assert_eq!(evaluate_app(Some(&p), "app", &fp(), now, Some(now), Some("2.3.0")), Status::Valid);
+    assert_eq!(evaluate_app(Some(&p), "app", &fp(), now, Some(now), Some("2.2.9")), Status::Valid);
+    assert_eq!(evaluate_app(Some(&p), "app", &fp(), now, Some(now), Some("2.4")), Status::AppVersionNotAllowed);
+    assert_eq!(evaluate_app(Some(&p), "app", &fp(), now, Some(now), None), Status::Valid);
+
+    let mut moved = fp();
+    moved.host_name = "other".into();
+    assert_eq!(evaluate(Some(&payload(now, json!({}))), "app", &moved, now, Some(now)), Status::Valid);
+    assert_eq!(evaluate(Some(&payload(now, json!({ "matching": "strict" }))), "app", &moved, now, Some(now)), Status::WrongMachine);
+
+    let expired = payload(now, json!({ "expired": true }));
+    assert_eq!(evaluate(Some(&expired), "app", &fp(), now, Some(now)), Status::Valid);
+    assert!(expired.is_expired() && expired.expires_at.is_none());
+
+    let end = ts(now + Duration::days(4));
+    let grace = payload(now, json!({ "expiresAt": end, "graceUntil": end }));
+    assert_eq!(evaluate(Some(&grace), "app", &fp(), now, Some(now)), Status::Valid);
+    assert!(grace.in_grace());
+    assert_eq!(evaluate(Some(&grace), "app", &fp(), now + Duration::days(5), Some(now)), Status::Expired);
+
+    let p = payload(now, json!({ "borrowedUntil": end, "maxUses": 10, "uses": 4, "overage": true, "kind": "trial", "trial": true }));
+    assert!(p.is_borrowed() && p.has_overage() && p.is_trial());
+    assert_eq!((p.max_uses, p.uses), (Some(10), Some(4)));
+}
+
+// ------------------------------------------------------------------ requests against a local server
+
+type Responses = Arc<Mutex<HashMap<String, (u16, String)>>>;
+type Requests = Arc<Mutex<Vec<(String, Value)>>>;
+
+struct MockServer {
+    url: String,
+    responses: Responses,
+    requests: Requests,
+}
+
+impl MockServer {
+    fn start() -> MockServer {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let responses: Responses = Arc::default();
+        let requests: Requests = Arc::default();
+        let (res, req) = (responses.clone(), requests.clone());
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(mut stream) = stream else { continue };
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let mut line = String::new();
+                reader.read_line(&mut line).unwrap();
+                let path = line.split_whitespace().nth(1).unwrap_or("").to_string();
+                let (mut length, mut chunked) = (0usize, false);
+                loop {
+                    let mut h = String::new();
+                    reader.read_line(&mut h).unwrap();
+                    let h = h.trim().to_lowercase();
+                    if h.is_empty() {
+                        break;
+                    }
+                    if let Some(v) = h.strip_prefix("content-length:") {
+                        length = v.trim().parse().unwrap();
+                    }
+                    if h.starts_with("transfer-encoding:") && h.contains("chunked") {
+                        chunked = true;
+                    }
+                }
+                let mut body = Vec::new();
+                if chunked {
+                    loop {
+                        let mut size = String::new();
+                        reader.read_line(&mut size).unwrap();
+                        let n = usize::from_str_radix(size.trim(), 16).unwrap_or(0);
+                        let mut chunk = vec![0u8; n + 2];
+                        reader.read_exact(&mut chunk).unwrap();
+                        if n == 0 {
+                            break;
+                        }
+                        body.extend_from_slice(&chunk[..n]);
+                    }
+                } else {
+                    body.resize(length, 0);
+                    reader.read_exact(&mut body).unwrap();
+                }
+                req.lock().unwrap().push((path.clone(), serde_json::from_slice(&body).unwrap_or(Value::Null)));
+                let (status, text) = res.lock().unwrap().get(&path).cloned().unwrap_or((500, r#"{"code":"error","message":"no response"}"#.into()));
+                let reply = format!(
+                    "HTTP/1.1 {status} X\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{text}",
+                    text.len()
+                );
+                let _ = stream.write_all(reply.as_bytes());
+                let _ = stream.flush();
+            }
+        });
+        MockServer { url, responses, requests }
+    }
+
+    fn respond(&self, path: &str, status: u16, body: Value) {
+        self.responses.lock().unwrap().insert(path.to_string(), (status, body.to_string()));
+    }
+
+    fn last(&self, path: &str) -> Value {
+        self.requests.lock().unwrap().iter().rev().find(|(p, _)| p == path).map(|(_, b)| b.clone()).expect("no request")
+    }
+
+    fn count(&self) -> usize {
+        self.requests.lock().unwrap().len()
+    }
+}
+
+fn temp_dir(name: &str) -> std::path::PathBuf {
+    let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+    let dir = std::env::temp_dir().join(format!("licenserail-rust-test-{name}-{}-{nanos}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
+fn client(server: &MockServer, name: &str, edit: impl FnOnce(&mut Options)) -> LicenseClient {
+    let mut o = Options {
+        server_url: server.url.clone(),
+        vendor: "ten_x".into(),
+        product: "app".into(),
+        public_key_pem: PUBLIC_KEY.into(),
+        app_version: "1.2.0".into(),
+        storage_dir: Some(temp_dir(name)),
+        machine_name: Some("PC".into()),
+        fingerprint: Some(fp()),
+        key_id: Some("kid_1".into()),
+        virtual_machine: Some(true),
+        ..Options::default()
+    };
+    edit(&mut o);
+    LicenseClient::new(o).unwrap()
+}
+
+fn assert_client_time(v: &Value) {
+    let t = DateTime::parse_from_rfc3339(v.as_str().expect("clientTime")).unwrap().with_timezone(&Utc);
+    assert!(v.as_str().unwrap().ends_with('Z'));
+    assert!((Utc::now() - t).num_seconds().abs() < 60);
+}
+
+fn message(code: &str) -> &'static str {
+    ERROR_MESSAGES.iter().find(|(c, _)| *c == code).unwrap().1
+}
+
+#[test]
+fn activate_and_checkout_bodies() {
+    let now = Utc::now();
+    let server = MockServer::start();
+    server.respond("/api/client/v2/activate", 200, json!({ "token": sign(&payload_json(now, json!({}))) }));
+    let mut c = client(&server, "activate", |_| {});
+    let r = c.activate("K-1", None);
+    assert!(r.success, "{}", r.message);
+    let b = server.last("/api/client/v2/activate");
+    assert_eq!(b["virtualMachine"], json!(true));
+    assert_eq!((b["licenseKey"].as_str(), b["appVersion"].as_str(), b["machineName"].as_str()), (Some("K-1"), Some("1.2.0"), Some("PC")));
+    assert_client_time(&b["clientTime"]);
+
+    let server = MockServer::start();
+    server.respond("/api/client/v2/activate", 400, json!({ "code": "bad_request", "message": "This is a floating license." }));
+    server.respond("/api/client/v2/floating/checkout", 409, json!({ "code": "seat_cooling_down" }));
+    let mut c = client(&server, "checkout", |o| {
+        o.virtual_machine = None;
+        o.detect_virtual_machine = false;
+    });
+    let r = c.activate("K-1", None);
+    assert_eq!(r.error_code.as_deref(), Some("seat_cooling_down"));
+    assert_eq!(r.message, message("seat_cooling_down"));
+    let b = server.last("/api/client/v2/floating/checkout");
+    assert!(b.get("virtualMachine").is_none());
+    assert_client_time(&b["clientTime"]);
+}
+
+#[test]
+fn start_trial() {
+    let now = Utc::now();
+    let server = MockServer::start();
+    let trial = payload_json(now, json!({ "kind": "trial", "trial": true, "licenseKey": "", "expiresAt": ts(now + Duration::days(14)) }));
+    server.respond("/api/client/v2/trial", 200, json!({ "token": sign(&trial) }));
+    let mut c = client(&server, "trial", |_| {});
+    let r = c.start_trial(None);
+    assert!(r.success, "{}", r.message);
+    let b = server.last("/api/client/v2/trial");
+    assert_eq!(b["keyId"], json!("kid_1"));
+    assert_eq!(b["product"], json!("app"));
+    assert_eq!(b["machineName"], json!("PC"));
+    assert_eq!(b["appVersion"], json!("1.2.0"));
+    assert_eq!(b["virtualMachine"], json!(true));
+    assert_eq!(b["fingerprint"], serde_json::to_value(fp()).unwrap());
+    assert_client_time(&b["clientTime"]);
+
+    let r = c.check();
+    assert!(r.is_valid());
+    assert!(r.license.unwrap().is_trial());
+    assert_eq!(server.count(), 1, "a trial is never refreshed");
+    assert!(c.deactivate().success);
+    assert_eq!(server.count(), 1, "removing a trial is local");
+
+    let mut no_key = client(&server, "trial-no-key", |o| o.key_id = None);
+    assert_eq!(no_key.start_trial(None).error_code.as_deref(), Some("bad_request"));
+}
+
+#[test]
+fn refresh_borrow_and_use() {
+    let now = Utc::now();
+    let server = MockServer::start();
+    let token = sign(&payload_json(now, json!({})));
+    server.respond("/api/client/v2/activate", 200, json!({ "token": token }));
+    let mut c = client(&server, "borrow", |_| {});
+    assert!(c.activate("K-1", None).success);
+
+    server.respond("/api/client/v2/refresh", 403, json!({ "code": "clock_offset", "message": "Wrong clock." }));
+    c.refresh(None).unwrap();
+    let b = server.last("/api/client/v2/refresh");
+    assert_client_time(&b["clientTime"]);
+    assert_eq!(b["appVersion"], json!("1.2.0"));
+    assert!(c.license().is_some(), "clock_offset keeps the license");
+
+    let borrowed = sign(&payload_json(now, json!({ "floating": true, "borrowedUntil": ts(now + Duration::days(1)) })));
+    server.respond("/api/client/v2/floating/borrow", 200, json!({ "token": borrowed }));
+    assert!(c.borrow(24).success);
+    let b = server.last("/api/client/v2/floating/borrow");
+    assert_eq!(b["token"], json!(token));
+    assert_eq!(b["hours"], json!(24));
+    assert_eq!(b["appVersion"], json!("1.2.0"));
+    assert_eq!(b["fingerprint"], serde_json::to_value(fp()).unwrap());
+    assert_client_time(&b["clientTime"]);
+    assert!(c.license().unwrap().is_borrowed());
+
+    server.respond("/api/client/v2/floating/heartbeat", 200, json!({ "token": borrowed }));
+    c.refresh(None).unwrap();
+    assert_client_time(&server.last("/api/client/v2/floating/heartbeat")["clientTime"]);
+
+    server.respond("/api/client/v2/use", 200, json!({ "uses": 3, "maxUses": 5 }));
+    let u = c.consume(2);
+    assert!(u.success);
+    assert_eq!((u.uses, u.max_uses), (Some(3), Some(5)));
+    assert_eq!(server.last("/api/client/v2/use"), json!({ "token": borrowed, "fingerprint": fp(), "count": 2 }));
+    server.respond("/api/client/v2/use", 403, json!({ "code": "use_limit_reached", "message": "All uses of this license are used up." }));
+    let u = c.consume(1);
+    assert_eq!(u.error_code.as_deref(), Some("use_limit_reached"));
+    assert!(c.license().is_some());
+
+    server.respond("/api/client/v2/floating/borrow", 403, json!({ "code": "borrow_not_allowed" }));
+    let r = c.borrow(8);
+    assert_eq!(r.error_code.as_deref(), Some("borrow_not_allowed"));
+    assert_eq!(r.message, message("borrow_not_allowed"));
+}
+
+#[test]
+fn newer_app_version() {
+    let now = Utc::now();
+    let server = MockServer::start();
+    server.respond("/api/client/v2/activate", 200, json!({ "token": sign(&payload_json(now, json!({ "maxAppVersion": "1.1" }))) }));
+    let mut c = client(&server, "newer", |_| {});
+    assert_eq!(c.activate("K-1", None).error_code.as_deref(), Some("AppVersionNotAllowed"));
+}

@@ -102,6 +102,27 @@ func TestMatch(t *testing.T) {
 	}
 }
 
+func TestMatchStrategies(t *testing.T) {
+	var v struct {
+		Cases []struct {
+			Name       string      `json:"name"`
+			Strategy   string      `json:"strategy"`
+			Registered Fingerprint `json:"registered"`
+			Presented  Fingerprint `json:"presented"`
+			Matches    bool        `json:"matches"`
+		} `json:"cases"`
+	}
+	load(t, "match-strategies.json", &v)
+	if len(v.Cases) == 0 {
+		t.Fatal("no cases")
+	}
+	for _, c := range v.Cases {
+		if c.Registered.MatchesWith(c.Presented, c.Strategy) != c.Matches {
+			t.Errorf("%s: want %v", c.Name, c.Matches)
+		}
+	}
+}
+
 func TestEvaluate(t *testing.T) {
 	var v struct {
 		PublicKeyPem string `json:"publicKeyPem"`

@@ -89,7 +89,8 @@ function inspect(ctx, scheduleRefresh) {
   const seenText = props(ctx)[PROPERTY.lastSeen];
   const lastSeen = seenText ? new Date(Number(seenText)) : null;
   const now = new Date();
-  const status = core.evaluate(payload, config.product, fp, now, lastSeen);
+  // The app version is checked against the license's maxAppVersion; the token's matching and expiry flags are applied too.
+  const status = core.evaluate(payload, config.product, fp, now, lastSeen, config.appVersion);
   if (status === 'Valid' && (!lastSeen || now.getTime() - lastSeen.getTime() > LAST_SEEN_WRITE_MS)) props(ctx)[PROPERTY.lastSeen] = String(now.getTime());
   if (payload) {
     const due = core.refreshDueAt(payload);
@@ -189,6 +190,13 @@ function status(ctx) {
     hostUsers: hostUsers() === undefined ? null : hostUsers(),
     maxHostUsers: s ? s.maxHostUsers : null,
     hostUsersOverLimit: s ? s.hostUsersOverLimit : false,
+    expired: s ? s.expired : false,
+    inGrace: s ? s.inGrace : false,
+    graceUntil: s && s.graceUntil ? s.graceUntil.toISOString() : null,
+    maxAppVersion: s ? s.maxAppVersion : null,
+    appVersion: config.appVersion || null,
+    maxUses: s ? s.maxUses : null,
+    uses: s ? s.uses : null,
     installationKnown: !!installationId(ctx),
     keyConfigured: !!ctx.settings.licenseKey,
     pending: state.pending || null,

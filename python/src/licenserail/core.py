@@ -20,6 +20,9 @@ UNAVAILABLE = "none"
 CLOCK_TOLERANCE = timedelta(minutes=10)
 ISSUED_AT_TOLERANCE = timedelta(days=1)
 
+#: Platforms whose apps run inside a host (an installation, not a computer): matched exactly.
+HOST_PLATFORMS = frozenset({"youtrack"})
+
 #: Error codes on which the local license is deleted; others (network, 402...) keep it.
 REVOKING_CODES = frozenset({
     "license_not_found", "license_suspended", "license_expired", "activation_revoked", "wrong_machine", "invalid_token",
@@ -27,7 +30,7 @@ REVOKING_CODES = frozenset({
 })
 
 STATUSES = ("Valid", "Missing", "InvalidSignature", "WrongProduct", "WrongMachine", "Expired", "OfflineTooLong",
-            "ClockTampered", "Unverified", "Suspended")
+            "ClockTampered", "Unverified", "Suspended", "AppVersionNotAllowed")
 
 
 @dataclass(frozen=True)
@@ -97,7 +100,26 @@ def _same(a: Optional[str], b: Optional[str]) -> bool:
     return _available(a) and a == b
 
 
-def fingerprint_matches(registered: Fingerprint, presented: Fingerprint) -> bool:
+def _is_host(fp: Fingerprint) -> bool:
+    return bool(fp.os) and fp.os.lower() in HOST_PLATFORMS
+
+
+def fingerprint_matches(registered: Fingerprint, presented: Fingerprint, strategy: Optional[str] = None) -> bool:
+    """Whether `presented` is the device `registered` was issued for. `strategy` is the token's `matching`: None/"default"
+    (board id + one other, or 2 of 3 without a board id), "strict" (every registered part) or "loose" (any one part).
+    Host installations always match exactly."""
+    host = _is_host(registered) or _is_host(presented)
+    if strategy in ("strict", "loose") and not host:
+        if registered.os and presented.os and registered.os.lower() != presented.os.lower():
+            return False
+        parts = [(a, b) for a, b in ((registered.machine_id, presented.machine_id), (registered.disk_id, presented.disk_id),
+                                     (registered.host_name, presented.host_name), (registered.board_id, presented.board_id))
+                 if _available(a)]
+        if strategy == "strict":
+            return bool(parts) and all(_same(a, b) for a, b in parts)
+        return any(_same(a, b) for a, b in parts)
+    if host:
+        return (registered.os or "").lower() == (presented.os or "").lower() and _same(registered.machine_id, presented.machine_id)
     if registered.os and presented.os and registered.os.lower() != presented.os.lower():
         return False
     matches = sum(1 for a, b in ((registered.machine_id, presented.machine_id), (registered.disk_id, presented.disk_id),
@@ -117,15 +139,41 @@ def parse_time(value: Optional[str]) -> Optional[datetime]:
     return dt if dt.tzinfo else dt.replace(tzinfo=timezone.utc)
 
 
-def evaluate(payload: Optional[dict], product: str, machine: Fingerprint, now: datetime, last_seen: Optional[datetime]) -> str:
+def _version_parts(v: str) -> list[int]:
+    core = re.match(r"[0-9.]*", v.strip().lstrip("vV")).group(0)
+    return [int(p) if int(p) <= 2147483647 else 0 for p in core.split(".") if p]
+
+
+def is_version(v: Optional[str]) -> bool:
+    """A dotted numeric version ("1.10.2", "2.0-beta"), as the server accepts it."""
+    return isinstance(v, str) and 0 < len(v) <= 50 and v.strip()[:1].isdigit() and bool(_version_parts(v))
+
+
+def compare_versions(a: str, b: str) -> int:
+    """"1.10.2" > "1.9"; missing parts are 0; anything after the numbers (-beta, +build) is ignored. Returns -1, 0 or 1."""
+    x, y = _version_parts(a), _version_parts(b)
+    for i in range(max(len(x), len(y))):
+        p, q = x[i] if i < len(x) else 0, y[i] if i < len(y) else 0
+        if p != q:
+            return -1 if p < q else 1
+    return 0
+
+
+def evaluate(payload: Optional[dict], product: str, machine: Fingerprint, now: datetime, last_seen: Optional[datetime],
+             app_version: Optional[str] = None) -> str:
+    """The offline check. The token's `matching` picks the device rule; `app_version` (optional) is compared with its
+    `maxAppVersion`. A token with `expired: true` (no `expiresAt`) or `graceUntil` stays Valid."""
     if not payload:
         return "InvalidSignature"
     if str(payload.get("product", "")).lower() != product.lower():
         return "WrongProduct"
-    if not fingerprint_matches(Fingerprint.from_json(payload["fingerprint"]), machine):
+    if not fingerprint_matches(Fingerprint.from_json(payload["fingerprint"]), machine, payload.get("matching")):
         return "WrongMachine"
     if payload.get("suspended"):
         return "Suspended"
+    max_version = payload.get("maxAppVersion")
+    if is_version(app_version) and is_version(max_version) and compare_versions(app_version, max_version) > 0:
+        return "AppVersionNotAllowed"
     if last_seen is None:
         return "Unverified"
     if now + ISSUED_AT_TOLERANCE < parse_time(payload["issuedAt"]) or now + CLOCK_TOLERANCE < last_seen:

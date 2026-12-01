@@ -27,7 +27,12 @@ public final class Licensing {
     public static final Set<String> REVOKING_CODES = Set.of("license_not_found", "license_suspended", "license_expired", "activation_revoked",
         "wrong_machine", "invalid_token", "license_revoked");
 
-    public enum Status { Valid, Missing, InvalidSignature, WrongProduct, WrongMachine, Expired, OfflineTooLong, ClockTampered, Unverified, Suspended }
+    /** AppVersionNotAllowed: this app version is newer than the license's maxAppVersion. */
+    public enum Status { Valid, Missing, InvalidSignature, WrongProduct, WrongMachine, Expired, OfflineTooLong, ClockTampered, Unverified, Suspended,
+        AppVersionNotAllowed }
+
+    /** Platforms whose apps run inside a host (an installation, not a computer); they always match exactly. */
+    public static final Set<String> HOST_PLATFORMS = Set.of("youtrack");
 
     /** Hashed device components. */
     public static final class Fingerprint {
@@ -93,9 +98,27 @@ public final class Licensing {
     private static boolean available(String v) { return v != null && !v.isEmpty() && !UNAVAILABLE.equals(v); }
     private static boolean same(String a, String b) { return available(a) && a.equals(b); }
 
-    public static boolean matches(Fingerprint registered, Fingerprint presented) {
-        if (registered.os != null && !registered.os.isEmpty() && presented.os != null && !presented.os.isEmpty()
-            && !registered.os.equalsIgnoreCase(presented.os)) return false;
+    private static boolean hasOs(String os) { return os != null && !os.isEmpty(); }
+    private static boolean isHost(Fingerprint f) { return hasOs(f.os) && HOST_PLATFORMS.contains(f.os.toLowerCase(Locale.ROOT)); }
+
+    /** Default matching: board id + one other, or 2 of 3 without a board id (see match.json). */
+    public static boolean matches(Fingerprint registered, Fingerprint presented) { return matches(registered, presented, null); }
+
+    /**
+     * Whether {@code presented} is the device {@code registered} was issued for, with the token's {@code matching} strategy:
+     * null/"default" as above, "strict" every registered part must be equal, "loose" any one part (see match-strategies.json).
+     */
+    public static boolean matches(Fingerprint registered, Fingerprint presented, String strategy) {
+        if (isHost(registered) || isHost(presented))
+            return registered.os != null && registered.os.equalsIgnoreCase(presented.os) && same(registered.machineId, presented.machineId);
+        if (hasOs(registered.os) && hasOs(presented.os) && !registered.os.equalsIgnoreCase(presented.os)) return false;
+        if ("strict".equals(strategy) || "loose".equals(strategy)) {
+            String[][] parts = { { registered.machineId, presented.machineId }, { registered.diskId, presented.diskId },
+                { registered.hostName, presented.hostName }, { registered.boardId, presented.boardId } };
+            int have = 0, equal = 0;
+            for (String[] p : parts) if (available(p[0])) { have++; if (same(p[0], p[1])) equal++; }
+            return "strict".equals(strategy) ? have > 0 && equal == have : equal > 0;
+        }
         int n = 0;
         if (same(registered.machineId, presented.machineId)) n++;
         if (same(registered.diskId, presented.diskId)) n++;
@@ -103,13 +126,53 @@ public final class Licensing {
         return available(registered.boardId) ? same(registered.boardId, presented.boardId) && n >= 1 : n >= 2;
     }
 
+    /** "1.10.2" &gt; "1.9"; missing parts are 0; a leading v and anything after the numbers (-beta, +build) are ignored. */
+    public static int compareVersions(String a, String b) {
+        int[] x = versionParts(a), y = versionParts(b);
+        for (int i = 0; i < Math.max(x.length, y.length); i++) {
+            int c = Integer.compare(i < x.length ? x[i] : 0, i < y.length ? y[i] : 0);
+            if (c != 0) return c;
+        }
+        return 0;
+    }
+
+    /** A version the server compares: starts with a digit and has at most 50 characters. */
+    public static boolean isVersion(String v) {
+        return v != null && v.length() <= 50 && !v.strip().isEmpty() && Character.isDigit(v.strip().charAt(0)) && versionParts(v).length > 0;
+    }
+
+    private static int[] versionParts(String v) {
+        String t = v.strip().replaceFirst("^[vV]+", "");
+        int end = 0;
+        while (end < t.length() && (Character.isDigit(t.charAt(end)) || t.charAt(end) == '.')) end++;
+        return java.util.Arrays.stream(t.substring(0, end).split("\\.")).filter(p -> !p.isEmpty())
+            .mapToInt(p -> { try { return Integer.parseInt(p); } catch (NumberFormatException e) { return 0; } }).toArray();
+    }
+
+    /** False when {@code appVersion} is newer than the token's maxAppVersion (absent or unparsable on either side: allowed). */
+    public static boolean appVersionAllowed(Map<String, Object> payload, String appVersion) {
+        Object max = payload == null ? null : payload.get("maxAppVersion");
+        return !(max instanceof String) || !isVersion((String) max) || !isVersion(appVersion) || compareVersions(appVersion, (String) max) <= 0;
+    }
+
     public static Instant time(Object iso) { return iso == null ? null : OffsetDateTime.parse((String) iso).toInstant(); }
 
     public static Status evaluate(Map<String, Object> payload, String product, Fingerprint machine, Instant now, Instant lastSeen) {
+        return evaluate(payload, product, machine, now, lastSeen, null);
+    }
+
+    /**
+     * The offline check. The token's {@code matching} strategy is applied to the device, and {@code appVersion} (null = not checked)
+     * against its {@code maxAppVersion}. Tokens with {@code expired: true} (maintain/allow) or {@code graceUntil} stay Valid.
+     */
+    public static Status evaluate(Map<String, Object> payload, String product, Fingerprint machine, Instant now, Instant lastSeen, String appVersion) {
         if (payload == null) return Status.InvalidSignature;
         if (!Objects.toString(payload.get("product"), "").equalsIgnoreCase(product)) return Status.WrongProduct;
-        if (!matches(Fingerprint.fromMap((Map<?, ?>) payload.get("fingerprint")), machine)) return Status.WrongMachine;
+        Object matching = payload.get("matching");
+        if (!matches(Fingerprint.fromMap((Map<?, ?>) payload.get("fingerprint")), machine, matching instanceof String ? (String) matching : null))
+            return Status.WrongMachine;
         if (Boolean.TRUE.equals(payload.get("suspended"))) return Status.Suspended;
+        if (!appVersionAllowed(payload, appVersion)) return Status.AppVersionNotAllowed;
         if (lastSeen == null) return Status.Unverified;
         if (now.plus(ISSUED_AT_TOLERANCE).isBefore(time(payload.get("issuedAt"))) || now.plus(CLOCK_TOLERANCE).isBefore(lastSeen)) return Status.ClockTampered;
         Instant expires = time(payload.get("expiresAt"));

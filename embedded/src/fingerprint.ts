@@ -34,12 +34,23 @@ const same = (a: string | null | undefined, b: string | null | undefined) => ava
 
 /**
  * Whether `presented` is the device or installation `registered` was issued for (call on the registered fingerprint).
- * Installations: same platform and exactly the same id. Computers: board id + one other part, or two of three without a board id.
+ * Installations: same platform and exactly the same id, whatever the strategy. Computers: `strategy` is the token's `matching`
+ * field; default: board id + one other part, or two of three without a board id; 'strict': every part the registered device
+ * has; 'loose': any one part. When both sides name an operating system it must be the same.
  */
-export function fingerprintMatches(registered: Fingerprint, presented: Fingerprint): boolean {
+export function fingerprintMatches(registered: Fingerprint, presented: Fingerprint, strategy?: string | null): boolean {
   if (isHostInstallation(registered) || isHostInstallation(presented))
     return (registered.os ?? '').toLowerCase() === (presented.os ?? '').toLowerCase() && same(registered.machineId, presented.machineId)
   if (registered.os && presented.os && registered.os.toLowerCase() !== presented.os.toLowerCase()) return false
+  if (strategy === 'strict' || strategy === 'loose') {
+    const parts: [string, string][] = [
+      [registered.machineId, presented.machineId], [registered.diskId, presented.diskId],
+      [registered.hostName, presented.hostName], [registered.boardId, presented.boardId],
+    ]
+    const mine = parts.filter((p) => available(p[0]))
+    if (strategy === 'strict') return mine.length > 0 && mine.every((p) => same(p[0], p[1]))
+    return mine.some((p) => same(p[0], p[1]))
+  }
   let matches = 0
   if (same(registered.machineId, presented.machineId)) matches++
   if (same(registered.diskId, presented.diskId)) matches++

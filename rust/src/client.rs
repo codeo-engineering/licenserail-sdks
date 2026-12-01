@@ -1,5 +1,5 @@
-use crate::{evaluate, history_mac, parse_public_key, verify_token, Fingerprint, Payload, Status, REVOKING_CODES};
-use chrono::{DateTime, TimeZone, Utc};
+use crate::{evaluate_app, history_mac, parse_public_key, verify_token, Fingerprint, Payload, Status, REVOKING_CODES};
+use chrono::{DateTime, SecondsFormat, TimeZone, Utc};
 use p256::ecdsa::VerifyingKey;
 use serde_json::{json, Value};
 use std::path::PathBuf;
@@ -20,6 +20,12 @@ pub struct Options {
     pub machine_name: Option<String>,
     /// Overrides device fingerprinting (tests, custom ids).
     pub fingerprint: Option<Fingerprint>,
+    /// The environment's signing key id from the dashboard (public); `start_trial` needs it.
+    pub key_id: Option<String>,
+    /// Overrides virtual machine detection (None: detected). Sent as `virtualMachine` with activations, checkouts and trials.
+    pub virtual_machine: Option<bool>,
+    /// false: no detection, and no `virtualMachine` is sent unless `virtual_machine` is set. Default true.
+    pub detect_virtual_machine: bool,
 }
 
 impl Default for Options {
@@ -35,6 +41,9 @@ impl Default for Options {
             timeout: Duration::from_secs(10),
             machine_name: None,
             fingerprint: None,
+            key_id: None,
+            virtual_machine: None,
+            detect_virtual_machine: true,
         }
     }
 }
@@ -44,6 +53,16 @@ pub struct ActivationResult {
     pub success: bool,
     pub error_code: Option<String>,
     pub message: String,
+}
+
+/// Result of `consume`: the license's uses so far and its limit.
+#[derive(Debug, Clone)]
+pub struct UseResult {
+    pub success: bool,
+    pub error_code: Option<String>,
+    pub message: String,
+    pub uses: Option<i64>,
+    pub max_uses: Option<i64>,
 }
 
 #[derive(Debug, Clone)]
@@ -58,12 +77,50 @@ impl CheckResult {
     }
 }
 
+/// Fallback texts for server error codes (the server's own message is used when it sends one).
+pub const ERROR_MESSAGES: &[(&str, &str)] = &[
+    ("license_not_found", "The license key was not found."),
+    ("license_suspended", "The license has been suspended."),
+    ("license_expired", "The license has expired."),
+    ("license_revoked", "The license has been revoked."),
+    ("activation_revoked", "The license was removed from this device."),
+    ("wrong_machine", "The license belongs to another device."),
+    ("invalid_token", "The license file is invalid. Activate it again."),
+    ("seat_limit_reached", "The license is already in use on its maximum number of devices."),
+    ("lease_expired", "The floating license lease has expired."),
+    ("device_not_identified", "This device can't be identified, so a license can't be activated on it."),
+    ("trial_unavailable", "This software has no trial. Contact your software vendor."),
+    ("trial_ended", "The trial has ended."),
+    ("rate_limited", "Too many requests. Try again later."),
+    ("deactivation_limit_reached", "This license can't be removed from more devices. Contact your software vendor."),
+    ("device_banned", "This device is not allowed to use the license."),
+    ("license_locked", "The license is locked after too many activation attempts. Contact your software vendor."),
+    ("clock_offset", "This computer's date or time is wrong. Correct it and try again."),
+    ("app_version_not_allowed", "This license doesn't cover this version of the app."),
+    ("location_not_allowed", "The license can't be used from this location or network."),
+    ("borrow_not_allowed", "This license can't be borrowed for offline use."),
+    ("seat_cooling_down", "A seat was released recently; try again in a few minutes."),
+    ("use_limit_reached", "All uses of this license are used up."),
+    ("virtual_machine_not_allowed", "The license can't be used on a virtual machine."),
+    ("ip_blocked", "Requests from this network are blocked."),
+    ("network", "Could not connect to the license server."),
+];
+
+/// The server's message, or the fallback text for `code`.
+pub fn error_message(code: &str, server_message: Option<&str>) -> String {
+    match server_message.filter(|m| !m.is_empty()) {
+        Some(m) => m.to_string(),
+        None => ERROR_MESSAGES.iter().find(|(c, _)| *c == code).map_or("Server error.", |(_, m)| *m).to_string(),
+    }
+}
+
 /// Licensing for a vendor's app (desktop, Tauri). Needs only the public key; never ship an API key.
 pub struct LicenseClient {
     opts: Options,
     key: VerifyingKey,
     dir: PathBuf,
     fp: Option<Fingerprint>,
+    vm: Option<bool>,
     agent: ureq::Agent,
     /// Why the server removed the license, if it did.
     pub last_server_message: Option<String>,
@@ -71,6 +128,19 @@ pub struct LicenseClient {
 
 fn fail(code: &str, message: &str) -> ActivationResult {
     ActivationResult { success: false, error_code: Some(code.to_string()), message: message.to_string() }
+}
+
+fn server_fail(v: &Value) -> ActivationResult {
+    let code = v["code"].as_str().unwrap_or("error");
+    fail(code, &error_message(code, v["message"].as_str()))
+}
+
+fn ok(message: &str) -> ActivationResult {
+    ActivationResult { success: true, error_code: None, message: message.to_string() }
+}
+
+fn use_fail(code: &str, message: &str) -> UseResult {
+    UseResult { success: false, error_code: Some(code.to_string()), message: message.to_string(), uses: None, max_uses: None }
 }
 
 impl LicenseClient {
@@ -88,7 +158,7 @@ impl LicenseClient {
             base.join("licenserail").join(&opts.product)
         });
         let agent = ureq::AgentBuilder::new().timeout(opts.timeout).build();
-        Ok(LicenseClient { fp: opts.fingerprint.clone(), opts, key, dir, agent, last_server_message: None })
+        Ok(LicenseClient { fp: opts.fingerprint.clone(), opts, key, dir, vm: None, agent, last_server_message: None })
     }
 
     fn fingerprint(&mut self) -> Fingerprint {
@@ -96,6 +166,20 @@ impl LicenseClient {
             self.fp = Some(crate::collect_fingerprint(&self.opts.vendor, &self.opts.product));
         }
         self.fp.clone().unwrap()
+    }
+
+    /// Whether this device is a virtual machine or container, as sent with activations and trials (None: not sent).
+    pub fn virtual_machine(&mut self) -> Option<bool> {
+        if self.opts.virtual_machine.is_some() {
+            return self.opts.virtual_machine;
+        }
+        if !self.opts.detect_virtual_machine {
+            return None;
+        }
+        if self.vm.is_none() {
+            self.vm = Some(crate::detect_virtual_machine());
+        }
+        self.vm
     }
 
     pub fn license(&self) -> Option<Payload> {
@@ -108,7 +192,8 @@ impl LicenseClient {
         let fp = self.fingerprint();
         let last = self.read("license.seen").and_then(|v| self.decode_history(&v, &fp));
         let now = Utc::now();
-        let status = evaluate(payload.as_ref(), &self.opts.product, &fp, now, last);
+        let app = Some(self.opts.app_version.as_str()).filter(|v| !v.is_empty());
+        let status = evaluate_app(payload.as_ref(), &self.opts.product, &fp, now, last, app);
         if matches!(status, Status::Valid | Status::Expired | Status::OfflineTooLong) && last.map_or(true, |l| now > l) {
             let h = self.encode_history(now, &fp);
             self.write("license.seen", &h);
@@ -119,8 +204,16 @@ impl LicenseClient {
     /// Call on startup: evaluates offline, refreshes online when due or when only the server can clear the state.
     pub fn check(&mut self) -> CheckResult {
         let mut r = self.evaluate_local();
+        if r.license.as_ref().map_or(false, |l| l.trial == Some(true)) {
+            return r; // a keyless trial is never refreshed: it is valid until it expires
+        }
         let due = r.is_valid() && (self.opts.refresh_on_startup || Utc::now() >= r.license.as_ref().unwrap().refresh_after);
-        if due || matches!(r.status, Status::Expired | Status::Suspended | Status::OfflineTooLong | Status::ClockTampered | Status::Unverified) {
+        if due
+            || matches!(
+                r.status,
+                Status::Expired | Status::Suspended | Status::OfflineTooLong | Status::ClockTampered | Status::Unverified | Status::AppVersionNotAllowed
+            )
+        {
             let anomalies = match r.status {
                 Status::ClockTampered => Some(vec!["clock_rollback"]),
                 Status::Unverified => Some(vec!["history_missing"]),
@@ -146,7 +239,8 @@ impl LicenseClient {
             return fail("device_not_identified", "This device can't be identified, so a license can't be activated on it.");
         }
         let name = machine_name.map(str::to_string).or_else(|| self.opts.machine_name.clone()).unwrap_or_else(host_name);
-        let body = json!({ "licenseKey": key, "product": self.opts.product, "fingerprint": self.fingerprint(), "machineName": name, "appVersion": self.opts.app_version });
+        let mut body = json!({ "licenseKey": key, "product": self.opts.product, "fingerprint": fp, "machineName": name, "appVersion": self.opts.app_version });
+        self.add_device_facts(&mut body);
         let mut res = self.post("/api/client/v2/activate", &body);
         let floating = matches!(&res, Ok((false, v)) if v["code"] == "bad_request"
             && v["message"].as_str().unwrap_or("").to_lowercase().contains("floating"));
@@ -155,40 +249,101 @@ impl LicenseClient {
         }
         match res {
             Err(_) => fail("network", "Could not connect to the license server."),
-            Ok((false, v)) => fail(v["code"].as_str().unwrap_or("error"), v["message"].as_str().unwrap_or("Server error.")),
+            Ok((success, v)) => self.accept(success, &v, "The license has been activated."),
+        }
+    }
+
+    /// Starts (or gets back) this device's keyless trial (`key_id` option required). The trial token is stored and checked like
+    /// a license (kind "trial") and is never refreshed.
+    pub fn start_trial(&mut self, machine_name: Option<&str>) -> ActivationResult {
+        let Some(key_id) = self.opts.key_id.clone().filter(|k| !k.is_empty()) else {
+            return fail("bad_request", "key_id is required to start a trial.");
+        };
+        let fp = self.fingerprint();
+        if !fp.matches(&fp) {
+            return fail("device_not_identified", "This device can't be identified, so a license can't be activated on it.");
+        }
+        let name = machine_name.map(str::to_string).or_else(|| self.opts.machine_name.clone()).unwrap_or_else(host_name);
+        let mut body = json!({ "keyId": key_id, "product": self.opts.product, "fingerprint": fp, "machineName": name, "appVersion": self.opts.app_version });
+        self.add_device_facts(&mut body);
+        match self.post("/api/client/v2/trial", &body) {
+            Err(_) => fail("network", "Could not connect to the license server."),
+            Ok((success, v)) => self.accept(success, &v, "The trial has started."),
+        }
+    }
+
+    /// Floating: keeps this device's seat for offline use for `hours` (up to the license's limit); stores the new token.
+    pub fn borrow(&mut self, hours: u32) -> ActivationResult {
+        let Some(token) = self.read("license.lic") else { return fail("no_license", "No license is activated on this device.") };
+        let body = json!({ "token": token, "fingerprint": self.fingerprint(), "hours": hours, "appVersion": self.opts.app_version,
+            "clientTime": client_time() });
+        match self.post("/api/client/v2/floating/borrow", &body) {
+            Err(_) => fail("network", "Could not connect to the license server."),
+            Ok((false, v)) => {
+                self.forget_if_revoked(&v);
+                server_fail(&v)
+            }
             Ok((true, v)) => {
-                if !self.save_if_valid(v["token"].as_str().unwrap_or("")) {
-                    return fail("invalid_token", "The server returned an invalid license.");
-                }
-                let r = self.evaluate_local();
-                if r.is_valid() {
-                    ActivationResult { success: true, error_code: None, message: "The license has been activated.".into() }
+                if self.save_if_valid(v["token"].as_str().unwrap_or("")) {
+                    ok("The license is borrowed for offline use.")
                 } else {
-                    fail(r.status.as_str(), r.status.as_str())
+                    fail("invalid_token", "The server returned an invalid license.")
                 }
             }
         }
     }
 
+    /// Gives a borrowed floating seat back early (the same as `deactivate`).
+    pub fn return_borrow(&mut self) -> ActivationResult {
+        self.deactivate()
+    }
+
+    /// Use counting: records `count` uses of the license; error code `use_limit_reached` when they're used up.
+    pub fn consume(&mut self, count: u32) -> UseResult {
+        let Some(token) = self.read("license.lic") else { return use_fail("no_license", "No license is activated on this device.") };
+        let body = json!({ "token": token, "fingerprint": self.fingerprint(), "count": count.max(1) });
+        match self.post("/api/client/v2/use", &body) {
+            Err(_) => use_fail("network", "Could not connect to the license server."),
+            Ok((false, v)) => {
+                self.forget_if_revoked(&v);
+                let code = v["code"].as_str().unwrap_or("error");
+                use_fail(code, &error_message(code, v["message"].as_str()))
+            }
+            Ok((true, v)) => UseResult {
+                success: true,
+                error_code: None,
+                message: "The use has been recorded.".into(),
+                uses: v["uses"].as_i64(),
+                max_uses: v["maxUses"].as_i64(),
+            },
+        }
+    }
+
     pub fn deactivate(&mut self) -> ActivationResult {
         let Some(token) = self.read("license.lic") else {
-            return ActivationResult { success: true, error_code: None, message: "There is no license on this device.".into() };
+            return ok("There is no license on this device.");
         };
-        let floating = verify_token(&token, &self.key).map_or(false, |p| p.is_floating());
+        let payload = verify_token(&token, &self.key);
+        if payload.as_ref().map_or(false, |p| p.trial == Some(true)) {
+            // A keyless trial has no seat to free.
+            self.remove("license.lic");
+            return ok("The license has been removed from this device.");
+        }
+        let floating = payload.map_or(false, |p| p.is_floating());
         let path = if floating { "/api/client/v2/floating/release" } else { "/api/client/v2/deactivate" };
         let body = json!({ "token": token, "fingerprint": self.fingerprint() });
         match self.post(path, &body) {
             Err(_) => fail("network", "Removing the license needs an internet connection."),
-            Ok((ok, v)) => {
+            Ok((success, v)) => {
                 let code = v["code"].as_str().unwrap_or("").to_string();
-                if !ok && !REVOKING_CODES.contains(&code.as_str()) {
-                    return fail(&code, v["message"].as_str().unwrap_or("Server error."));
+                if !success && !REVOKING_CODES.contains(&code.as_str()) {
+                    return fail(&code, &error_message(&code, v["message"].as_str()));
                 }
                 self.remove("license.lic");
-                if !ok && code == "wrong_machine" {
+                if !success && code == "wrong_machine" {
                     return fail(&code, v["message"].as_str().unwrap_or(""));
                 }
-                ActivationResult { success: true, error_code: None, message: "The license has been removed from this device.".into() }
+                ok("The license has been removed from this device.")
             }
         }
     }
@@ -198,16 +353,46 @@ impl LicenseClient {
         let Some(token) = self.read("license.lic") else { return Ok(()) };
         let floating = verify_token(&token, &self.key).map_or(false, |p| p.is_floating());
         let path = if floating { "/api/client/v2/floating/heartbeat" } else { "/api/client/v2/refresh" };
-        let body = json!({ "token": token, "fingerprint": self.fingerprint(), "appVersion": self.opts.app_version, "anomalies": anomalies });
-        let (ok, v) = self.post(path, &body)?;
-        let code = v["code"].as_str().unwrap_or("");
-        if ok {
+        let body = json!({ "token": token, "fingerprint": self.fingerprint(), "appVersion": self.opts.app_version, "anomalies": anomalies,
+            "clientTime": client_time() });
+        let (success, v) = self.post(path, &body)?;
+        if success {
             self.save_if_valid(v["token"].as_str().unwrap_or(""));
-        } else if REVOKING_CODES.contains(&code) || code == "lease_expired" {
+        } else {
+            self.forget_if_revoked(&v);
+        }
+        Ok(())
+    }
+
+    /// Adds `virtualMachine` (when known) and `clientTime` to an activation, checkout or trial body.
+    fn add_device_facts(&mut self, body: &mut Value) {
+        if let Some(vm) = self.virtual_machine() {
+            body["virtualMachine"] = json!(vm);
+        }
+        body["clientTime"] = json!(client_time());
+    }
+
+    fn accept(&mut self, success: bool, v: &Value, message: &str) -> ActivationResult {
+        if !success {
+            return server_fail(v);
+        }
+        if !self.save_if_valid(v["token"].as_str().unwrap_or("")) {
+            return fail("invalid_token", "The server returned an invalid license.");
+        }
+        let r = self.evaluate_local();
+        if r.is_valid() {
+            ok(message)
+        } else {
+            fail(r.status.as_str(), r.status.as_str())
+        }
+    }
+
+    fn forget_if_revoked(&mut self, v: &Value) {
+        let code = v["code"].as_str().unwrap_or("");
+        if REVOKING_CODES.contains(&code) || code == "lease_expired" {
             self.remove("license.lic");
             self.last_server_message = v["message"].as_str().map(str::to_string);
         }
-        Ok(())
     }
 
     fn post(&self, path: &str, body: &Value) -> Result<(bool, Value), String> {
@@ -261,6 +446,11 @@ impl LicenseClient {
     fn remove(&self, name: &str) {
         let _ = std::fs::remove_file(self.dir.join(name));
     }
+}
+
+/// Current UTC time, ISO 8601 with milliseconds ("2026-12-01T12:00:00.000Z"), sent as `clientTime`.
+fn client_time() -> String {
+    Utc::now().to_rfc3339_opts(SecondsFormat::Millis, true)
 }
 
 fn host_name() -> String {

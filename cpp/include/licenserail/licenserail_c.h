@@ -9,10 +9,11 @@ extern "C" {
 typedef struct licenserail_client licenserail_client;
 
 /* Status values match the shared statuses: 0 Valid, 1 Missing, 2 InvalidSignature, 3 WrongProduct, 4 WrongMachine, 5 Expired,
-   6 OfflineTooLong, 7 ClockTampered, 8 Unverified, 9 Suspended. */
+   6 OfflineTooLong, 7 ClockTampered, 8 Unverified, 9 Suspended, 10 AppVersionNotAllowed (newer than the license's maxAppVersion). */
 typedef enum {
     LICENSERAIL_VALID = 0, LICENSERAIL_MISSING, LICENSERAIL_INVALID_SIGNATURE, LICENSERAIL_WRONG_PRODUCT, LICENSERAIL_WRONG_MACHINE,
-    LICENSERAIL_EXPIRED, LICENSERAIL_OFFLINE_TOO_LONG, LICENSERAIL_CLOCK_TAMPERED, LICENSERAIL_UNVERIFIED, LICENSERAIL_SUSPENDED
+    LICENSERAIL_EXPIRED, LICENSERAIL_OFFLINE_TOO_LONG, LICENSERAIL_CLOCK_TAMPERED, LICENSERAIL_UNVERIFIED, LICENSERAIL_SUSPENDED,
+    LICENSERAIL_APP_VERSION_NOT_ALLOWED
 } licenserail_status;
 
 /* Returns NULL on invalid arguments. storage_dir may be NULL (per-user default). */
@@ -25,7 +26,24 @@ licenserail_status licenserail_check(licenserail_client* client);
 int licenserail_activate(licenserail_client* client, const char* license_key);
 int licenserail_deactivate(licenserail_client* client);
 const char* licenserail_last_message(licenserail_client* client);
+/* The error code (e.g. "device_banned", "clock_offset", "use_limit_reached") of the last failed call; "" after a success. */
+const char* licenserail_last_error_code(licenserail_client* client);
 int licenserail_has_feature(licenserail_client* client, const char* code);
+
+/* Keyless trial: key_id is the environment's public signing key id. Returns 1 on success. */
+int licenserail_start_trial(licenserail_client* client, const char* key_id);
+/* Floating: keeps the seat for offline use for `hours`. Returns 1 on success. */
+int licenserail_borrow(licenserail_client* client, int hours);
+/* Use counting: consumes `count` uses; uses/max_uses (may be NULL) receive the counter. Returns 1 on success. */
+int licenserail_consume(licenserail_client* client, int count, int* uses, int* max_uses);
+/* 1 virtual machine or container, 0 not detected, -1 detection off (detected on the first call). */
+int licenserail_virtual_machine(licenserail_client* client);
+/* Overrides detection: 1 or 0 is sent as virtualMachine, -1 sends nothing. */
+void licenserail_set_virtual_machine(licenserail_client* client, int value);
+/* License rules of the current license: 1/0. */
+int licenserail_is_trial(licenserail_client* client);
+int licenserail_is_expired(licenserail_client* client);
+int licenserail_in_grace(licenserail_client* client);
 
 #ifdef __cplusplus
 }

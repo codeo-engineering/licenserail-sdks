@@ -1,0 +1,227 @@
+import CryptoKit
+import Foundation
+import XCTest
+@testable import LicenseRail
+
+/// License rules (docs/saas/license-rules.md): virtual machine detection parsing, app versions, expired/grace tokens, and the request
+/// bodies of trial, activate, borrow, use and refresh through a mock transport.
+final class RulesTests: XCTestCase {
+    private let device = Fingerprint(machineId: "m", diskId: "d", hostName: "h", boardId: "b", os: "macos")
+    private let signer = P256.Signing.PrivateKey()
+
+    private func b64(_ d: Data) -> String {
+        d.base64EncodedString().replacingOccurrences(of: "+", with: "-").replacingOccurrences(of: "/", with: "_").replacingOccurrences(of: "=", with: "")
+    }
+
+    private func iso(_ d: Date) -> String { LicenseClient.clientTime(d) }
+
+    private func payload(_ extra: [String: Any]) -> [String: Any] {
+        let now = Date()
+        var p: [String: Any] = ["licenseId": "00000000-0000-0000-0000-000000000001", "activationId": "00000000-0000-0000-0000-000000000002",
+                                "licenseKey": "LR-TEST", "product": "app", "customer": "Acme", "kind": "full", "issuedAt": iso(now - 60),
+                                "refreshAfter": iso(now + 86_400), "offlineUntil": iso(now + 30 * 86_400), "suspended": false,
+                                "fingerprint": ["machineId": "m", "diskId": "d", "hostName": "h", "boardId": "b", "os": "macos"]]
+        for (k, v) in extra { p[k] = v }
+        return p
+    }
+
+    private func sign(_ extra: [String: Any]) throws -> String {
+        let body = b64(try JSONSerialization.data(withJSONObject: payload(extra)))
+        return body + "." + b64(try signer.signature(for: Data(body.utf8)).rawRepresentation)
+    }
+
+    private func verify(_ extra: [String: Any]) throws -> LicensePayload? {
+        Licensing.verify(token: try sign(extra), key: signer.publicKey)
+    }
+
+    func testDetectionParsing() {
+        XCTAssertTrue(VirtualMachine.isVirtualHardware(manufacturer: "VMware, Inc.", model: "VMware7,1"))
+        XCTAssertTrue(VirtualMachine.isVirtualHardware(manufacturer: "innotek GmbH", model: "VirtualBox"))
+        XCTAssertTrue(VirtualMachine.isVirtualHardware(manufacturer: "Microsoft Corporation", model: "Virtual Machine"))
+        XCTAssertFalse(VirtualMachine.isVirtualHardware(manufacturer: "Microsoft Corporation", model: "Surface Laptop 5"))
+        XCTAssertTrue(VirtualMachine.isVirtualHardware(manufacturer: "Parallels International GmbH.", model: "Parallels ARM Virtual Machine"))
+        XCTAssertTrue(VirtualMachine.isVirtualHardware(manufacturer: "Amazon EC2", model: "m5.large"))
+        XCTAssertFalse(VirtualMachine.isVirtualHardware(manufacturer: "Apple Inc.", model: "Mac14,2"))
+        let host = "processor\t: 0\nflags\t\t: fpu vme de pse tsc msr pae\n", guest = "processor\t: 0\nflags\t\t: fpu vme hypervisor lahf_lm\n"
+        XCTAssertFalse(VirtualMachine.hasHypervisorFlag(host))
+        XCTAssertTrue(VirtualMachine.hasHypervisorFlag(guest))
+        XCTAssertFalse(VirtualMachine.hasHypervisorFlag("flags : fpu hypervisorx\n"))
+        XCTAssertTrue(VirtualMachine.isContainer(markerFile: false, cgroup: "12:memory:/docker/3f1a2b\n"))
+        XCTAssertFalse(VirtualMachine.isContainer(markerFile: false, cgroup: "0::/init.scope\n"))
+        XCTAssertTrue(VirtualMachine.fromLinux(sysVendor: "QEMU", productName: "Standard PC", cpuinfo: host, containerMarker: false, cgroup: nil))
+        XCTAssertFalse(VirtualMachine.fromLinux(sysVendor: "Dell Inc.", productName: "OptiPlex 7090", cpuinfo: host, containerMarker: false, cgroup: "0::/"))
+        XCTAssertTrue(VirtualMachine.fromSysctl("1\n"))
+        XCTAssertFalse(VirtualMachine.fromSysctl("0\n"))
+        XCTAssertTrue(VirtualMachine.fromSysctl("kern.hv_vmm_present: 1"))
+        XCTAssertFalse(VirtualMachine.fromSysctl(""))
+        #if targetEnvironment(simulator)
+        XCTAssertTrue(VirtualMachine.detect())
+        #endif
+    }
+
+    func testVersions() {
+        XCTAssertGreaterThan(Licensing.compareVersions("1.10.2", "1.9"), 0)
+        XCTAssertEqual(Licensing.compareVersions("2.0", "2.0.0"), 0)
+        XCTAssertEqual(Licensing.compareVersions("v2.1", "2.1.0-beta"), 0)
+        XCTAssertLessThan(Licensing.compareVersions("2.0.1", "2.1"), 0)
+        XCTAssertTrue(Licensing.isVersion("3.4"))
+        XCTAssertFalse(Licensing.isVersion("beta"))
+        XCTAssertFalse(Licensing.isVersion(""))
+        XCTAssertTrue(Licensing.appVersionAllowed(maxAppVersion: "2.0", appVersion: "2.0.0"))
+        XCTAssertFalse(Licensing.appVersionAllowed(maxAppVersion: "2.0", appVersion: "2.0.1"))
+        XCTAssertTrue(Licensing.appVersionAllowed(maxAppVersion: "2.0", appVersion: nil))
+        XCTAssertTrue(Licensing.appVersionAllowed(maxAppVersion: nil, appVersion: "9.9"))
+    }
+
+    func testTokenRules() throws {
+        let now = Date(), seen = now - 30
+        let otherHost = Fingerprint(machineId: "m", diskId: "d", hostName: "x", boardId: "b", os: "macos")
+        XCTAssertEqual(Licensing.evaluate(try verify([:]), product: "app", machine: otherHost, now: now, lastSeen: seen), .valid)
+        let strict = try verify(["matching": "strict"])
+        XCTAssertEqual(Licensing.evaluate(strict, product: "app", machine: otherHost, now: now, lastSeen: seen), .wrongMachine)
+        XCTAssertEqual(Licensing.evaluate(strict, product: "app", machine: device, now: now, lastSeen: seen), .valid)
+        let loose = Fingerprint(machineId: "z", diskId: "z", hostName: "h", boardId: "z", os: "macos")
+        XCTAssertEqual(Licensing.evaluate(try verify(["matching": "loose"]), product: "app", machine: loose, now: now, lastSeen: seen), .valid)
+
+        let capped = try verify(["maxAppVersion": "2.0"])
+        XCTAssertEqual(Licensing.evaluate(capped, product: "app", machine: device, now: now, lastSeen: seen, appVersion: "2.1"), .appVersionNotAllowed)
+        XCTAssertEqual(Licensing.evaluate(capped, product: "app", machine: device, now: now, lastSeen: seen, appVersion: "2.0.0"), .valid)
+        XCTAssertEqual(Licensing.evaluate(capped, product: "app", machine: device, now: now, lastSeen: seen), .valid)
+
+        let expired = try XCTUnwrap(try verify(["expired": true]))
+        XCTAssertEqual(Licensing.evaluate(expired, product: "app", machine: device, now: now, lastSeen: seen), .valid)
+        XCTAssertTrue(expired.isExpired)
+        XCTAssertNil(expired.expiresAt)
+
+        let end = iso(now + 3 * 86_400)
+        let grace = try XCTUnwrap(try verify(["graceUntil": end, "expiresAt": end]))
+        XCTAssertEqual(Licensing.evaluate(grace, product: "app", machine: device, now: now, lastSeen: seen), .valid)
+        XCTAssertEqual(Licensing.evaluate(grace, product: "app", machine: device, now: now + 4 * 86_400, lastSeen: seen), .expired)
+        XCTAssertTrue(grace.isInGrace)
+        XCTAssertEqual(grace.graceUntil, Licensing.date(end))
+
+        let extra = try XCTUnwrap(try verify(["borrowedUntil": end, "maxUses": 10, "uses": 4, "overage": true, "matching": "loose"]))
+        XCTAssertEqual(extra.borrowedUntil, Licensing.date(end))
+        XCTAssertEqual(extra.maxUses, 10)
+        XCTAssertEqual(extra.uses, 4)
+        XCTAssertTrue(extra.isOverage)
+        XCTAssertEqual(extra.matching, "loose")
+        XCTAssertFalse(extra.isTrial)
+    }
+
+    private final class Server {
+        var calls: [(url: URL, body: [String: Any])] = []
+        var replies: [(Int, [String: Any])] = []
+        var last: [String: Any] { calls.last!.body }
+        var lastPath: String { calls.last!.url.path }
+    }
+
+    private func isClientTime(_ v: Any?) -> Bool {
+        guard let s = v as? String, s.hasSuffix("Z"), let d = Licensing.date(s) else { return false }
+        return abs(d.timeIntervalSinceNow) < 120
+    }
+
+    private func client(_ server: Server, dir: URL, virtualMachine: Bool? = true, detect: Bool = true, refreshOnStartup: Bool = false) throws -> LicenseClient {
+        try LicenseClient(options: .init(serverURL: URL(string: "https://licensing.test")!, vendor: "ten_x", product: "app", appVersion: "1.2.0",
+                                         publicKeyPEM: signer.publicKey.pemRepresentation, storageDirectory: dir, refreshOnStartup: refreshOnStartup,
+                                         fingerprint: device, keyId: "key_1", virtualMachine: virtualMachine, detectVirtualMachine: detect,
+                                         transport: { url, body in
+                                             server.calls.append((url, try JSONSerialization.jsonObject(with: body) as! [String: Any]))
+                                             let r = server.replies.isEmpty ? (500, ["code": "error"] as [String: Any]) : server.replies.removeFirst()
+                                             return (r.0, try JSONSerialization.data(withJSONObject: r.1))
+                                         }))
+    }
+
+    func testRequests() async throws {
+        let server = Server()
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("licenserail-rules-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let c = try client(server, dir: dir)
+
+        let end = iso(Date() + 14 * 86_400)
+        server.replies.append((200, ["token": try sign(["licenseKey": "", "customer": "", "kind": "trial", "trial": true, "expiresAt": end,
+                                                       "refreshAfter": end, "offlineUntil": end])]))
+        let t = await c.startTrial()
+        XCTAssertTrue(t.success, t.message)
+        XCTAssertEqual(server.lastPath, "/api/client/v2/trial")
+        XCTAssertEqual(server.last["keyId"] as? String, "key_1")
+        XCTAssertEqual(server.last["product"] as? String, "app")
+        XCTAssertEqual(server.last["appVersion"] as? String, "1.2.0")
+        XCTAssertEqual(server.last["virtualMachine"] as? Bool, true)
+        XCTAssertTrue(isClientTime(server.last["clientTime"]))
+        XCTAssertNotNil(server.last["fingerprint"] as? [String: Any])
+        XCTAssertEqual(c.license?.isTrial, true)
+        let before = server.calls.count
+        let refreshing = try client(server, dir: dir, refreshOnStartup: true)
+        let checked = await refreshing.check()
+        XCTAssertTrue(checked.isValid)
+        XCTAssertEqual(server.calls.count, before, "a trial is never refreshed")
+        let notFloating = await c.borrow(hours: 2)
+        XCTAssertEqual(notFloating.errorCode, "borrow_not_allowed")
+
+        server.replies.append((403, ["code": "virtual_machine_not_allowed", "message": "No trials on virtual machines."]))
+        let refused = await c.startTrial()
+        XCTAssertEqual(refused.errorCode, "virtual_machine_not_allowed")
+
+        server.replies.append((400, ["code": "bad_request", "message": "This is a floating license; check it out instead."]))
+        server.replies.append((200, ["token": try sign(["floating": true])]))
+        let a = await c.activate(licenseKey: "LR-TEST")
+        XCTAssertTrue(a.success, a.message)
+        for call in server.calls.suffix(2) {
+            XCTAssertEqual(call.body["virtualMachine"] as? Bool, true)
+            XCTAssertTrue(isClientTime(call.body["clientTime"]))
+        }
+        XCTAssertEqual(server.lastPath, "/api/client/v2/floating/checkout")
+
+        server.replies.append((200, ["token": try sign(["floating": true])]))
+        try await c.refresh()
+        XCTAssertEqual(server.lastPath, "/api/client/v2/floating/heartbeat")
+        XCTAssertTrue(isClientTime(server.last["clientTime"]))
+        server.replies.append((403, ["code": "clock_offset", "message": "Wrong clock."]))
+        try await c.refresh()
+        XCTAssertEqual(c.lastErrorCode, "clock_offset")
+        XCTAssertNotNil(c.license)
+
+        let until = iso(Date() + 8 * 3600)
+        server.replies.append((200, ["token": try sign(["floating": true, "borrowedUntil": until])]))
+        let b = await c.borrow(hours: 8)
+        XCTAssertTrue(b.success, b.message)
+        XCTAssertEqual(server.lastPath, "/api/client/v2/floating/borrow")
+        XCTAssertEqual(server.last["hours"] as? Int, 8)
+        XCTAssertEqual(server.last["appVersion"] as? String, "1.2.0")
+        XCTAssertTrue(isClientTime(server.last["clientTime"]))
+        XCTAssertEqual(c.license?.borrowedUntil, Licensing.date(until))
+        server.replies.append((400, ["code": "borrow_not_allowed", "message": "Up to 4 hours."]))
+        let tooLong = await c.borrow(hours: 100)
+        XCTAssertEqual(tooLong.errorCode, "borrow_not_allowed")
+        XCTAssertNotNil(c.license)
+
+        server.replies.append((200, ["uses": 3, "maxUses": 10]))
+        let u = await c.consume(count: 3)
+        XCTAssertTrue(u.success)
+        XCTAssertEqual(u.uses, 3)
+        XCTAssertEqual(u.maxUses, 10)
+        XCTAssertEqual(server.lastPath, "/api/client/v2/use")
+        XCTAssertEqual(server.last["count"] as? Int, 3)
+        server.replies.append((403, ["code": "use_limit_reached", "message": "All uses of this license are used up."]))
+        let full = await c.consume()
+        XCTAssertEqual(full.errorCode, "use_limit_reached")
+        XCTAssertEqual(server.last["count"] as? Int, 1)
+
+        let dir2 = dir.appendingPathComponent("off")
+        let off = try client(server, dir: dir2, virtualMachine: nil, detect: false)
+        server.replies.append((200, ["token": try sign([:])]))
+        let activated = await off.activate(licenseKey: "LR-TEST")
+        XCTAssertTrue(activated.success, activated.message)
+        XCTAssertNil(server.last["virtualMachine"])
+        XCTAssertNil(off.virtualMachine)
+        server.replies.append((200, ["token": try sign([:])]))
+        try await off.refresh(anomalies: ["clock_rollback"])
+        XCTAssertEqual(server.lastPath, "/api/client/v2/refresh")
+        XCTAssertTrue(isClientTime(server.last["clientTime"]))
+        server.replies.append((403, ["code": "device_banned", "message": "This device may not use the license."]))
+        let banned = await off.activate(licenseKey: "LR-TEST")
+        XCTAssertEqual(banned.errorCode, "device_banned")
+        XCTAssertNotNil(off.license)
+    }
+}

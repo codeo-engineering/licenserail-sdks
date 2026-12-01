@@ -13,9 +13,24 @@ public struct Fingerprint: Codable, Equatable {
         self.machineId = machineId; self.diskId = diskId; self.hostName = hostName; self.boardId = boardId; self.os = os
     }
 
-    /// Whether `presented` is the device this (registered) fingerprint was issued for.
-    public func matches(_ presented: Fingerprint) -> Bool {
+    /// Platforms whose apps run inside a host (an installation, not a computer); they always match exactly.
+    public static let hostPlatforms: Set<String> = ["youtrack"]
+
+    var isHostInstallation: Bool { os.map { Fingerprint.hostPlatforms.contains($0.lowercased()) } ?? false }
+
+    /// Whether `presented` is the device this (registered) fingerprint was issued for. `strategy` is the token's `matching`:
+    /// nil/"default" (board id + one other, or 2 of 3), "strict" (every registered part equal) or "loose" (any one part).
+    public func matches(_ presented: Fingerprint, strategy: String? = nil) -> Bool {
+        if isHostInstallation || presented.isHostInstallation {
+            return os?.lowercased() == presented.os?.lowercased() && os != nil && Licensing.same(machineId, presented.machineId)
+        }
         if let a = os, let b = presented.os, !a.isEmpty, !b.isEmpty, a.lowercased() != b.lowercased() { return false }
+        if strategy == "strict" || strategy == "loose" {
+            let parts = [(machineId, presented.machineId), (diskId, presented.diskId), (hostName, presented.hostName), (boardId, presented.boardId)]
+            let registered = parts.filter { Licensing.available($0.0) }
+            let equal = registered.filter { Licensing.same($0.0, $0.1) }.count
+            return strategy == "strict" ? !registered.isEmpty && equal == registered.count : equal > 0
+        }
         var n = 0
         if Licensing.same(machineId, presented.machineId) { n += 1 }
         if Licensing.same(diskId, presented.diskId) { n += 1 }
@@ -42,6 +57,24 @@ public struct LicensePayload {
     public var isTest: Bool { json["test"] as? Bool == true }
     public var isFloating: Bool { json["floating"] as? Bool == true }
     public func hasFeature(_ code: String) -> Bool { entitlements.contains(code) }
+    /// A keyless trial (startTrial): valid until expiresAt, never refreshed.
+    public var isTrial: Bool { json["trial"] as? Bool == true || kind == "trial" }
+    /// Device matching applied offline: "strict", "loose" or nil (default).
+    public var matching: String? { json["matching"] as? String }
+    /// The newest app version this license may run (nil = any).
+    public var maxAppVersion: String? { json["maxAppVersion"] as? String }
+    /// The license has expired but keeps working (expiration strategy maintain or allow); expiresAt is then nil.
+    public var isExpired: Bool { json["expired"] as? Bool == true }
+    /// The license expired and works until this time (grace period); nil when not in grace.
+    public var graceUntil: Date? { Licensing.date(json["graceUntil"]) }
+    public var isInGrace: Bool { graceUntil != nil }
+    /// Floating: the seat is borrowed for offline use until this time.
+    public var borrowedUntil: Date? { Licensing.date(json["borrowedUntil"]) }
+    /// Use counting: the license's limit and the uses so far when the token was issued (nil = not counted).
+    public var maxUses: Int? { json["maxUses"] as? Int }
+    public var uses: Int? { json["uses"] as? Int }
+    /// More devices are active than the license's seats (overdraft).
+    public var isOverage: Bool { json["overage"] as? Bool == true }
 
     init?(data: Data) {
         guard let j = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
@@ -65,6 +98,8 @@ public struct LicensePayload {
 public enum LicenseStatus: String {
     case valid = "Valid", missing = "Missing", invalidSignature = "InvalidSignature", wrongProduct = "WrongProduct", wrongMachine = "WrongMachine"
     case expired = "Expired", offlineTooLong = "OfflineTooLong", clockTampered = "ClockTampered", unverified = "Unverified", suspended = "Suspended"
+    /// This app version is newer than the license's maxAppVersion.
+    case appVersionNotAllowed = "AppVersionNotAllowed"
 }
 
 public enum Licensing {
@@ -117,12 +152,43 @@ public enum Licensing {
         return digest.map { String(format: "%02x", $0) }.joined()
     }
 
-    /// The offline check (identical in every SDK).
-    public static func evaluate(_ p: LicensePayload?, product: String, machine: Fingerprint, now: Date, lastSeen: Date?) -> LicenseStatus {
+    /// "1.10.2" > "1.9"; missing parts are 0; a leading v and anything after the numbers (-beta, +build) are ignored.
+    public static func compareVersions(_ a: String, _ b: String) -> Int {
+        let x = versionParts(a), y = versionParts(b)
+        for i in 0..<max(x.count, y.count) {
+            let l = i < x.count ? x[i] : 0, r = i < y.count ? y[i] : 0
+            if l != r { return l < r ? -1 : 1 }
+        }
+        return 0
+    }
+
+    /// A version the server compares: starts with a digit, at most 50 characters.
+    public static func isVersion(_ v: String?) -> Bool {
+        guard let v, !v.isEmpty, v.count <= 50, let first = v.trimmingCharacters(in: .whitespaces).first, first.isASCII, first.isNumber else { return false }
+        return !versionParts(v).isEmpty
+    }
+
+    static func versionParts(_ v: String) -> [Int] {
+        let t = v.trimmingCharacters(in: .whitespaces).drop(while: { $0 == "v" || $0 == "V" })
+        let core = t.prefix(while: { ($0.isASCII && $0.isNumber) || $0 == "." })
+        return core.split(separator: ".").map { Int($0) ?? 0 }
+    }
+
+    /// False when `appVersion` is newer than `maxAppVersion` (either one missing or not a version: allowed).
+    public static func appVersionAllowed(maxAppVersion: String?, appVersion: String?) -> Bool {
+        guard let max = maxAppVersion, let app = appVersion, isVersion(max), isVersion(app) else { return true }
+        return compareVersions(app, max) <= 0
+    }
+
+    /// The offline check (identical in every SDK). The token's `matching` is applied, and `appVersion` (nil = not checked) against
+    /// its maxAppVersion. Tokens with `expired: true` (maintain/allow) or `graceUntil` stay valid.
+    public static func evaluate(_ p: LicensePayload?, product: String, machine: Fingerprint, now: Date, lastSeen: Date?,
+                                appVersion: String? = nil) -> LicenseStatus {
         guard let p else { return .invalidSignature }
         if p.product.lowercased() != product.lowercased() { return .wrongProduct }
-        if !p.fingerprint.matches(machine) { return .wrongMachine }
+        if !p.fingerprint.matches(machine, strategy: p.matching) { return .wrongMachine }
         if p.suspended { return .suspended }
+        if !appVersionAllowed(maxAppVersion: p.maxAppVersion, appVersion: appVersion) { return .appVersionNotAllowed }
         guard let seen = lastSeen else { return .unverified }
         if now.addingTimeInterval(86_400) < p.issuedAt || now.addingTimeInterval(600) < seen { return .clockTampered }
         if let e = p.expiresAt, now >= e { return .expired }

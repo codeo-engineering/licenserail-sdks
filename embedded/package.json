@@ -22,7 +22,7 @@
   "sideEffects": false,
   "scripts": {
     "build": "tsc -p tsconfig.json && tsc -p tsconfig.cjs.json && node scripts/cjs-package.mjs",
-    "test": "npm run build && node --test test/"
+    "test": "npm run build && node --test"
   },
   "devDependencies": {
     "@types/node": "^20.11.0",

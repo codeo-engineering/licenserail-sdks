@@ -85,7 +85,7 @@ export function createLicenseClient(o: ClientOptions) {
     const { token, lastSeen } = await load()
     if (!token) return { status: 'Missing', payload: null, summary: null }
     const payload = await verifyTokenAsync(token, o.publicKeyPem)
-    const status = evaluate(payload, o.product, o.fingerprint, now(), lastSeen)
+    const status = evaluate(payload, o.product, o.fingerprint, now(), lastSeen, o.appVersion)
     if (status === 'Valid') await o.storage.set(key('lastSeen'), String(now().getTime()))
     return { status, payload, summary: payload ? summarize(payload, o.hostUsers?.()) : null }
   }
@@ -119,14 +119,14 @@ export function createLicenseClient(o: ClientOptions) {
     /** Activates a license key on this device or installation. */
     async activate(licenseKey: string, floating = false): Promise<ActionResult> {
       return (await unidentified()) ?? accept(await send(activateRequest({
-        ...target, licenseKey, machineName: o.machineName, appVersion: o.appVersion, hostUsers: o.hostUsers?.(), floating,
+        ...target, licenseKey, machineName: o.machineName, appVersion: o.appVersion, hostUsers: o.hostUsers?.(), floating, clientTime: now(),
       })))
     },
 
     /** Starts (or gets back) this device's or installation's keyless trial; apps inside a host pass the installation. */
     async startTrial(keyId: string, host?: TrialHost): Promise<ActionResult> {
       return (await unidentified()) ?? accept(await send(trialRequest({
-        ...target, keyId, machineName: o.machineName, appVersion: o.appVersion, hostUsers: o.hostUsers?.(), host,
+        ...target, keyId, machineName: o.machineName, appVersion: o.appVersion, hostUsers: o.hostUsers?.(), host, clientTime: now(),
       })))
     },
 
@@ -138,7 +138,7 @@ export function createLicenseClient(o: ClientOptions) {
       const due = refreshDueAt(current.payload)
       if (!force && (!due || due.getTime() > now().getTime())) return { ok: true, state: current }
       return accept(await send(refreshRequest({
-        ...target, token, appVersion: o.appVersion, hostUsers: o.hostUsers?.(), floating: current.payload.floating === true,
+        ...target, token, appVersion: o.appVersion, hostUsers: o.hostUsers?.(), floating: current.payload.floating === true, clientTime: now(),
       })))
     },
 

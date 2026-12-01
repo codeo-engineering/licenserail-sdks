@@ -6,9 +6,9 @@ export { sha256 } from './sha256.js'
 export { verifyP256, parsePublicKey } from './p256.js'
 export { verifyToken, verifyTokenAsync, decodeTokenUnverified, type Fingerprint, type LicensePayload } from './token.js'
 export { hashComponent, installationFingerprint, fingerprintMatches, isHostInstallation, HOST_PLATFORMS, UNAVAILABLE, type ComponentPart } from './fingerprint.js'
-export { evaluate, summarize, hasFeature, type LicenseStatus, type LicenseSummary } from './evaluate.js'
+export { evaluate, summarize, hasFeature, compareVersions, isVersion, appVersionAllowed, type LicenseStatus, type LicenseSummary } from './evaluate.js'
 export {
   activateRequest, refreshRequest, deactivateRequest, trialRequest, readResponse, refreshDueAt, REVOKING_CODES, INSTALLATION_HEADER,
-  type HttpRequestDescription, type ActivateOptions, type RefreshOptions, type TrialOptions, type ClientResponse, type Target,
+  type HttpRequestDescription, type ActivateOptions, type RefreshOptions, type TrialOptions, type ClientResponse, type Target, type ClientTime,
 } from './protocol.js'
 export { createLicenseClient, type ClientOptions, type LicenseStorage, type Transport, type LicenseState, type ActionResult, type LicenseClient } from './client.js'

@@ -37,6 +37,21 @@ export interface LicensePayload {
   hostUserPolicy?: 'block' | 'warn' | 'report' | string
   /** The server saw more host users than allowed and the policy is "warn": show a warning. */
   hostUsersExceeded?: boolean
+  /** Device matching applied offline: 'strict' or 'loose'; absent = default. Installations always match exactly. */
+  matching?: string
+  /** The newest app version this license may run; absent = any. */
+  maxAppVersion?: string
+  /** The license has expired but its strategy keeps it working (maintain or allow); expiresAt is then absent. */
+  expired?: boolean
+  /** The license expired and works until this time (grace); expiresAt is the same moment. */
+  graceUntil?: string
+  /** Floating: the seat is borrowed for offline use until this time. */
+  borrowedUntil?: string
+  /** Use counting: the license's limit, and the uses when the token was issued. */
+  maxUses?: number
+  uses?: number
+  /** More devices are active than the license's seats (overdraft). */
+  overage?: boolean
   [field: string]: unknown
 }
 

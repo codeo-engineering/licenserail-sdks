@@ -12,19 +12,52 @@ export type LicenseStatus =
   | 'ClockTampered'
   | 'Unverified'
   | 'Suspended'
+  /** The app is newer than the license's maxAppVersion. */
+  | 'AppVersionNotAllowed'
 
 const CLOCK_TOLERANCE_MS = 10 * 60 * 1000
 const ISSUED_AT_TOLERANCE_MS = 24 * 60 * 60 * 1000
 
+function versionParts(v: string): number[] {
+  const core = (/^[\d.]*/.exec(v.trim().replace(/^[vV]+/, '')) as RegExpExecArray)[0]
+  return core.split('.').filter((p) => p !== '').map((p) => (/^\d{1,9}$/.test(p) ? Number(p) : 0))
+}
+
+/** A dotted version the server compares (starts with a digit, at most 50 characters). */
+export function isVersion(v: string | null | undefined): v is string {
+  return typeof v === 'string' && v.length > 0 && v.length <= 50 && /^\d/.test(v.trim()) && versionParts(v).length > 0
+}
+
+/** "1.10.2" > "1.9"; missing parts are 0; anything after the numbers (-beta, +build) is ignored. Same as the server. */
+export function compareVersions(a: string, b: string): number {
+  const x = versionParts(a)
+  const y = versionParts(b)
+  for (let i = 0; i < Math.max(x.length, y.length); i++) {
+    const d = (i < x.length ? x[i] : 0) - (i < y.length ? y[i] : 0)
+    if (d !== 0) return d < 0 ? -1 : 1
+  }
+  return 0
+}
+
+/** Whether `appVersion` may run under a license limited to `maxAppVersion` (unknown or missing versions aren't refused). */
+export function appVersionAllowed(maxAppVersion: string | null | undefined, appVersion: string | null | undefined): boolean {
+  return !isVersion(maxAppVersion) || !isVersion(appVersion) || compareVersions(appVersion, maxAppVersion) <= 0
+}
+
 /**
  * The offline check, identical in every SDK (shared test vectors). `lastSeen` is the last time the app ran with this license;
- * without one the license is Unverified until the next online check.
+ * without one the license is Unverified until the next online check. `appVersion` (optional) is checked against the token's
+ * `maxAppVersion`; the token's `matching` is applied to the device. Grace (`graceUntil`) and expired-but-kept licenses
+ * (`expired: true`) need nothing extra: the server sets `expiresAt` to the end of grace, or leaves it out.
  */
-export function evaluate(payload: LicensePayload | null, product: string, machine: Fingerprint, now: Date, lastSeen: Date | null): LicenseStatus {
+export function evaluate(
+  payload: LicensePayload | null, product: string, machine: Fingerprint, now: Date, lastSeen: Date | null, appVersion?: string | null,
+): LicenseStatus {
   if (!payload) return 'InvalidSignature'
   if (payload.product.toLowerCase() !== product.toLowerCase()) return 'WrongProduct'
-  if (!fingerprintMatches(payload.fingerprint, machine)) return 'WrongMachine'
+  if (!fingerprintMatches(payload.fingerprint, machine, payload.matching)) return 'WrongMachine'
   if (payload.suspended) return 'Suspended'
+  if (!appVersionAllowed(payload.maxAppVersion, appVersion)) return 'AppVersionNotAllowed'
   if (!lastSeen) return 'Unverified'
   const t = now.getTime()
   if (t + ISSUED_AT_TOLERANCE_MS < Date.parse(payload.issuedAt) || t + CLOCK_TOLERANCE_MS < lastSeen.getTime()) return 'ClockTampered'
@@ -44,6 +77,22 @@ export interface LicenseSummary {
   hostUserPolicy: string | null
   /** True when the server flagged the host user limit (policy "warn"), or `hostUsers` is above the limit. */
   hostUsersOverLimit: boolean
+  /** Device matching applied offline: 'default', 'strict' or 'loose'. */
+  matching: string
+  /** The newest app version this license may run; null = any. */
+  maxAppVersion: string | null
+  /** The license has expired but keeps working (expiration strategy maintain or allow): show a renewal notice. */
+  expired: boolean
+  /** The license expired and works until graceUntil (grace period). */
+  inGrace: boolean
+  graceUntil: Date | null
+  /** Floating: the seat is borrowed for offline use until this time. */
+  borrowedUntil: Date | null
+  /** Use counting: the license's limit, and the uses when the token was issued. */
+  maxUses: number | null
+  uses: number | null
+  /** More devices or installations are active than the license's seats (overdraft). */
+  overage: boolean
 }
 
 export function summarize(payload: LicensePayload, hostUsers?: number | null): LicenseSummary {
@@ -57,6 +106,15 @@ export function summarize(payload: LicensePayload, hostUsers?: number | null): L
     maxHostUsers: max,
     hostUserPolicy: max === null ? null : (payload.hostUserPolicy ?? 'block'),
     hostUsersOverLimit: payload.hostUsersExceeded === true || (max !== null && typeof hostUsers === 'number' && hostUsers > max),
+    matching: typeof payload.matching === 'string' ? payload.matching : 'default',
+    maxAppVersion: typeof payload.maxAppVersion === 'string' ? payload.maxAppVersion : null,
+    expired: payload.expired === true,
+    inGrace: !!payload.graceUntil,
+    graceUntil: payload.graceUntil ? new Date(payload.graceUntil) : null,
+    borrowedUntil: payload.borrowedUntil ? new Date(payload.borrowedUntil) : null,
+    maxUses: typeof payload.maxUses === 'number' ? payload.maxUses : null,
+    uses: typeof payload.uses === 'number' ? payload.uses : null,
+    overage: payload.overage === true,
   }
 }
 

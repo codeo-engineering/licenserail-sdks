@@ -105,6 +105,7 @@ test('activation sends the key as a secret header, the installation and the user
   assert.equal(body.fingerprint.os, 'youtrack')
   assert.equal(body.hostUsers, 12)
   assert.equal(body.licenseKey, undefined)
+  assert.ok(Math.abs(Date.parse(body.clientTime) - Date.now()) < 60_000)   // the server checks the clock
   assert.ok(call.headers['LicenseRail-Installation'].startsWith('youtrack:'))
   assert.equal(c.response.body.pending, 'activate')
 
@@ -133,6 +134,27 @@ test('a due refresh is scheduled once from any handler and keeps the license on 
   endpoint('status', 'GET').handle(after)
   assert.equal(after.response.body.valid, true)
   assert.equal(after.response.body.lastError.code, 'network_error')
+})
+
+test('license rules: maxAppVersion refuses a newer app, expired and grace licenses keep working and are shown', () => {
+  report.asyncFunctions.licenserailRefresh(ctx())
+  assert.ok(JSON.parse(calls.at(-1).payload).clientTime)
+  deliver(200, { token: token({ maxAppVersion: '0.9' }) })   // the example app is 1.0.0
+  const tooNew = ctx()
+  endpoint('status', 'GET').handle(tooNew)
+  assert.equal(tooNew.response.body.status, 'AppVersionNotAllowed')
+  assert.equal(tooNew.response.body.maxAppVersion, '0.9')
+  assert.equal(lr.check(ctx()).valid, false)
+
+  const graceUntil = new Date(Date.now() + 3 * 86400000).toISOString()
+  deliver(200, { token: token({ expired: true, maxUses: 50, uses: 4 }) })
+  const kept = ctx()
+  endpoint('status', 'GET').handle(kept)
+  assert.deepEqual([kept.response.body.valid, kept.response.body.expired, kept.response.body.maxUses, kept.response.body.uses], [true, true, 50, 4])
+  deliver(200, { token: token({ expiresAt: graceUntil, graceUntil }) })
+  const grace = ctx()
+  endpoint('status', 'GET').handle(grace)
+  assert.deepEqual([grace.response.body.valid, grace.response.body.inGrace, grace.response.body.graceUntil], [true, true, graceUntil])
 })
 
 test('a revoked license is removed; a trial uses the key id and no key', () => {

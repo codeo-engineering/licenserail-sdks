@@ -84,6 +84,19 @@ Fingerprint collect_fingerprint(const std::string& vendor, const std::string& pr
             hash_component(vendor, product, "board", board), os};
 }
 
+bool detect_virtual_machine() {
+#ifdef _WIN32
+    return vm::from_windows(run("powershell -NoProfile -Command \"$c = Get-CimInstance Win32_ComputerSystem; $c.Manufacturer; $c.Model\""));
+#elif defined(__APPLE__)
+    return vm::from_sysctl(run("sysctl -n kern.hv_vmm_present 2>/dev/null"));
+#else
+    std::error_code ec;
+    bool marker = fs::exists("/.dockerenv", ec) || fs::exists("/run/.containerenv", ec);
+    return vm::from_linux(read_file("/sys/class/dmi/id/sys_vendor").value_or(""), read_file("/sys/class/dmi/id/product_name").value_or(""),
+                          read_file("/proc/cpuinfo").value_or(""), marker, read_file("/proc/1/cgroup").value_or(""));
+#endif
+}
+
 #ifdef LICENSERAIL_WITH_CURL
 static size_t collect(char* ptr, size_t size, size_t n, void* user) {
     static_cast<std::string*>(user)->append(ptr, size * n);
@@ -132,6 +145,15 @@ Client::Client(Options o) : options_(std::move(o)) {
     fp_ = options_.fingerprint;
 }
 
+std::optional<bool> Client::virtual_machine() {
+    if (!virtual_machine_checked_) {
+        virtual_machine_ = options_.virtual_machine ? options_.virtual_machine
+                           : options_.detect_virtual_machine ? std::optional<bool>(detect_virtual_machine()) : std::nullopt;
+        virtual_machine_checked_ = true;
+    }
+    return virtual_machine_;
+}
+
 const Fingerprint& Client::fp() {
     if (!fp_) fp_ = collect_fingerprint(options_.vendor, options_.product);
     return *fp_;
@@ -173,7 +195,7 @@ CheckResult Client::evaluate_local() {
     license_ = verify_token(token, options_.public_key_pem);
     auto last = decode_history(read("license.seen"));
     int64_t now = now_ms();
-    Status s = evaluate(license_, options_.product, *fp_, now, last);
+    Status s = evaluate(license_, options_.product, *fp_, now, last, options_.app_version);
     if ((s == Status::Valid || s == Status::Expired || s == Status::OfflineTooLong) && (!last || now > *last)) write("license.seen", encode_history(now));
     return {s, license_};
 }
@@ -181,8 +203,14 @@ CheckResult Client::evaluate_local() {
 CheckResult Client::check() {
     CheckResult r = evaluate_local();
     bool due = r.valid() && (options_.refresh_on_startup || now_ms() >= r.license->refresh_after_ms);
-    if (due || r.status == Status::Expired || r.status == Status::Suspended || r.status == Status::OfflineTooLong ||
-        r.status == Status::ClockTampered || r.status == Status::Unverified) {
+    if (r.license && r.license->is_trial()) {
+        // A trial is never refreshed: its token is valid until it ends. Only the run history needs the server: ask for the trial again.
+        if (r.status == Status::Unverified || r.status == Status::ClockTampered) {
+            start_trial();
+            r = evaluate_local();
+        }
+    } else if (due || r.status == Status::Expired || r.status == Status::Suspended || r.status == Status::OfflineTooLong ||
+               r.status == Status::ClockTampered || r.status == Status::Unverified || r.status == Status::AppVersionNotAllowed) {
         std::vector<std::string> anomalies;
         if (r.status == Status::ClockTampered) anomalies.push_back("clock_rollback");
         if (r.status == Status::Unverified) anomalies.push_back("history_missing");
@@ -209,6 +237,8 @@ ActivationResult Client::activate(const std::string& key, const std::string& mac
     std::string name = !machine_name.empty() ? machine_name : !options_.machine_name.empty() ? options_.machine_name : "Device";
     json body = {{"licenseKey", key}, {"product", options_.product}, {"fingerprint", fp_json(fp())}, {"machineName", name},
                  {"appVersion", options_.app_version}};
+    if (auto v = virtual_machine()) body["virtualMachine"] = *v;
+    body["clientTime"] = format_time(now_ms());
     HttpResponse r = post("/api/client/v2/activate", body.dump());
     json j = json::parse(r.body, nullptr, false);
     if (r.status == 400 && text(j, "message").find("floating") != std::string::npos) {
@@ -226,6 +256,10 @@ ActivationResult Client::deactivate() {
     std::string token = read("license.lic");
     if (token.empty()) return {true, "", "There is no license on this device."};
     auto p = verify_token(token, options_.public_key_pem);
+    if (p && p->is_trial()) {  // a trial has no seat to free
+        remove("license.lic");
+        return {true, "", "The license has been removed from this device."};
+    }
     json body = {{"token", token}, {"fingerprint", fp_json(fp())}};
     HttpResponse r = post(p && p->floating ? "/api/client/v2/floating/release" : "/api/client/v2/deactivate", body.dump());
     if (r.status == 0) return {false, "network", "Removing the license needs an internet connection."};
@@ -242,9 +276,11 @@ bool Client::refresh(const std::vector<std::string>& anomalies) {
     auto p = verify_token(token, options_.public_key_pem);
     json body = {{"token", token}, {"fingerprint", fp_json(fp())}, {"appVersion", options_.app_version}};
     body["anomalies"] = anomalies.empty() ? json(nullptr) : json(anomalies);
+    body["clientTime"] = format_time(now_ms());
     HttpResponse r = post(p && p->floating ? "/api/client/v2/floating/heartbeat" : "/api/client/v2/refresh", body.dump());
     if (r.status == 0) return false;
     json j = json::parse(r.body, nullptr, false);
+    last_error_code_ = is_ok(r.status) ? "" : text(j, "code", "error");
     if (is_ok(r.status)) return save_if_valid(text(j, "token"));
     std::string code = text(j, "code");
     if (is_revoking_code(code) || code == "lease_expired") {
@@ -252,6 +288,55 @@ bool Client::refresh(const std::vector<std::string>& anomalies) {
         last_server_message_ = text(j, "message");
     }
     return false;
+}
+
+ActivationResult Client::start_trial(const std::string& key_id) {
+    std::string id = !key_id.empty() ? key_id : options_.key_id;
+    if (id.empty()) return {false, "bad_request", "Set key_id in the options to start a trial."};
+    if (!fp().matches(fp())) return {false, "device_not_identified", "This device can't be identified, so a trial can't start on it."};
+    json body = {{"keyId", id}, {"product", options_.product}, {"fingerprint", fp_json(fp())},
+                 {"machineName", !options_.machine_name.empty() ? options_.machine_name : "Device"}, {"appVersion", options_.app_version}};
+    if (auto v = virtual_machine()) body["virtualMachine"] = *v;
+    body["clientTime"] = format_time(now_ms());
+    HttpResponse r = post("/api/client/v2/trial", body.dump());
+    if (r.status == 0) return {false, "network", "Could not connect to the license server."};
+    json j = json::parse(r.body, nullptr, false);
+    if (!is_ok(r.status)) return {false, text(j, "code", "error"), text(j, "message", "Server error.")};
+    if (!save_if_valid(text(j, "token"))) return {false, "invalid_token", "The server returned an invalid license."};
+    CheckResult c = evaluate_local();
+    return c.valid() ? ActivationResult{true, "", "The trial has started."} : ActivationResult{false, to_string(c.status), to_string(c.status)};
+}
+
+ActivationResult Client::borrow(int hours) {
+    std::string token = read("license.lic");
+    if (token.empty()) return {false, "no_license", "There is no license on this device."};
+    auto p = verify_token(token, options_.public_key_pem);
+    if (p && !p->floating) return {false, "borrow_not_allowed", "Only a floating license can be borrowed."};
+    json body = {{"token", token}, {"fingerprint", fp_json(fp())}, {"hours", hours}, {"appVersion", options_.app_version},
+                 {"clientTime", format_time(now_ms())}};
+    HttpResponse r = post("/api/client/v2/floating/borrow", body.dump());
+    if (r.status == 0) return {false, "network", "Borrowing the license needs an internet connection."};
+    json j = json::parse(r.body, nullptr, false);
+    if (!is_ok(r.status)) {
+        std::string code = text(j, "code", "error");
+        if (is_revoking_code(code) || code == "lease_expired") remove("license.lic");
+        return {false, code, text(j, "message", "Server error.")};
+    }
+    if (!save_if_valid(text(j, "token"))) return {false, "invalid_token", "The server returned an invalid license."};
+    return {true, "", "The license is borrowed for offline use."};
+}
+
+UseResult Client::consume(int count) {
+    std::string token = read("license.lic");
+    if (token.empty()) return {false, 0, 0, "no_license", "There is no license on this device."};
+    json body = {{"token", token}, {"fingerprint", fp_json(fp())}, {"count", count}};
+    HttpResponse r = post("/api/client/v2/use", body.dump());
+    if (r.status == 0) return {false, 0, 0, "network", "Could not connect to the license server."};
+    json j = json::parse(r.body, nullptr, false);
+    if (!is_ok(r.status)) return {false, 0, 0, text(j, "code", "error"), text(j, "message", "Server error.")};
+    int uses = j.is_object() && j.contains("uses") && j["uses"].is_number_integer() ? j["uses"].get<int>() : 0;
+    int max = j.is_object() && j.contains("maxUses") && j["maxUses"].is_number_integer() ? j["maxUses"].get<int>() : 0;
+    return {true, uses, max, "", std::to_string(uses) + " of " + std::to_string(max) + " uses."};
 }
 
 bool Client::save_if_valid(const std::string& token) {

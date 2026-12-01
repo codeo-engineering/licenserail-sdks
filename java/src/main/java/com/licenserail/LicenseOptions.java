@@ -6,7 +6,8 @@ import java.util.function.Supplier;
 
 /** Client options; build with {@link #builder()}. */
 public record LicenseOptions(String serverUrl, String vendor, String product, String publicKeyPem, String appVersion, Path storageDir, boolean refreshOnStartup,
-                             Duration timeout, String machineName, Supplier<Licensing.Fingerprint> fingerprint) {
+                             Duration timeout, String machineName, Supplier<Licensing.Fingerprint> fingerprint, String keyId, Boolean virtualMachine,
+                             boolean detectVirtualMachine) {
 
     public static Builder builder() { return new Builder(); }
 
@@ -16,6 +17,9 @@ public record LicenseOptions(String serverUrl, String vendor, String product, St
         private boolean refreshOnStartup;
         private Duration timeout = LicenseClient.defaultTimeout();
         private Supplier<Licensing.Fingerprint> fingerprint;
+        private String keyId;
+        private Boolean virtualMachine;
+        private boolean detectVirtualMachine = true;
 
         public Builder serverUrl(String v) { serverUrl = v; return this; }
         /** Your organization ID from the dashboard (ten_...; part of every device identity). */
@@ -29,11 +33,18 @@ public record LicenseOptions(String serverUrl, String vendor, String product, St
         public Builder machineName(String v) { machineName = v; return this; }
         /** Custom device id (Android: an app-scoped install id hashed with Licensing.hashComponent). */
         public Builder fingerprint(Supplier<Licensing.Fingerprint> v) { fingerprint = v; return this; }
+        /** The environment's signing key id (public; from the dashboard or {@code licenserail init}); needed by startTrial(). */
+        public Builder keyId(String v) { keyId = v; return this; }
+        /** Sends this instead of detecting whether the app runs on a virtual machine or in a container. */
+        public Builder virtualMachine(Boolean v) { virtualMachine = v; return this; }
+        /** false: no detection, and no virtualMachine field in requests (the server treats it as not checked). Default true. */
+        public Builder detectVirtualMachine(boolean v) { detectVirtualMachine = v; return this; }
 
         public LicenseOptions build() {
             if (serverUrl == null || vendor == null || product == null || publicKeyPem == null)
                 throw new IllegalArgumentException("serverUrl, vendor, product and publicKeyPem are required");
-            return new LicenseOptions(serverUrl, vendor, product, publicKeyPem, appVersion, storageDir, refreshOnStartup, timeout, machineName, fingerprint);
+            return new LicenseOptions(serverUrl, vendor, product, publicKeyPem, appVersion, storageDir, refreshOnStartup, timeout, machineName, fingerprint, keyId,
+                virtualMachine, detectVirtualMachine);
         }
     }
 }

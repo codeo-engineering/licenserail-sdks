@@ -31,6 +31,11 @@ class Vectors(unittest.TestCase):
         for c in load("match.json")["cases"]:
             self.assertEqual(fingerprint_matches(Fingerprint.from_json(c["registered"]), Fingerprint.from_json(c["presented"])), c["matches"], c["name"])
 
+    def test_match_strategies(self):
+        for c in load("match-strategies.json")["cases"]:
+            got = fingerprint_matches(Fingerprint.from_json(c["registered"]), Fingerprint.from_json(c["presented"]), c["strategy"])
+            self.assertEqual(got, c["matches"], c["name"])
+
     def test_evaluate(self):
         v = load("evaluate.json")
         for c in v["cases"]:

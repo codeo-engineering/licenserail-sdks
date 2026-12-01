@@ -32,6 +32,12 @@ type Options struct {
 	Fingerprint func() Fingerprint
 	// Now overrides the clock (tests).
 	Now func() time.Time
+	// KeyID is the environment's signing key id from the dashboard (public); StartTrial needs it.
+	KeyID string
+	// VirtualMachine overrides virtual machine detection (nil: detected). Sent with activations, checkouts and trials.
+	VirtualMachine *bool
+	// DisableVirtualMachineDetection sends no "virtualMachine" at all unless VirtualMachine is set.
+	DisableVirtualMachineDetection bool
 }
 
 // Result of an activation or deactivation.
@@ -39,6 +45,55 @@ type Result struct {
 	Success   bool
 	ErrorCode string
 	Message   string
+}
+
+// UseResult is the result of Consume: the license's uses so far and its limit.
+type UseResult struct {
+	Success   bool
+	ErrorCode string
+	Message   string
+	Uses      int
+	MaxUses   int
+}
+
+// ErrorMessages are fallback texts for server error codes (the server's own message is used when it sends one).
+var ErrorMessages = map[string]string{
+	"license_not_found":           "The license key was not found.",
+	"license_suspended":           "The license has been suspended.",
+	"license_expired":             "The license has expired.",
+	"license_revoked":             "The license has been revoked.",
+	"activation_revoked":          "The license was removed from this device.",
+	"wrong_machine":               "The license belongs to another device.",
+	"invalid_token":               "The license file is invalid. Activate it again.",
+	"seat_limit_reached":          "The license is already in use on its maximum number of devices.",
+	"lease_expired":               "The floating license lease has expired.",
+	"device_not_identified":       "This device can't be identified, so a license can't be activated on it.",
+	"trial_unavailable":           "This software has no trial. Contact your software vendor.",
+	"trial_ended":                 "The trial has ended.",
+	"rate_limited":                "Too many requests. Try again later.",
+	"deactivation_limit_reached":  "This license can't be removed from more devices. Contact your software vendor.",
+	"device_banned":               "This device is not allowed to use the license.",
+	"license_locked":              "The license is locked after too many activation attempts. Contact your software vendor.",
+	"clock_offset":                "This computer's date or time is wrong. Correct it and try again.",
+	"app_version_not_allowed":     "This license doesn't cover this version of the app.",
+	"location_not_allowed":        "The license can't be used from this location or network.",
+	"borrow_not_allowed":          "This license can't be borrowed for offline use.",
+	"seat_cooling_down":           "A seat was released recently; try again in a few minutes.",
+	"use_limit_reached":           "All uses of this license are used up.",
+	"virtual_machine_not_allowed": "The license can't be used on a virtual machine.",
+	"ip_blocked":                  "Requests from this network are blocked.",
+	"network":                     "Could not connect to the license server.",
+}
+
+// ErrorMessage returns serverMessage, or the fallback text for code.
+func ErrorMessage(code, serverMessage string) string {
+	if serverMessage != "" {
+		return serverMessage
+	}
+	if m, ok := ErrorMessages[code]; ok {
+		return m
+	}
+	return "Server error."
 }
 
 // CheckResult is the current state.
@@ -52,14 +107,16 @@ func (r CheckResult) Valid() bool { return r.Status == Valid }
 
 // Client licenses a vendor's app. It needs only the public key; never ship an API key.
 type Client struct {
-	opts  Options
-	key   *ecdsa.PublicKey
-	http  *http.Client
-	dir   string
-	once  sync.Once
-	fp    Fingerprint
-	mu    sync.Mutex
-	stop  chan struct{}
+	opts   Options
+	key    *ecdsa.PublicKey
+	http   *http.Client
+	dir    string
+	once   sync.Once
+	fp     Fingerprint
+	mu     sync.Mutex
+	stop   chan struct{}
+	vmOnce sync.Once
+	vm     *bool
 	// LastServerMessage explains why a license was removed by the server.
 	LastServerMessage string
 }
@@ -105,6 +162,42 @@ func (c *Client) fingerprint() Fingerprint {
 	return c.fp
 }
 
+// VirtualMachine reports whether this device is a virtual machine or container, as sent with activations and trials
+// (nil: not sent).
+func (c *Client) VirtualMachine() *bool {
+	if c.opts.VirtualMachine != nil {
+		return c.opts.VirtualMachine
+	}
+	if c.opts.DisableVirtualMachineDetection {
+		return nil
+	}
+	c.vmOnce.Do(func() {
+		v := DetectVirtualMachine()
+		c.vm = &v
+	})
+	return c.vm
+}
+
+func (c *Client) clientTime() string { return c.now().UTC().Format("2006-01-02T15:04:05.000Z") }
+
+// addDeviceFacts adds virtualMachine (when known) and clientTime to an activation, checkout or trial body.
+func (c *Client) addDeviceFacts(body map[string]interface{}) {
+	if vm := c.VirtualMachine(); vm != nil {
+		body["virtualMachine"] = *vm
+	}
+	body["clientTime"] = c.clientTime()
+}
+
+func (c *Client) machineName(name string) string {
+	if name == "" {
+		name = c.opts.MachineName
+	}
+	if name == "" {
+		name, _ = os.Hostname()
+	}
+	return name
+}
+
 // License returns the current license payload, or nil.
 func (c *Client) License() *Payload { return VerifyToken(c.read("license.lic"), c.key) }
 
@@ -117,7 +210,7 @@ func (c *Client) EvaluateLocal() CheckResult {
 	p := VerifyToken(token, c.key)
 	last := decodeHistory(c.read("license.seen"), c.opts.Vendor, c.opts.Product, c.fingerprint())
 	now := c.now()
-	s := Evaluate(p, c.opts.Product, c.fingerprint(), now, last)
+	s := EvaluateApp(p, c.opts.Product, c.fingerprint(), now, last, c.opts.AppVersion)
 	if (s == Valid || s == Expired || s == OfflineTooLong) && (last == nil || now.After(*last)) {
 		c.write("license.seen", encodeHistory(now, c.opts.Vendor, c.opts.Product, c.fingerprint()))
 	}
@@ -127,9 +220,12 @@ func (c *Client) EvaluateLocal() CheckResult {
 // Check evaluates offline and refreshes online when due or when only the server can clear the state. Call it on startup.
 func (c *Client) Check(ctx context.Context) CheckResult {
 	r := c.EvaluateLocal()
+	if r.License != nil && r.License.Trial {
+		return r // a keyless trial is never refreshed: it is valid until it expires
+	}
 	due := r.Valid() && (c.opts.RefreshOnStartup || !c.now().Before(r.License.RefreshAfter))
 	switch r.Status {
-	case Expired, Suspended, OfflineTooLong, ClockTampered, Unverified:
+	case Expired, Suspended, OfflineTooLong, ClockTampered, Unverified, AppVersionNotAllowed:
 		due = true
 	}
 	if due {
@@ -157,14 +253,9 @@ func (c *Client) Activate(ctx context.Context, licenseKey, machineName string) R
 	if fp := c.fingerprint(); !fp.Matches(fp) { // would only use up a seat
 		return Result{ErrorCode: "device_not_identified", Message: "This device can't be identified, so a license can't be activated on it."}
 	}
-	if machineName == "" {
-		machineName = c.opts.MachineName
-	}
-	if machineName == "" {
-		machineName, _ = os.Hostname()
-	}
 	body := map[string]interface{}{"licenseKey": licenseKey, "product": c.opts.Product, "fingerprint": c.fingerprint(),
-		"machineName": machineName, "appVersion": c.opts.AppVersion}
+		"machineName": c.machineName(machineName), "appVersion": c.opts.AppVersion}
+	c.addDeviceFacts(body)
 	resp, err := c.post(ctx, "/api/client/v2/activate", body)
 	if err == nil && !resp.ok && resp.Code == "bad_request" && strings.Contains(strings.ToLower(resp.Message), "floating") {
 		resp, err = c.post(ctx, "/api/client/v2/floating/checkout", body)
@@ -172,8 +263,82 @@ func (c *Client) Activate(ctx context.Context, licenseKey, machineName string) R
 	if err != nil {
 		return Result{ErrorCode: "network", Message: "Could not connect to the license server."}
 	}
+	return c.accept(resp, "The license has been activated.")
+}
+
+// StartTrial starts (or gets back) this device's keyless trial (Options.KeyID is required). The trial token is stored and
+// checked like a license (Kind "trial", Trial true) and is never refreshed.
+func (c *Client) StartTrial(ctx context.Context, machineName string) Result {
+	if c.opts.KeyID == "" {
+		return Result{ErrorCode: "bad_request", Message: "Options.KeyID is required to start a trial."}
+	}
+	if fp := c.fingerprint(); !fp.Matches(fp) {
+		return Result{ErrorCode: "device_not_identified", Message: ErrorMessages["device_not_identified"]}
+	}
+	body := map[string]interface{}{"keyId": c.opts.KeyID, "product": c.opts.Product, "fingerprint": c.fingerprint(),
+		"machineName": c.machineName(machineName), "appVersion": c.opts.AppVersion}
+	c.addDeviceFacts(body)
+	resp, err := c.post(ctx, "/api/client/v2/trial", body)
+	if err != nil {
+		return Result{ErrorCode: "network", Message: ErrorMessages["network"]}
+	}
+	return c.accept(resp, "The trial has started.")
+}
+
+// Borrow keeps this device's floating seat for offline use for hours (up to the license's limit) and stores the new token.
+func (c *Client) Borrow(ctx context.Context, hours int) Result {
+	token := c.read("license.lic")
+	if token == "" {
+		return Result{ErrorCode: "no_license", Message: "No license is activated on this device."}
+	}
+	resp, err := c.post(ctx, "/api/client/v2/floating/borrow", map[string]interface{}{"token": token, "fingerprint": c.fingerprint(),
+		"hours": hours, "appVersion": c.opts.AppVersion, "clientTime": c.clientTime()})
+	if err != nil {
+		return Result{ErrorCode: "network", Message: ErrorMessages["network"]}
+	}
 	if !resp.ok {
-		return Result{ErrorCode: resp.Code, Message: resp.Message}
+		c.forgetIfRevoked(resp)
+		return Result{ErrorCode: resp.Code, Message: ErrorMessage(resp.Code, resp.Message)}
+	}
+	if !c.saveIfValid(resp.Token) {
+		return Result{ErrorCode: "invalid_token", Message: "The server returned an invalid license."}
+	}
+	return Result{Success: true, Message: "The license is borrowed for offline use."}
+}
+
+// ReturnBorrow gives a borrowed floating seat back early (the same as Deactivate).
+func (c *Client) ReturnBorrow(ctx context.Context) Result { return c.Deactivate(ctx) }
+
+// Consume records count uses of a license with a use limit. ErrorCode "use_limit_reached" when they're used up.
+func (c *Client) Consume(ctx context.Context, count int) UseResult {
+	token := c.read("license.lic")
+	if token == "" {
+		return UseResult{ErrorCode: "no_license", Message: "No license is activated on this device."}
+	}
+	if count < 1 {
+		count = 1
+	}
+	resp, err := c.post(ctx, "/api/client/v2/use", map[string]interface{}{"token": token, "fingerprint": c.fingerprint(), "count": count})
+	if err != nil {
+		return UseResult{ErrorCode: "network", Message: ErrorMessages["network"]}
+	}
+	if !resp.ok {
+		c.forgetIfRevoked(resp)
+		return UseResult{ErrorCode: resp.Code, Message: ErrorMessage(resp.Code, resp.Message)}
+	}
+	r := UseResult{Success: true, Message: "The use has been recorded."}
+	if resp.Uses != nil {
+		r.Uses = *resp.Uses
+	}
+	if resp.MaxUses != nil {
+		r.MaxUses = *resp.MaxUses
+	}
+	return r
+}
+
+func (c *Client) accept(resp serverResponse, success string) Result {
+	if !resp.ok {
+		return Result{ErrorCode: resp.Code, Message: ErrorMessage(resp.Code, resp.Message)}
 	}
 	if !c.saveIfValid(resp.Token) {
 		return Result{ErrorCode: "invalid_token", Message: "The server returned an invalid license."}
@@ -185,7 +350,14 @@ func (c *Client) Activate(ctx context.Context, licenseKey, machineName string) R
 	if !r.Valid() {
 		return Result{ErrorCode: string(r.Status), Message: string(r.Status)}
 	}
-	return Result{Success: true, Message: "The license has been activated."}
+	return Result{Success: true, Message: success}
+}
+
+func (c *Client) forgetIfRevoked(resp serverResponse) {
+	if RevokingCodes[resp.Code] || resp.Code == "lease_expired" {
+		c.remove("license.lic")
+		c.LastServerMessage = resp.Message
+	}
 }
 
 // Deactivate removes the license from this device and frees its seat (floating: releases the lease).
@@ -196,7 +368,10 @@ func (c *Client) Deactivate(ctx context.Context) Result {
 		return Result{Success: true, Message: "There is no license on this device."}
 	}
 	path := "/api/client/v2/deactivate"
-	if p := VerifyToken(token, c.key); p != nil && p.Floating {
+	if p := VerifyToken(token, c.key); p != nil && p.Trial {
+		c.remove("license.lic") // a keyless trial has no seat to free
+		return Result{Success: true, Message: "The license has been removed from this device."}
+	} else if p != nil && p.Floating {
 		path = "/api/client/v2/floating/release"
 	}
 	resp, err := c.post(ctx, path, map[string]interface{}{"token": token, "fingerprint": c.fingerprint()})
@@ -204,7 +379,7 @@ func (c *Client) Deactivate(ctx context.Context) Result {
 		return Result{ErrorCode: "network", Message: "Removing the license needs an internet connection."}
 	}
 	if !resp.ok && !RevokingCodes[resp.Code] {
-		return Result{ErrorCode: resp.Code, Message: resp.Message}
+		return Result{ErrorCode: resp.Code, Message: ErrorMessage(resp.Code, resp.Message)}
 	}
 	c.remove("license.lic")
 	if !resp.ok && resp.Code == "wrong_machine" {
@@ -224,15 +399,14 @@ func (c *Client) Refresh(ctx context.Context, anomalies []string) error {
 		path = "/api/client/v2/floating/heartbeat"
 	}
 	resp, err := c.post(ctx, path, map[string]interface{}{"token": token, "fingerprint": c.fingerprint(),
-		"appVersion": c.opts.AppVersion, "anomalies": anomalies})
+		"appVersion": c.opts.AppVersion, "anomalies": anomalies, "clientTime": c.clientTime()})
 	if err != nil {
 		return err
 	}
 	if resp.ok {
 		c.saveIfValid(resp.Token)
-	} else if RevokingCodes[resp.Code] || resp.Code == "lease_expired" {
-		c.remove("license.lic")
-		c.LastServerMessage = resp.Message
+	} else {
+		c.forgetIfRevoked(resp)
 	}
 	return nil
 }
@@ -279,6 +453,8 @@ type serverResponse struct {
 	Token   string `json:"token"`
 	Code    string `json:"code"`
 	Message string `json:"message"`
+	Uses    *int   `json:"uses"`
+	MaxUses *int   `json:"maxUses"`
 }
 
 func (c *Client) post(ctx context.Context, path string, body interface{}) (serverResponse, error) {
@@ -302,7 +478,11 @@ func (c *Client) post(ctx context.Context, path string, body interface{}) (serve
 	}
 	r.ok = res.StatusCode < 400
 	if !r.ok && r.Message == "" {
-		r.Message = fmt.Sprintf("Server error (%d).", res.StatusCode)
+		if m, ok := ErrorMessages[r.Code]; ok {
+			r.Message = m
+		} else {
+			r.Message = fmt.Sprintf("Server error (%d).", res.StatusCode)
+		}
 	}
 	return r, nil
 }

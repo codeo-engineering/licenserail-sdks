@@ -63,4 +63,40 @@ public sealed record LicensePayload
     /// <summary>End of the floating lease (equals <see cref="OfflineUntil"/>).</summary>
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
     public DateTimeOffset? LeaseExpiresAt { get; init; }
+
+    /// <summary>Device matching applied offline: "strict" or "loose"; absent = default.</summary>
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public string? Matching { get; init; }
+
+    /// <summary>The newest app version this license may run; absent = any.</summary>
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public string? MaxAppVersion { get; init; }
+
+    /// <summary>The license has expired but its strategy keeps it working (maintain or allow); expiresAt is then absent.</summary>
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public bool? Expired { get; init; }
+
+    /// <summary>The license expired and works until this time (grace); expiresAt is the same moment.</summary>
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public DateTimeOffset? GraceUntil { get; init; }
+
+    /// <summary>Floating: the seat is borrowed for offline use until this time.</summary>
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public DateTimeOffset? BorrowedUntil { get; init; }
+
+    /// <summary>Use counting: the license's limit.</summary>
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public int? MaxUses { get; init; }
+
+    /// <summary>Use counting: the uses so far (when the token was issued).</summary>
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public int? Uses { get; init; }
+
+    /// <summary>More devices are active than the license's seats (overdraft).</summary>
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public bool? Overage { get; init; }
+
+    /// <summary>A keyless trial: valid until <see cref="ExpiresAt"/>, never refreshed.</summary>
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public bool? Trial { get; init; }
 }

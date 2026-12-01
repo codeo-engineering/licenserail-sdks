@@ -30,6 +30,9 @@ foreach ($load('fingerprint.json')['cases'] as $c) {
 foreach ($load('match.json')['cases'] as $c) {
     $check(Licensing::matches($c['registered'], $c['presented']) === $c['matches'], 'match ' . $c['name']);
 }
+foreach ($load('match-strategies.json')['cases'] as $c) {
+    $check(Licensing::matches($c['registered'], $c['presented'], $c['strategy']) === $c['matches'], 'match-strategies ' . $c['name']);
+}
 $e = $load('evaluate.json');
 foreach ($e['cases'] as $c) {
     $s = Licensing::evaluate(Licensing::verifyToken($c['token'], $e['publicKeyPem']), $c['product'], $c['machine'],

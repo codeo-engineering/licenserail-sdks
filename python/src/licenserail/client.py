@@ -21,6 +21,7 @@ from .core import (
     REVOKING_CODES, Fingerprint, decode_run_history, encode_run_history, evaluate, fingerprint_matches, hash_component, load_public_key, parse_time,
     verify_token,
 )
+from .virtualization import detect_virtual_machine
 
 MESSAGES = {
     "Valid": "The license is valid.",
@@ -33,22 +34,76 @@ MESSAGES = {
     "ClockTampered": "The device's clock looks wrong. Correct it and connect to the internet.",
     "Unverified": "Connect to the internet to verify the license.",
     "Suspended": "The license has been suspended.",
+    "AppVersionNotAllowed": "This license doesn't cover this version of the app. Contact your software vendor to upgrade.",
 }
+
+#: Fallback text for server error codes (the server's own message is used when it sends one).
+ERROR_MESSAGES = {
+    "license_not_found": "The license key was not found.",
+    "license_suspended": "The license has been suspended.",
+    "license_expired": "The license has expired.",
+    "license_revoked": "The license has been revoked.",
+    "activation_revoked": "The license was removed from this device.",
+    "wrong_machine": "The license belongs to another device.",
+    "invalid_token": "The license file is invalid. Activate it again.",
+    "seat_limit_reached": "The license is already in use on its maximum number of devices.",
+    "lease_expired": "The floating license lease has expired.",
+    "device_not_identified": "This device can't be identified, so a license can't be activated on it.",
+    "trial_unavailable": "This software has no trial. Contact your software vendor.",
+    "trial_ended": "The trial has ended.",
+    "rate_limited": "Too many requests. Try again later.",
+    "deactivation_limit_reached": "This license can't be removed from more devices. Contact your software vendor.",
+    "device_banned": "This device is not allowed to use the license.",
+    "license_locked": "The license is locked after too many activation attempts. Contact your software vendor.",
+    "clock_offset": "This computer's date or time is wrong. Correct it and try again.",
+    "app_version_not_allowed": "This license doesn't cover this version of the app.",
+    "location_not_allowed": "The license can't be used from this location or network.",
+    "borrow_not_allowed": "This license can't be borrowed for offline use.",
+    "seat_cooling_down": "A seat was released recently; try again in a few minutes.",
+    "use_limit_reached": "All uses of this license are used up.",
+    "virtual_machine_not_allowed": "The license can't be used on a virtual machine.",
+    "ip_blocked": "Requests from this network are blocked.",
+    "network": "Could not connect to the license server.",
+}
+
+
+def error_message(code: Optional[str], server_message: Optional[str] = None) -> str:
+    """The server's message, or a fallback text for its error code."""
+    return server_message or ERROR_MESSAGES.get(code or "", "Server error.")
 
 
 @dataclass
 class License:
     payload: dict
 
-    key = property(lambda self: self.payload["licenseKey"])
-    customer = property(lambda self: self.payload["customer"])
+    key = property(lambda self: self.payload.get("licenseKey"))
+    customer = property(lambda self: self.payload.get("customer"))
     kind = property(lambda self: self.payload["kind"])
     expires_at = property(lambda self: parse_time(self.payload.get("expiresAt")))
     offline_until = property(lambda self: parse_time(self.payload["offlineUntil"]))
     is_test = property(lambda self: self.payload.get("test") is True)
     is_floating = property(lambda self: self.payload.get("floating") is True)
+    #: A trial: a keyless trial (`trial: true`) or a license of kind "trial".
+    is_trial = property(lambda self: self.payload.get("trial") is True or self.payload.get("kind") == "trial")
     features = property(lambda self: list(self.payload.get("entitlements") or []))
     metadata = property(lambda self: dict(self.payload.get("metadata") or {}))
+    #: Device matching applied offline: "default", "strict" or "loose".
+    matching = property(lambda self: self.payload.get("matching") or "default")
+    #: The newest app version the license may run, or None.
+    max_app_version = property(lambda self: self.payload.get("maxAppVersion"))
+    #: The license expired but its expiration strategy keeps it working (maintain or allow).
+    expired = property(lambda self: self.payload.get("expired") is True)
+    #: End of the grace period after expiry, or None.
+    grace_until = property(lambda self: parse_time(self.payload.get("graceUntil")))
+    #: The license expired and works until grace_until.
+    in_grace = property(lambda self: self.payload.get("graceUntil") is not None)
+    #: Floating: the seat is borrowed for offline use until this time, or None.
+    borrowed_until = property(lambda self: parse_time(self.payload.get("borrowedUntil")))
+    is_borrowed = property(lambda self: self.payload.get("borrowedUntil") is not None)
+    max_uses = property(lambda self: self.payload.get("maxUses"))
+    uses = property(lambda self: self.payload.get("uses"))
+    #: More devices are active than the license's seats (overdraft).
+    overage = property(lambda self: self.payload.get("overage") is True)
 
     def has_feature(self, code: str) -> bool:
         return code in self.features
@@ -69,6 +124,20 @@ class ActivationResult:
     success: bool
     message: str
     error_code: Optional[str] = None
+
+
+@dataclass
+class UseResult:
+    """Result of consume(): the license's uses so far and its limit."""
+    success: bool
+    message: str
+    error_code: Optional[str] = None
+    uses: Optional[int] = None
+    max_uses: Optional[int] = None
+
+
+def _iso_utc(at: datetime) -> str:
+    return at.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.") + f"{at.astimezone(timezone.utc).microsecond // 1000:03d}Z"
 
 
 def _run(cmd: list[str]) -> Optional[str]:
@@ -135,7 +204,8 @@ class LicenseClient:
     def __init__(self, server_url: str, vendor: str, product: str, public_key_pem: str, storage_dir: Optional[str] = None,
                  app_version: Optional[str] = None, refresh_on_startup: bool = False, timeout: float = 10.0,
                  fingerprint: Optional[Callable[[], Fingerprint]] = None, now: Optional[Callable[[], datetime]] = None,
-                 machine_name: Optional[str] = None):
+                 machine_name: Optional[str] = None, key_id: Optional[str] = None, virtual_machine: Optional[bool] = None,
+                 detect_virtual_machine: bool = True):
         if not server_url or not product or not public_key_pem:
             raise ValueError("server_url, vendor, product and public_key_pem are required")
         #: The organization ID from the dashboard (ten_...; part of every device identity).
@@ -151,6 +221,12 @@ class LicenseClient:
         self._fp: Optional[Fingerprint] = None
         self._now = now or (lambda: datetime.now(timezone.utc))
         self.machine_name = machine_name or socket.gethostname()
+        #: The environment's signing key id from the dashboard (public), needed by start_trial().
+        self.key_id = key_id
+        #: True/False overrides virtual machine detection; None detects it (unless detect_virtual_machine is False: not sent).
+        self._vm_override = virtual_machine
+        self._detect_vm = detect_virtual_machine
+        self._vm: Optional[bool] = None
         self.last_server_message: Optional[str] = None
         self._heartbeat: Optional[threading.Timer] = None
         self._warned_test = False
@@ -162,6 +238,17 @@ class LicenseClient:
         if self._fp is None:
             self._fp = self._fingerprint_factory()
         return self._fp
+
+    @property
+    def virtual_machine(self) -> Optional[bool]:
+        """Whether this device is a virtual machine or container, as sent with activations and trials (None: not sent)."""
+        if self._vm_override is not None:
+            return self._vm_override
+        if not self._detect_vm:
+            return None
+        if self._vm is None:
+            self._vm = detect_virtual_machine()
+        return self._vm
 
     @property
     def license(self) -> Optional[License]:
@@ -178,7 +265,7 @@ class LicenseClient:
         payload = verify_token(token, self._key)
         last_seen = decode_run_history(self._read("license.seen"), self.vendor, self.product, self.fingerprint)
         now = self._now()
-        status = evaluate(payload, self.product, self.fingerprint, now, last_seen)
+        status = evaluate(payload, self.product, self.fingerprint, now, last_seen, self.app_version)
         if status in ("Valid", "Expired", "OfflineTooLong") and (last_seen is None or now > last_seen):
             self._write("license.seen", encode_run_history(now, self.vendor, self.product, self.fingerprint))
         if payload and payload.get("test") and not self._warned_test:
@@ -189,8 +276,10 @@ class LicenseClient:
     def check(self) -> CheckResult:
         """Call on startup: evaluates offline, refreshes online when due or when only the server can clear the state."""
         result = self.evaluate_local()
+        if result.license and result.license.payload.get("trial") is True:
+            return result  # a keyless trial is never refreshed: it is valid until it expires
         due = result.valid and (self.refresh_on_startup or self._now() >= parse_time(result.license.payload["refreshAfter"]))
-        if due or result.status in ("Expired", "Suspended", "OfflineTooLong", "ClockTampered", "Unverified"):
+        if due or result.status in ("Expired", "Suspended", "OfflineTooLong", "ClockTampered", "Unverified", "AppVersionNotAllowed"):
             anomalies = ["clock_rollback"] if result.status == "ClockTampered" else ["history_missing"] if result.status == "Unverified" else None
             try:
                 self.refresh(anomalies)
@@ -208,22 +297,69 @@ class LicenseClient:
             return ActivationResult(False, "This device can't be identified, so a license can't be activated on it.", "device_not_identified")
         body = {"licenseKey": license_key.strip(), "product": self.product, "fingerprint": self.fingerprint.to_json(),
                 "machineName": machine_name or self.machine_name, "appVersion": self.app_version}
+        self._add_device_facts(body)
         try:
             ok, data = self._post("/api/client/v2/activate", body)
             if not ok and data.get("code") == "bad_request" and "floating" in data.get("message", "").lower():
                 ok, data = self._post("/api/client/v2/floating/checkout", body)
         except OSError:
             return ActivationResult(False, "Could not connect to the license server.", "network")
-        if not ok:
-            return ActivationResult(False, data.get("message", "Server error."), data.get("code"))
-        if not self._save_if_valid(data.get("token", "")):
-            return ActivationResult(False, "The server returned an invalid license.", "invalid_token")
-        result = self.evaluate_local()
-        if result.license and result.license.is_floating:
-            self._start_heartbeat()
-        return ActivationResult(True, "The license has been activated.") if result.valid else ActivationResult(False, MESSAGES[result.status], result.status)
+        return self._accept(ok, data, "The license has been activated.")
 
     checkout = activate
+
+    def start_trial(self, key_id: Optional[str] = None, machine_name: Optional[str] = None) -> ActivationResult:
+        """Starts (or gets back) this device's keyless trial. The trial token is stored and checked like a license (kind "trial")
+        and is never refreshed. key_id: the environment's signing key id (default: the key_id option)."""
+        key_id = key_id or self.key_id
+        if not key_id:
+            return ActivationResult(False, "key_id is required to start a trial.", "bad_request")
+        if not fingerprint_matches(self.fingerprint, self.fingerprint):
+            return ActivationResult(False, ERROR_MESSAGES["device_not_identified"], "device_not_identified")
+        body = {"keyId": key_id, "product": self.product, "fingerprint": self.fingerprint.to_json(),
+                "machineName": machine_name or self.machine_name, "appVersion": self.app_version}
+        self._add_device_facts(body)
+        try:
+            ok, data = self._post("/api/client/v2/trial", body)
+        except OSError:
+            return ActivationResult(False, ERROR_MESSAGES["network"], "network")
+        return self._accept(ok, data, "The trial has started.")
+
+    def borrow(self, hours: int) -> ActivationResult:
+        """Floating: keeps this device's seat for offline use for `hours` (up to the license's limit); stores the new token."""
+        token = self._read("license.lic")
+        if not token:
+            return ActivationResult(False, MESSAGES["Missing"], "no_license")
+        try:
+            ok, data = self._post("/api/client/v2/floating/borrow",
+                                  {"token": token, "fingerprint": self.fingerprint.to_json(), "hours": int(hours),
+                                   "appVersion": self.app_version, "clientTime": self._client_time()})
+        except OSError:
+            return ActivationResult(False, ERROR_MESSAGES["network"], "network")
+        if not ok:
+            self._forget_if_revoked(data)
+            return ActivationResult(False, error_message(data.get("code"), data.get("message")), data.get("code"))
+        if not self._save_if_valid(data.get("token", "")):
+            return ActivationResult(False, "The server returned an invalid license.", "invalid_token")
+        return ActivationResult(True, "The license is borrowed for offline use.")
+
+    def return_borrow(self) -> ActivationResult:
+        """Returns a borrowed floating seat early (the same as release())."""
+        return self.release()
+
+    def consume(self, count: int = 1) -> UseResult:
+        """Use counting: records `count` uses of the license. error_code "use_limit_reached" when they're used up."""
+        token = self._read("license.lic")
+        if not token:
+            return UseResult(False, MESSAGES["Missing"], "no_license")
+        try:
+            ok, data = self._post("/api/client/v2/use", {"token": token, "fingerprint": self.fingerprint.to_json(), "count": int(count)})
+        except OSError:
+            return UseResult(False, ERROR_MESSAGES["network"], "network")
+        if not ok:
+            self._forget_if_revoked(data)
+            return UseResult(False, error_message(data.get("code"), data.get("message")), data.get("code"))
+        return UseResult(True, "The use has been recorded.", None, data.get("uses"), data.get("maxUses"))
 
     def release(self) -> ActivationResult:
         return self.deactivate()
@@ -233,14 +369,18 @@ class LicenseClient:
         token = self._read("license.lic")
         if not token:
             return ActivationResult(True, "There is no license on this device.")
-        floating = (verify_token(token, self._key) or {}).get("floating") is True
+        payload = verify_token(token, self._key) or {}
+        if payload.get("trial") is True:  # a keyless trial has no seat to free
+            self._delete("license.lic")
+            return ActivationResult(True, "The license has been removed from this device.")
+        floating = payload.get("floating") is True
         try:
             ok, data = self._post("/api/client/v2/floating/release" if floating else "/api/client/v2/deactivate",
                                   {"token": token, "fingerprint": self.fingerprint.to_json()})
         except OSError:
             return ActivationResult(False, "Removing the license needs an internet connection.", "network")
         if not ok and data.get("code") not in REVOKING_CODES:
-            return ActivationResult(False, data.get("message", "Server error."), data.get("code"))
+            return ActivationResult(False, error_message(data.get("code"), data.get("message")), data.get("code"))
         self._delete("license.lic")
         if not ok and data.get("code") == "wrong_machine":
             return ActivationResult(False, data["message"], "wrong_machine")
@@ -252,14 +392,40 @@ class LicenseClient:
             return
         floating = (verify_token(token, self._key) or {}).get("floating") is True
         ok, data = self._post("/api/client/v2/floating/heartbeat" if floating else "/api/client/v2/refresh",
-                              {"token": token, "fingerprint": self.fingerprint.to_json(), "appVersion": self.app_version, "anomalies": anomalies})
+                              {"token": token, "fingerprint": self.fingerprint.to_json(), "appVersion": self.app_version, "anomalies": anomalies,
+                               "clientTime": self._client_time()})
         if ok:
             self._save_if_valid(data.get("token", ""))
-        elif data.get("code") in REVOKING_CODES or data.get("code") == "lease_expired":
+        else:
+            self._forget_if_revoked(data)
+
+    # ---------------------------------------------------------------- internals
+
+    def _client_time(self) -> str:
+        return _iso_utc(self._now())
+
+    def _add_device_facts(self, body: dict) -> None:
+        """virtualMachine (when known) and clientTime, sent with activations, checkouts and trials."""
+        vm = self.virtual_machine
+        if vm is not None:
+            body["virtualMachine"] = vm
+        body["clientTime"] = self._client_time()
+
+    def _forget_if_revoked(self, data: dict) -> None:
+        if data.get("code") in REVOKING_CODES or data.get("code") == "lease_expired":
+            self._stop_heartbeat()
             self._delete("license.lic")
             self.last_server_message = data.get("message")
 
-    # ---------------------------------------------------------------- internals
+    def _accept(self, ok: bool, data: dict, success: str) -> ActivationResult:
+        if not ok:
+            return ActivationResult(False, error_message(data.get("code"), data.get("message")), data.get("code"))
+        if not self._save_if_valid(data.get("token", "")):
+            return ActivationResult(False, "The server returned an invalid license.", "invalid_token")
+        result = self.evaluate_local()
+        if result.license and result.license.is_floating:
+            self._start_heartbeat()
+        return ActivationResult(True, success) if result.valid else ActivationResult(False, MESSAGES[result.status], result.status)
 
     def _start_heartbeat(self) -> None:
         self._stop_heartbeat()

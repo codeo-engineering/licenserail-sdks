@@ -31,10 +31,24 @@ struct Options {
     std::string machine_name;
     std::optional<Fingerprint> fingerprint;  // default: collected from the OS
     Transport transport;                     // default: libcurl (when built with LICENSERAIL_WITH_CURL)
+    /// The environment's signing key id (public; from the dashboard or `licenserail init`); needed by start_trial().
+    std::string key_id;
+    /// Sent as virtualMachine with activations, checkouts and trials instead of detecting it.
+    std::optional<bool> virtual_machine;
+    /// false: no detection and no virtualMachine field (the server treats it as not checked).
+    bool detect_virtual_machine = true;
 };
 
 struct ActivationResult {
     bool success = false;
+    std::string error_code;
+    std::string message;
+};
+
+/// consume(): the license's use counter after the use (0 when the server wasn't reached or refused).
+struct UseResult {
+    bool success = false;
+    int uses = 0, max_uses = 0;
     std::string error_code;
     std::string message;
 };
@@ -48,6 +62,10 @@ struct CheckResult {
 /// Hashed device fingerprint (Windows, macOS, Linux).
 Fingerprint collect_fingerprint(const std::string& vendor, const std::string& product);
 
+/// Best effort, no admin rights: Windows Win32_ComputerSystem manufacturer/model, Linux DMI vendor/product, the cpuinfo hypervisor
+/// flag and container markers, macOS kern.hv_vmm_present. See the vm:: parsers in core.hpp.
+bool detect_virtual_machine();
+
 class Client {
 public:
     explicit Client(Options options);
@@ -59,9 +77,22 @@ public:
     ActivationResult deactivate();
     /// Fresh token now (floating: a heartbeat; call every lease/2 while running).
     bool refresh(const std::vector<std::string>& anomalies = {});
+    /// Starts (or gets back) this device's keyless trial; key_id empty = Options::key_id. Stored and checked like a license
+    /// (Payload::is_trial()), valid until expires_at and never refreshed.
+    ActivationResult start_trial(const std::string& key_id = "");
+    /// Floating: keeps this device's seat for offline use for `hours` (Payload::borrowed_until_ms); deactivate() returns it early.
+    ActivationResult borrow(int hours);
+    /// Licenses with a use limit: counts `count` uses on the server; error_code use_limit_reached once they're used up.
+    UseResult consume(int count = 1);
+    /// Whether the app runs on a virtual machine or in a container (detected once), as sent to the server; empty when turned off.
+    std::optional<bool> virtual_machine();
+    /// Overrides detection after construction (the C ABI uses it); empty = send nothing.
+    void set_virtual_machine(std::optional<bool> value) { virtual_machine_ = value; virtual_machine_checked_ = true; }
 
     const std::optional<Payload>& license() const { return license_; }
     const std::string& last_server_message() const { return last_server_message_; }
+    /// Error code of the last refused refresh/heartbeat (e.g. clock_offset, app_version_not_allowed); empty after a success.
+    const std::string& last_error_code() const { return last_error_code_; }
 
 private:
     HttpResponse post(const std::string& path, const std::string& body);
@@ -78,6 +109,9 @@ private:
     std::optional<Fingerprint> fp_;
     std::optional<Payload> license_;
     std::string last_server_message_;
+    std::string last_error_code_;
+    std::optional<bool> virtual_machine_;
+    bool virtual_machine_checked_ = false;
 };
 
 }  // namespace licenserail
