@@ -289,7 +289,7 @@ func usage() {
   features list --product <id>|create --product <id> --code --name|delete --product <id> <featureId>
   customers list|get <id>|create --name [--email --contact]|update <id> [--name --email]|delete <id>
   licenses list [--product --customer --status --q]|get <id>
-           create --product <id> --customer <id> [--kind trial] [--expires 2027-01-01] [--seats N] [--floating --lease-minutes N]
+           create --product <id> [--customer <id>] [--kind trial] [--expires 2027-01-01] [--seats N] [--floating --lease-minutes N]
                   [--feature code ...] [--meta k=v ...] [--count N]
            update <id> [--expires date|none] [--seats N] [--feature code ...] [--meta k=v ...]
            suspend|resume|revoke|delete <id>    transfer <id> --customer <id>
