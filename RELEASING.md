@@ -24,7 +24,7 @@ environment `release` of this repository (Settings → Environments), with a req
 | crates.io `licenserail` | crates.io (GitHub sign-in, verified email); token with publish-new and publish-update | `CARGO_REGISTRY_TOKEN` |
 | Maven `com.licenserail:licenserail` | central.sonatype.com; namespace `com.licenserail` verified by a DNS TXT record; user token; GPG key, public part on a key server | `MAVEN_CENTRAL_USERNAME`, `MAVEN_CENTRAL_PASSWORD`, `MAVEN_GPG_PRIVATE_KEY`, `MAVEN_GPG_PASSPHRASE` |
 | Swift | public repository `licenserail-swift`; deploy key with write access | `SWIFT_DEPLOY_KEY` |
-| Packagist `licenserail/licenserail` | public repository `licenserail-php`; deploy key with write access; submit the repository on packagist.org after the first release | `PHP_DEPLOY_KEY` |
+| Packagist `licenserail/licenserail` | public repository `licenserail-php`; deploy key with write access; submitted on packagist.org on 2026-12-02 (account not linked to GitHub, so the workflow tells Packagist about each release with the account's safe API token) | `PHP_DEPLOY_KEY`, `PACKAGIST_USERNAME`, `PACKAGIST_TOKEN` |
 | Go, C++, CLI | this repository must be public | none |
 
 npm publishing uses trusted publishing (OIDC) since 2026-12-01, ahead of npm's January 2027 end of token publishing.

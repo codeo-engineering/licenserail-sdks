@@ -4,6 +4,15 @@ One version per working day with changes. All packages share the version; only t
 others stay on their last published version. The day's last commit carries the tag `vX.Y.Z` (Go: `go/vX.Y.Z`, CLI: `cli/vX.Y.Z`
 when they are released).
 
+## Repository, 2026-12-02 (no package changes)
+
+- Swift and PHP published as 0.1.6 through the mirror repositories `licenserail-swift` and `licenserail-php`; PHP is on Packagist
+- Release workflow: a release reuses this commit's earlier successful SDK tests (push CI or an earlier release) and end-to-end run
+  instead of repeating them; publishing jobs run when those passed or were reused, never after a failure
+- Release workflow: after a PHP release it asks Packagist to update `licenserail/licenserail` (secrets `PACKAGIST_USERNAME`,
+  `PACKAGIST_TOKEN`; skipped with a warning until they exist)
+- CLI: `--customer` is optional on `licenses create`
+
 ## 0.1.6 — 2026-12-01
 
 Published: see below.

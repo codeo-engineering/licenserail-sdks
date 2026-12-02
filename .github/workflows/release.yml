@@ -45,13 +45,46 @@ jobs:
       - uses: actions/checkout@v5
       - run: node tools/check-versions.mjs "$VERSION"
 
-  tests:
+  # Results this commit already has: the SDK tests from the push CI, the end-to-end run from an earlier release. A second package
+  # released from the same commit then doesn't repeat ~25 minutes of tests.
+  reuse:
     needs: check
+    runs-on: ubuntu-latest
+    permissions:
+      actions: read
+    outputs:
+      tests: ${{ steps.find.outputs.tests }}
+      e2e: ${{ steps.find.outputs.e2e }}
+    steps:
+      - id: find
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          SHA: ${{ github.sha }}
+        run: |
+          tests=false; e2e=false
+          [ "$(gh api "repos/$REPO/actions/workflows/sdks.yml/runs?head_sha=$SHA&status=success&per_page=1" --jq '.total_count')" -gt 0 ] && tests=true
+          # An earlier release of this commit counts when every job of the group ran and succeeded (not reused in turn).
+          passed() { gh api "repos/$REPO/actions/runs/$1/jobs?per_page=100" --jq "[.jobs[] | select(.name | startswith(\"$2 / \"))] | length > 0 and all(.conclusion == \"success\")"; }
+          for run in $(gh api "repos/$REPO/actions/workflows/release.yml/runs?head_sha=$SHA&per_page=20" --jq '.workflow_runs[].id'); do
+            [ "$run" = "$GITHUB_RUN_ID" ] && continue
+            [ "$tests" = false ] && [ "$(passed "$run" tests)" = true ] && tests=true
+            [ "$e2e" = false ] && [ "$(passed "$run" e2e)" = true ] && e2e=true
+            [ "$tests" = true ] && [ "$e2e" = true ] && break
+          done
+          echo "tests=$tests" >> "$GITHUB_OUTPUT"
+          echo "e2e=$e2e" >> "$GITHUB_OUTPUT"
+          echo "Reused from this commit: tests=$tests, e2e=$e2e"
+
+  tests:
+    needs: reuse
+    if: needs.reuse.outputs.tests != 'true'
     uses: ./.github/workflows/sdks.yml
 
   # Nothing is published unless every SDK works against a real API.
   e2e:
-    needs: check
+    needs: reuse
+    if: needs.reuse.outputs.e2e != 'true'
     permissions:
       contents: read
       packages: read
@@ -59,7 +92,7 @@ jobs:
 
   npm:
     needs: [tests, e2e]
-    if: startsWith(inputs.package, 'npm-')
+    if: ${{ !failure() && !cancelled() && (startsWith(inputs.package, 'npm-')) }}
     runs-on: ubuntu-latest
     environment: ${{ inputs.publish && 'release' || '' }}
     permissions:
@@ -101,7 +134,7 @@ jobs:
 
   nuget:
     needs: [tests, e2e]
-    if: inputs.package == 'nuget'
+    if: ${{ !failure() && !cancelled() && (inputs.package == 'nuget') }}
     runs-on: ubuntu-latest
     environment: ${{ inputs.publish && 'release' || '' }}
     permissions:
@@ -125,7 +158,7 @@ jobs:
 
   pypi:
     needs: [tests, e2e]
-    if: inputs.package == 'pypi'
+    if: ${{ !failure() && !cancelled() && (inputs.package == 'pypi') }}
     runs-on: ubuntu-latest
     environment: ${{ inputs.publish && 'release' || '' }}
     permissions:
@@ -143,7 +176,7 @@ jobs:
 
   crates:
     needs: [tests, e2e]
-    if: inputs.package == 'crates'
+    if: ${{ !failure() && !cancelled() && (inputs.package == 'crates') }}
     runs-on: ubuntu-latest
     environment: ${{ inputs.publish && 'release' || '' }}
     defaults: { run: { working-directory: rust } }
@@ -160,7 +193,7 @@ jobs:
 
   maven:
     needs: [tests, e2e]
-    if: inputs.package == 'maven'
+    if: ${{ !failure() && !cancelled() && (inputs.package == 'maven') }}
     runs-on: ubuntu-latest
     environment: ${{ inputs.publish && 'release' || '' }}
     defaults: { run: { working-directory: java } }
@@ -193,7 +226,7 @@ jobs:
   # Go modules and the C++ sources are fetched from this repository: the release is a tag.
   tag:
     needs: [tests, e2e]
-    if: inputs.package == 'go' || inputs.package == 'cpp'
+    if: ${{ !failure() && !cancelled() && (inputs.package == 'go' || inputs.package == 'cpp') }}
     runs-on: ubuntu-latest
     environment: ${{ inputs.publish && 'release' || '' }}
     permissions:
@@ -209,7 +242,7 @@ jobs:
   # SwiftPM and Packagist need their manifest at the root of a repository, so these folders are copied to their own.
   mirror:
     needs: [tests, e2e]
-    if: inputs.package == 'swift' || inputs.package == 'php'
+    if: ${{ !failure() && !cancelled() && (inputs.package == 'swift' || inputs.package == 'php') }}
     runs-on: ubuntu-latest
     environment: ${{ inputs.publish && 'release' || '' }}
     env:
@@ -230,11 +263,23 @@ jobs:
           curl -fsS https://api.github.com/meta | jq -r '.ssh_keys[] | "github.com " + .' > ~/.ssh/known_hosts
           export GIT_SSH_COMMAND="ssh -i ~/.ssh/mirror -o IdentitiesOnly=yes"
           git push --atomic "$MIRROR" mirror:refs/heads/main "mirror:refs/tags/$VERSION"
+      # Packagist isn't linked to GitHub, so it is told about the new tag. Skipped until the secrets exist (RELEASING.md).
+      - if: inputs.publish && inputs.package == 'php'
+        env:
+          PACKAGIST_USERNAME: ${{ secrets.PACKAGIST_USERNAME }}
+          PACKAGIST_TOKEN: ${{ secrets.PACKAGIST_TOKEN }}
+        run: |
+          if [ -z "$PACKAGIST_TOKEN" ] || [ -z "$PACKAGIST_USERNAME" ]; then
+            echo "::warning::PACKAGIST_USERNAME / PACKAGIST_TOKEN not set: update licenserail/licenserail on packagist.org by hand."
+            exit 0
+          fi
+          url="https://packagist.org/api/update-package?username=$PACKAGIST_USERNAME&apiToken=$PACKAGIST_TOKEN"
+          curl -fsS -X POST -H 'Content-Type: application/json' "$url" -d '{"repository":{"url":"https://github.com/codeo-engineering/licenserail-php"}}'
 
   # A draft GitHub release; publishing the draft creates the tag.
   cli:
     needs: [tests, e2e]
-    if: inputs.package == 'cli'
+    if: ${{ !failure() && !cancelled() && (inputs.package == 'cli') }}
     runs-on: ubuntu-latest
     environment: ${{ inputs.publish && 'release' || '' }}
     permissions:
