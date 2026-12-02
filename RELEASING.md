@@ -34,7 +34,8 @@ The mirror repositories `licenserail-swift` and `licenserail-php` start empty; t
 The end-to-end tests read the API image: give this repository read access to the package `licenserail-api` (GitHub → package →
 Package settings → Manage Actions access, role Read). Done on 2026-11-25.
 
-A run takes about 25 minutes. After a failed publish step use "Re-run failed jobs": the tests are not repeated. A new npm package
+A run takes about 25 minutes the first time for a commit; a second package from the same commit reuses that commit's earlier SDK test
+and end-to-end results (job `reuse`) and takes a few minutes. After a failed publish step use "Re-run failed jobs": the tests are not repeated. A new npm package
 shows `0.0.0-stage` for about a minute before its version appears. Start at most two releases at once: GitHub keeps one waiting
 run and cancels an older waiting one.
 
@@ -45,7 +46,7 @@ run and cancels an older waiting one.
 3. Publish `npm-licenserail`, `npm-embedded`, `npm-youtrack`, `nuget`, `pypi`, `crates`.
 4. `maven`: the workflow uploads and validates; press Publish on central.sonatype.com.
 5. `go` (tag `go/v0.1.0`), `cpp` (tag `v0.1.0`), `swift`, `php`.
-6. `cli`: the workflow makes a draft GitHub release; publishing the draft creates the tag `cli/v0.1.0`.
+6. `cli`: the workflow makes a draft GitHub release; publishing the draft creates the tag `cli/vX.Y.Z` (0.1.6 published 2026-12-02, linked from the CLI docs page).
 7. Install each package in an empty project with the command from the docs.
 
 The CLI's program lives in `cli/cmd/licenserail`, so `go install .../licenserail-sdks/cli/cmd/licenserail@latest` installs a
