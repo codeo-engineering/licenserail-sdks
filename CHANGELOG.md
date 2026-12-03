@@ -14,8 +14,11 @@ Published: none yet.
   are verified as DER with `SHA256withECDSA`; behaviour on the desktop is unchanged (all vectors and rule checks pass)
 - Java on Android: `storageDir` is required; the device is a random install id kept there plus `Build.MODEL` (like iOS
   `identifierForVendor`), with os `android`; the machine name is the device model
-- Java: the build checks the code against the Android 8.0 API (animal-sniffer), so a JDK-only call fails CI
+- Java: the build checks the code against the Android 8.0 API (animal-sniffer), so a JDK-only call fails the build (run on the
+  previous version, it lists exactly the calls fixed here)
 - Test vectors: tokens in a later format (a format prefix, an extra signature part) must be refused
+- `examples/ios-device-test`: an App Playground that runs the Swift SDK on a real iPhone or iPad (activate, offline, refresh,
+  restart, deactivate), for the device test
 
 ## Repository, 2026-12-02 (no package changes)
 
