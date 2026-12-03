@@ -1,7 +1,7 @@
 package com.licenserail;
 
 import java.nio.file.Files;
-import java.nio.file.Path;
+import java.nio.file.Paths;
 import java.util.List;
 import java.util.Locale;
 import java.util.Optional;
@@ -24,8 +24,10 @@ public final class VirtualMachines {
         Pattern.CASE_INSENSITIVE);
     private static final Pattern MICROSOFT = Pattern.compile("\\bMicrosoft Corporation\\b", Pattern.CASE_INSENSITIVE);
     private static final Pattern VIRTUAL_MACHINE = Pattern.compile("\\bVirtual Machine\\b", Pattern.CASE_INSENSITIVE);
-    private static final List<String> CONTAINERS = List.of("docker", "kubepods", "containerd", "lxc");
+    private static final List<String> CONTAINERS = java.util.Arrays.asList("docker", "kubepods", "containerd", "lxc");
 
+    /** Line breaks as \R matches them, spelled out for Android's regex engine. */
+    private static final String LINE_BREAK = "\\r\\n|[\\n\\u000B\\u000C\\r\\u0085\\u2028\\u2029]";
     private static volatile CompletableFuture<Boolean> probe;
 
     /**
@@ -75,14 +77,14 @@ public final class VirtualMachines {
                 // stderr and gives null on a non-zero exit code (PowerShell error text is no answer, not "not virtual").
                 String out = Fingerprints.runChecked("powershell", "-NoProfile", "-NonInteractive", "-Command",
                     "$c = Get-CimInstance Win32_ComputerSystem; $c.Manufacturer; $c.Model");
-                return out == null || out.isBlank() ? null : fromWindows(out);
+                return Licensing.isBlank(out) ? null : fromWindows(out);
             }
             if (os.contains("mac")) {
                 String out = Fingerprints.runChecked("sysctl", "-n", "kern.hv_vmm_present");
                 return out == null ? null : fromSysctl(out);
             }
             return fromLinux(file("/sys/class/dmi/id/sys_vendor"), file("/sys/class/dmi/id/product_name"), file("/proc/cpuinfo"),
-                Files.exists(Path.of("/.dockerenv")) || Files.exists(Path.of("/run/.containerenv")), file("/proc/1/cgroup"),
+                Files.exists(Paths.get("/.dockerenv")) || Files.exists(Paths.get("/run/.containerenv")), file("/proc/1/cgroup"),
                 file("/proc/sys/kernel/osrelease"));
         } catch (RuntimeException e) {
             return null;
@@ -94,7 +96,7 @@ public final class VirtualMachines {
      * or a Hyper-V guest ("Virtual Machine" by "Microsoft Corporation"; a Windows host with Hyper-V or VBS reports its own hardware).
      */
     public static boolean isVirtualHardware(String manufacturer, String model) {
-        String m = manufacturer == null ? "" : manufacturer.strip(), p = model == null ? "" : model.strip();
+        String m = manufacturer == null ? "" : Licensing.strip(manufacturer), p = model == null ? "" : Licensing.strip(model);
         if (MICROSOFT.matcher(m).find() && VIRTUAL_MACHINE.matcher(p).find()) return true;
         return HYPERVISOR.matcher(m).find() || HYPERVISOR.matcher(p).find();
     }
@@ -102,14 +104,14 @@ public final class VirtualMachines {
     /** PowerShell output: Manufacturer on the first line, Model on the second. */
     public static boolean fromWindows(String output) {
         if (output == null) return false;
-        String[] lines = output.strip().split("\\R");
-        return isVirtualHardware(lines[0].strip(), lines.length > 1 ? lines[1].strip() : "");
+        String[] lines = Licensing.strip(output).split(LINE_BREAK);
+        return isVirtualHardware(Licensing.strip(lines[0]), lines.length > 1 ? Licensing.strip(lines[1]) : "");
     }
 
     /** /proc/cpuinfo: the "hypervisor" CPU flag. */
     public static boolean hasHypervisorFlag(String cpuinfo) {
         if (cpuinfo == null) return false;
-        for (String line : cpuinfo.split("\\R"))
+        for (String line : cpuinfo.split(LINE_BREAK))
             if (line.toLowerCase(Locale.ROOT).startsWith("flags") && line.indexOf(':') >= 0
                 && (" " + line.substring(line.indexOf(':') + 1).toLowerCase(Locale.ROOT).replace('\t', ' ') + " ").contains(" hypervisor "))
                 return true;
@@ -144,11 +146,11 @@ public final class VirtualMachines {
     /** {@code sysctl -n kern.hv_vmm_present}: 1 inside a virtual machine. */
     public static boolean fromSysctl(String output) {
         if (output == null) return false;
-        String t = output.strip();
+        String t = Licensing.strip(output);
         return t.endsWith("1") && (t.length() == 1 || !Character.isDigit(t.charAt(t.length() - 2)));
     }
 
     private static String file(String path) {
-        try { return Files.readString(Path.of(path)); } catch (Exception e) { return null; }
+        try { return new String(Files.readAllBytes(Paths.get(path)), java.nio.charset.StandardCharsets.UTF_8); } catch (Exception e) { return null; }
     }
 }

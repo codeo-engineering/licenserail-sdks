@@ -5,15 +5,45 @@ import java.net.InetAddress;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.nio.file.Paths;
 import java.util.Locale;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.TimeUnit;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
-/** Desktop fingerprint (Windows, macOS, Linux). On Android pass your own supplier (an app-scoped install id). */
+/** Device fingerprint: Windows, macOS and Linux hardware ids; on Android an app-scoped install id (see {@link #android}). */
 public final class Fingerprints {
     private Fingerprints() {}
+
+    /** Whether this runs on Android (ART or Dalvik), where the desktop commands and files don't exist. */
+    public static boolean isAndroid() {
+        return System.getProperty("java.vm.vendor", "").toLowerCase(Locale.ROOT).contains("android")
+            || "Dalvik".equalsIgnoreCase(System.getProperty("java.vm.name", ""));
+    }
+
+    /** android.os.Build.MODEL by reflection (the SDK has no Android dependency); null when not on Android. */
+    static String androidModel() {
+        try { Object v = Class.forName("android.os.Build").getField("MODEL").get(null); return v instanceof String ? (String) v : null; }
+        catch (ReflectiveOperationException | RuntimeException | LinkageError e) { return null; }
+    }
+
+    /**
+     * Android: a random install id kept in {@code storageDir} (like iOS identifierForVendor: new after the app is reinstalled or its
+     * data is cleared, which then needs a new activation) and the device model (Build.MODEL; "android" if unreadable), as on iOS. No
+     * hardware ids, which Android doesn't give apps.
+     */
+    public static Licensing.Fingerprint android(String vendor, String product, Path storageDir) {
+        Path f = storageDir.resolve("install.id");
+        String id = file(f.toString());
+        if (id == null) {
+            id = java.util.UUID.randomUUID().toString();
+            try { Files.createDirectories(storageDir); Files.write(f, id.getBytes(StandardCharsets.UTF_8)); }
+            catch (IOException e) { throw new IllegalStateException("Can't store the install id in " + storageDir, e); }
+        }
+        return new Licensing.Fingerprint(Licensing.hashComponent(vendor, product, "machine", id), Licensing.UNAVAILABLE,
+            Licensing.hashComponent(vendor, product, "host", androidModel() != null ? androidModel() : "android"), Licensing.UNAVAILABLE, "android");
+    }
 
     public static Licensing.Fingerprint collect(String vendor, String product) {
         String os = System.getProperty("os.name", "").toLowerCase(Locale.ROOT);
@@ -56,7 +86,8 @@ public final class Fingerprints {
     }
 
     private static String file(String path) {
-        try { String v = Files.readString(Path.of(path)).trim(); return v.isEmpty() ? null : v; } catch (IOException | SecurityException e) { return null; }
+        try { String v = new String(Files.readAllBytes(Paths.get(path)), StandardCharsets.UTF_8).trim(); return v.isEmpty() ? null : v; }
+        catch (IOException | SecurityException e) { return null; }
     }
 
     /**
@@ -78,11 +109,11 @@ public final class Fingerprints {
         Process p = null;
         try {
             ProcessBuilder b = new ProcessBuilder(cmd).redirectInput(ProcessBuilder.Redirect.from(nullFile()));
-            if (checked) b.redirectError(ProcessBuilder.Redirect.DISCARD); else b.redirectErrorStream(true);
+            if (checked) b.redirectError(ProcessBuilder.Redirect.to(nullFile())); else b.redirectErrorStream(true);
             p = b.start();
             Process proc = p;
             CompletableFuture<String> out = CompletableFuture.supplyAsync(() -> {
-                try { return new String(proc.getInputStream().readAllBytes(), StandardCharsets.UTF_8); } catch (IOException e) { return null; }
+                try { return LicenseClient.readAll(proc.getInputStream()); } catch (IOException e) { return null; }
             });
             if (!p.waitFor(5, TimeUnit.SECONDS)) { p.destroyForcibly(); return null; }
             if (checked && p.exitValue() != 0) return null;

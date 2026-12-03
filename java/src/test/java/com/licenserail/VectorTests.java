@@ -47,6 +47,25 @@ public final class VectorTests {
             check(s.name().equals(c.get("status")), "evaluate " + c.get("name") + " got " + s);
         }
 
+        // verifyToken converts r||s to DER for "SHA256withECDSA" (Android has no P1363 algorithm name): signatures made with the JDK's
+        // P1363 signer must verify, including r or s with a high bit set or leading zero bytes, and a flipped bit must not.
+        java.security.KeyPairGenerator gen = java.security.KeyPairGenerator.getInstance("EC");
+        gen.initialize(new java.security.spec.ECGenParameterSpec("secp256r1"));
+        java.security.KeyPair pair = gen.generateKeyPair();
+        java.util.Base64.Encoder b64 = java.util.Base64.getUrlEncoder().withoutPadding();
+        int verified = 0;
+        for (int i = 0; i < 300; i++) {
+            String body = b64.encodeToString(("{\"n\":" + i + ",\"fingerprint\":{}}").getBytes(java.nio.charset.StandardCharsets.UTF_8));
+            java.security.Signature signer = java.security.Signature.getInstance("SHA256withECDSAinP1363Format");
+            signer.initSign(pair.getPrivate());
+            signer.update(body.getBytes(java.nio.charset.StandardCharsets.US_ASCII));
+            byte[] sig = signer.sign();
+            if (Licensing.verifyToken(body + "." + b64.encodeToString(sig), pair.getPublic()) != null) verified++;
+            sig[i % 64] ^= 1;
+            check(Licensing.verifyToken(body + "." + b64.encodeToString(sig), pair.getPublic()) == null, "tampered signature " + i + " rejected");
+        }
+        check(verified == 300, "P1363 signatures verified: " + verified + " of 300");
+
         System.out.println(failures == 0 ? "All vectors passed." : failures + " vector(s) failed.");
         if (failures > 0) System.exit(1);
     }

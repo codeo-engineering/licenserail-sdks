@@ -10,7 +10,6 @@ import java.time.Duration;
 import java.time.Instant;
 import java.time.OffsetDateTime;
 import java.util.Base64;
-import java.util.HexFormat;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Objects;
@@ -24,7 +23,7 @@ public final class Licensing {
     public static final Duration CLOCK_TOLERANCE = Duration.ofMinutes(10);
     public static final Duration ISSUED_AT_TOLERANCE = Duration.ofDays(1);
     /** Error codes on which the local license is deleted; others (network, 402...) keep it. */
-    public static final Set<String> REVOKING_CODES = Set.of("license_not_found", "license_suspended", "license_expired", "activation_revoked",
+    public static final Set<String> REVOKING_CODES = setOf("license_not_found", "license_suspended", "license_expired", "activation_revoked",
         "wrong_machine", "invalid_token", "license_revoked");
 
     /** AppVersionNotAllowed: this app version is newer than the license's maxAppVersion. */
@@ -32,7 +31,51 @@ public final class Licensing {
         AppVersionNotAllowed }
 
     /** Platforms whose apps run inside a host (an installation, not a computer); they always match exactly. */
-    public static final Set<String> HOST_PLATFORMS = Set.of("youtrack");
+    public static final Set<String> HOST_PLATFORMS = setOf("youtrack");
+
+    // Android compatibility (API 26, see README): no Set.of/List.of (API 30), String.strip (API 33), HexFormat (API 34), Path.of or
+    // Files.readString (API 34), java.net.http (absent), and no "SHA256withECDSAinP1363Format" (a JDK-only algorithm name).
+    static Set<String> setOf(String... values) {
+        return java.util.Collections.unmodifiableSet(new java.util.LinkedHashSet<>(java.util.Arrays.asList(values)));
+    }
+
+    /** String.strip(): removes leading and trailing Character.isWhitespace characters. */
+    static String strip(String s) {
+        int start = 0, end = s.length();
+        while (start < end && Character.isWhitespace(s.charAt(start))) start++;
+        while (end > start && Character.isWhitespace(s.charAt(end - 1))) end--;
+        return s.substring(start, end);
+    }
+
+    static boolean isBlank(String s) { return s == null || strip(s).isEmpty(); }
+
+    static String hex(byte[] bytes, boolean upper) {
+        char[] digits = (upper ? "0123456789ABCDEF" : "0123456789abcdef").toCharArray();
+        char[] out = new char[bytes.length * 2];
+        for (int i = 0; i < bytes.length; i++) { out[i * 2] = digits[(bytes[i] >> 4) & 0xF]; out[i * 2 + 1] = digits[bytes[i] & 0xF]; }
+        return new String(out);
+    }
+
+    /** IEEE P1363 r||s (64 bytes) to the DER SEQUENCE of two INTEGERs that "SHA256withECDSA" verifies on every Java platform. */
+    static byte[] p1363ToDer(byte[] sig) {
+        byte[] r = derInteger(sig, 0), s = derInteger(sig, 32);
+        byte[] der = new byte[2 + r.length + s.length];
+        der[0] = 0x30; der[1] = (byte) (r.length + s.length); // at most 2 * 35 bytes: short form length
+        System.arraycopy(r, 0, der, 2, r.length);
+        System.arraycopy(s, 0, der, 2 + r.length, s.length);
+        return der;
+    }
+
+    private static byte[] derInteger(byte[] sig, int offset) {
+        int start = offset, end = offset + 32;
+        while (start < end - 1 && sig[start] == 0) start++; // minimal encoding: no leading zero bytes
+        boolean pad = (sig[start] & 0x80) != 0;             // a set high bit would read as negative
+        int len = end - start + (pad ? 1 : 0);
+        byte[] out = new byte[2 + len];
+        out[0] = 0x02; out[1] = (byte) len;
+        System.arraycopy(sig, start, out, 2 + (pad ? 1 : 0), end - start);
+        return out;
+    }
 
     /** Hashed device components. */
     public static final class Fingerprint {
@@ -72,10 +115,10 @@ public final class Licensing {
         try {
             byte[] sig = Base64.getUrlDecoder().decode(parts[1]);
             if (sig.length != 64) return null;
-            Signature v = Signature.getInstance("SHA256withECDSAinP1363Format");
+            Signature v = Signature.getInstance("SHA256withECDSA");
             v.initVerify(key);
             v.update(parts[0].getBytes(StandardCharsets.US_ASCII));
-            if (!v.verify(sig)) return null;
+            if (!v.verify(p1363ToDer(sig))) return null;
             Map<String, Object> payload = Json.object(new String(Base64.getUrlDecoder().decode(parts[0]), StandardCharsets.UTF_8));
             return payload.get("fingerprint") instanceof Map ? payload : null;
         } catch (Exception e) {
@@ -85,11 +128,11 @@ public final class Licensing {
 
     /** hex(SHA256(vendor + ":" + product + ":" + part + ":" + upper(trim(raw)))); vendor = the organization ID (ten_..., never changes). */
     public static String hashComponent(String vendor, String product, String part, String raw) {
-        if (raw == null || raw.strip().isEmpty()) return UNAVAILABLE;
+        if (raw == null || strip(raw).isEmpty()) return UNAVAILABLE;
         try {
             byte[] h = MessageDigest.getInstance("SHA-256")
-                .digest((vendor + ":" + product + ":" + part + ":" + raw.strip().toUpperCase(Locale.ROOT)).getBytes(StandardCharsets.UTF_8));
-            return HexFormat.of().formatHex(h);
+                .digest((vendor + ":" + product + ":" + part + ":" + strip(raw).toUpperCase(Locale.ROOT)).getBytes(StandardCharsets.UTF_8));
+            return hex(h, false);
         } catch (Exception e) {
             throw new IllegalStateException(e);
         }

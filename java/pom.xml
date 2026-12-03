@@ -4,7 +4,7 @@
   <modelVersion>4.0.0</modelVersion>
   <groupId>com.licenserail</groupId>
   <artifactId>licenserail</artifactId>
-  <version>0.1.6</version>
+  <version>0.1.7</version>
   <name>LicenseRail</name>
   <description>LicenseRail client SDK: offline license verification, activation, refresh and floating leases.</description>
   <url>https://licenserail.com</url>
@@ -19,7 +19,7 @@
     <maven.compiler.release>17</maven.compiler.release>
     <project.build.sourceEncoding>UTF-8</project.build.sourceEncoding>
   </properties>
-  <!-- No runtime dependencies: java.net.http, java.security and a tiny JSON reader are enough. -->
+  <!-- No runtime dependencies: HttpURLConnection, java.security and a tiny JSON reader are enough. -->
   <build>
     <plugins>
       <plugin>
@@ -27,6 +27,33 @@
         <groupId>org.apache.maven.plugins</groupId>
         <artifactId>maven-compiler-plugin</artifactId>
         <version>3.13.0</version>
+      </plugin>
+      <plugin>
+        <!-- The SDK runs on Android 8.0 (API 26): fail the build when the code uses a JDK API Android 8.0 doesn't have. Records,
+             lambdas and string concatenation compile to java.lang.Record / java.lang.invoke / java.lang.runtime, which Android's
+             D8 rewrites, so those are ignored. -->
+        <groupId>org.codehaus.mojo</groupId>
+        <artifactId>animal-sniffer-maven-plugin</artifactId>
+        <version>1.29.2</version>
+        <configuration>
+          <signature>
+            <groupId>net.sf.androidscents.signature</groupId>
+            <artifactId>android-api-level-26</artifactId>
+            <version>8.0.0_r2</version>
+          </signature>
+          <ignores>
+            <ignore>java.lang.Record</ignore>
+            <ignore>java.lang.invoke.*</ignore>
+            <ignore>java.lang.runtime.*</ignore>
+          </ignores>
+        </configuration>
+        <executions>
+          <execution>
+            <id>android-api</id>
+            <phase>test</phase>
+            <goals><goal>check</goal></goals>
+          </execution>
+        </executions>
       </plugin>
       <plugin>
         <groupId>org.codehaus.mojo</groupId>

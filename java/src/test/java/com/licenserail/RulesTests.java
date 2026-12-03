@@ -44,6 +44,7 @@ public final class RulesTests {
         versionVectors(dir);
         tokens();
         client();
+        android();
 
         System.out.println(failures == 0 ? "All " + checks + " rule checks passed." : failures + " of " + checks + " rule check(s) failed.");
         if (failures > 0) System.exit(1);
@@ -448,6 +449,38 @@ public final class RulesTests {
         } finally {
             server.stop(0);
         }
+    }
+
+    /** Android (simulated by its VM vendor property): storageDir is required, the fingerprint is a stored install id plus the model. */
+    private static void android() throws Exception {
+        String vendorProp = System.getProperty("java.vm.vendor");
+        java.security.KeyPairGenerator gen = java.security.KeyPairGenerator.getInstance("EC");
+        gen.initialize(new java.security.spec.ECGenParameterSpec("secp256r1"));
+        String pem = "-----BEGIN PUBLIC KEY-----\n" + java.util.Base64.getEncoder().encodeToString(gen.generateKeyPair().getPublic().getEncoded())
+            + "\n-----END PUBLIC KEY-----";
+        Path store = Files.createTempDirectory("lr-android");
+        try {
+            System.setProperty("java.vm.vendor", "The Android Project");
+            check(Fingerprints.isAndroid(), "android: detected from java.vm.vendor");
+            LicenseOptions.Builder b = LicenseOptions.builder().serverUrl("http://127.0.0.1:9").vendor("ten_x").product("app").publicKeyPem(pem);
+            boolean refused = false;
+            try { new LicenseClient(b.build()); } catch (IllegalArgumentException e) { refused = e.getMessage().contains("storageDir"); }
+            check(refused, "android: a client without storageDir is refused with a clear message");
+
+            Licensing.Fingerprint first = Fingerprints.android("ten_x", "app", store);
+            Licensing.Fingerprint again = Fingerprints.android("ten_x", "app", store);
+            check("android".equals(first.os) && Files.exists(store.resolve("install.id")), "android: os and a stored install id");
+            check(first.machineId.equals(again.machineId) && !Licensing.UNAVAILABLE.equals(first.machineId), "android: the install id is stable");
+            check(Licensing.UNAVAILABLE.equals(first.diskId) && Licensing.UNAVAILABLE.equals(first.boardId), "android: no hardware ids");
+            Licensing.Fingerprint other = Fingerprints.android("ten_x", "app", Files.createTempDirectory("lr-android2"));
+            check(!first.machineId.equals(other.machineId), "android: another install has another id");
+
+            LicenseClient c = new LicenseClient(b.storageDir(store).detectVirtualMachine(false).build());
+            check(c.activate("LR-TEST").errorCode().equals("network"), "android: activation reaches the network step (device identified)");
+        } finally {
+            if (vendorProp == null) System.clearProperty("java.vm.vendor"); else System.setProperty("java.vm.vendor", vendorProp);
+        }
+        check(!Fingerprints.isAndroid(), "android: not detected on the desktop JVM");
     }
 
     private static void check(boolean ok, String what) {

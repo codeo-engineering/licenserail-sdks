@@ -12,7 +12,6 @@ LicenseClient client = new LicenseClient(LicenseOptions.builder()
 var result = client.check();                // offline check, refreshed online when due
 if (!result.isValid()) System.out.println(client.activate(licenseKey).message());
 boolean canExport = client.license() != null && client.license().hasFeature("export");
-// Android: pass .fingerprint(...) with an app-scoped install id hashed by Licensing.hashComponent.
 ```
 
 - `check()` on every start: offline verification; online refresh when the token is due, or when only the server can clear the
@@ -46,5 +45,26 @@ boolean canExport = client.license() != null && client.license().hasFeature("exp
 - On `license_not_found`, `license_suspended`, `license_revoked`, `license_expired`, `activation_revoked`, `wrong_machine` and
   `invalid_token` the local license is removed; other errors (network, `402`) keep it.
 - Get the public key with `licenserail public-key --pem` or `licenserail init java`.
+
+## Android
+
+Version 0.1.7 or newer (earlier versions used `java.net.http`, which Android doesn't have). Android 8.0 (API 26) or newer and
+Android Gradle Plugin 8 or newer.
+
+```kotlin
+val client = LicenseClient(LicenseOptions.builder()
+    .serverUrl("https://api.licenserail.com").vendor("ten_...").product("my-app").publicKeyPem(publicKey)
+    .appVersion(BuildConfig.VERSION_NAME)
+    .storageDir(context.filesDir.toPath())   // required on Android
+    .build())
+lifecycleScope.launch(Dispatchers.IO) { val result = client.check() }   // network calls: never on the main thread
+```
+
+- `storageDir` is required: the client refuses to start without it.
+- The device is a random install id kept in `storageDir` plus the device model (`Build.MODEL`), as iOS uses
+  `identifierForVendor`. Android gives apps no hardware ids. Reinstalling the app or clearing its data makes a new install id,
+  which needs a new activation; `deactivate()` before uninstalling frees the seat. Pass `.fingerprint(...)` to use your own id.
+- The app needs `<uses-permission android:name="android.permission.INTERNET" />`.
+- Virtual machines: the Android emulator is detected from the CPU's hypervisor flag where it has one.
 
 Source: [licenserail-sdks](https://github.com/codeo-engineering/licenserail-sdks) (`java/`). Tests (shared vectors in `../test-vectors`, plus `RulesTests` against a local HTTP server): `mvn test`.

@@ -4,6 +4,19 @@ One version per working day with changes. All packages share the version; only t
 others stay on their last published version. The day's last commit carries the tag `vX.Y.Z` (Go: `go/vX.Y.Z`, CLI: `cli/vX.Y.Z`
 when they are released).
 
+## 0.1.7 — 2026-12-03
+
+Published: none yet.
+
+- Java: works on Android (8.0 / API 26 and newer). It used `java.net.http` (absent on Android, so the client failed when it was
+  created), the JDK-only `SHA256withECDSAinP1363Format` (every token would have been invalid) and Java 9-17 library calls
+  Android lacks (`HexFormat`, `List.of`, `String.strip`, `Files.readString`...). Requests now use `HttpURLConnection`; signatures
+  are verified as DER with `SHA256withECDSA`; behaviour on the desktop is unchanged (all vectors and rule checks pass)
+- Java on Android: `storageDir` is required; the device is a random install id kept there plus `Build.MODEL` (like iOS
+  `identifierForVendor`), with os `android`; the machine name is the device model
+- Java: the build checks the code against the Android 8.0 API (animal-sniffer), so a JDK-only call fails CI
+- Test vectors: tokens in a later format (a format prefix, an extra signature part) must be refused
+
 ## Repository, 2026-12-02 (no package changes)
 
 - Swift and PHP published as 0.1.6 through the mirror repositories `licenserail-swift` and `licenserail-php`; PHP is on Packagist

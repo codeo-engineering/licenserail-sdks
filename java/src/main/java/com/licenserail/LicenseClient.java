@@ -2,18 +2,21 @@ package com.licenserail;
 
 import java.io.IOException;
 import java.net.InetAddress;
-import java.net.URI;
-import java.net.http.HttpClient;
-import java.net.http.HttpRequest;
-import java.net.http.HttpResponse;
+import java.io.ByteArrayOutputStream;
+import java.io.InputStream;
+import java.io.OutputStream;
+import java.net.HttpURLConnection;
+import java.net.URL;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.nio.file.Paths;
 import java.security.MessageDigest;
 import java.security.PublicKey;
 import java.time.Duration;
 import java.time.Instant;
-import java.util.HexFormat;
+import java.util.Arrays;
+import java.util.Collections;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -46,9 +49,9 @@ public final class LicenseClient {
         public boolean isTest() { return Boolean.TRUE.equals(payload.get("test")); }
         public boolean isFloating() { return Boolean.TRUE.equals(payload.get("floating")); }
         @SuppressWarnings("unchecked")
-        public List<String> features() { Object f = payload.get("entitlements"); return f == null ? List.of() : (List<String>) f; }
+        public List<String> features() { Object f = payload.get("entitlements"); return f == null ? Collections.emptyList() : (List<String>) f; }
         @SuppressWarnings("unchecked")
-        public Map<String, Object> metadata() { Object m = payload.get("metadata"); return m == null ? Map.of() : (Map<String, Object>) m; }
+        public Map<String, Object> metadata() { Object m = payload.get("metadata"); return m == null ? Collections.emptyMap() : (Map<String, Object>) m; }
         public boolean hasFeature(String code) { return features().contains(code); }
         /** "full" or "trial". */
         public String kind() { return (String) payload.get("kind"); }
@@ -77,7 +80,6 @@ public final class LicenseClient {
 
     private final LicenseOptions options;
     private final PublicKey key;
-    private final HttpClient http;
     private final Path dir;
     private final Supplier<Licensing.Fingerprint> fingerprintSupplier;
     private Licensing.Fingerprint fp;
@@ -89,10 +91,13 @@ public final class LicenseClient {
     public LicenseClient(LicenseOptions options) {
         this.options = options;
         this.key = Licensing.importPublicKey(options.publicKeyPem());
-        this.http = HttpClient.newBuilder().connectTimeout(options.timeout()).build();
+        if (options.storageDir() == null && Fingerprints.isAndroid())
+            throw new IllegalArgumentException("On Android set storageDir, e.g. .storageDir(context.getFilesDir().toPath()).");
         this.dir = options.storageDir() != null ? options.storageDir()
-            : Path.of(System.getProperty("user.home"), ".licenserail", options.product());
-        this.fingerprintSupplier = options.fingerprint() != null ? options.fingerprint() : () -> Fingerprints.collect(options.vendor(), options.product());
+            : Paths.get(System.getProperty("user.home"), ".licenserail", options.product());
+        this.fingerprintSupplier = options.fingerprint() != null ? options.fingerprint()
+            : Fingerprints.isAndroid() ? () -> Fingerprints.android(options.vendor(), options.product(), dir)
+            : () -> Fingerprints.collect(options.vendor(), options.product());
         // Never probes here (docs/saas/license-rules.md, "When"): the virtual machine probe starts the first time virtualMachine() is
         // needed (activate, checkout, trial) or at warmUpVirtualMachineDetection(), once per process.
     }
@@ -156,10 +161,10 @@ public final class LicenseClient {
                 startTrial();
                 r = evaluateLocal();
             }
-        } else if (due || List.of(Licensing.Status.Expired, Licensing.Status.Suspended, Licensing.Status.OfflineTooLong, Licensing.Status.ClockTampered,
+        } else if (due || Arrays.asList(Licensing.Status.Expired, Licensing.Status.Suspended, Licensing.Status.OfflineTooLong, Licensing.Status.ClockTampered,
             Licensing.Status.Unverified, Licensing.Status.AppVersionNotAllowed).contains(r.status())) {
-            List<String> anomalies = r.status() == Licensing.Status.ClockTampered ? List.of("clock_rollback")
-                : r.status() == Licensing.Status.Unverified ? List.of("history_missing") : null;
+            List<String> anomalies = r.status() == Licensing.Status.ClockTampered ? Collections.singletonList("clock_rollback")
+                : r.status() == Licensing.Status.Unverified ? Collections.singletonList("history_missing") : null;
             try { refresh(anomalies); } catch (IOException | InterruptedException e) { /* offline: the local result stands */ }
             r = evaluateLocal();
         }
@@ -168,7 +173,7 @@ public final class LicenseClient {
     }
 
     public ActivationResult activate(String licenseKey) {
-        if (licenseKey == null || licenseKey.isBlank()) return new ActivationResult(false, "bad_request", "Enter the license key.");
+        if (Licensing.isBlank(licenseKey)) return new ActivationResult(false, "bad_request", "Enter the license key.");
         if (!Licensing.matches(fingerprint(), fingerprint())) // would only use up a seat
             return new ActivationResult(false, "device_not_identified", "This device can't be identified, so a license can't be activated on it.");
         Map<String, Object> body = new LinkedHashMap<>();
@@ -250,7 +255,7 @@ public final class LicenseClient {
      * stored and checked like a license (kind "trial"); it ends at expiresAt.
      */
     public ActivationResult startTrial() {
-        if (options.keyId() == null || options.keyId().isBlank())
+        if (Licensing.isBlank(options.keyId()))
             return new ActivationResult(false, ErrorCodes.BAD_REQUEST, "Set keyId in the options to start a trial.");
         if (!Licensing.matches(fingerprint(), fingerprint()))
             return new ActivationResult(false, ErrorCodes.DEVICE_NOT_IDENTIFIED, "This device can't be identified, so a trial can't start on it.");
@@ -351,20 +356,41 @@ public final class LicenseClient {
     public UseResult consume() { return consume(1); }
 
     private String machineName() {
-        try { return options.machineName() != null ? options.machineName() : InetAddress.getLocalHost().getHostName(); }
+        if (options.machineName() != null) return options.machineName();
+        if (Fingerprints.isAndroid()) { String model = Fingerprints.androidModel(); return model != null ? model : "Android"; }
+        try { return InetAddress.getLocalHost().getHostName(); }
         catch (IOException e) { return "Unknown"; }
     }
 
-    /** POSTs JSON; on an HTTP error the map carries "error": true plus the server's code/message. */
+    /**
+     * POSTs JSON; on an HTTP error the map carries "error": true plus the server's code/message. HttpURLConnection, not java.net.http,
+     * which Android doesn't have. Redirects are not followed (as before with HttpClient).
+     */
     private Map<String, Object> post(String path, Map<String, Object> body) throws IOException, InterruptedException {
-        HttpRequest req = HttpRequest.newBuilder(URI.create(options.serverUrl().replaceAll("/+$", "") + path))
-            .timeout(options.timeout()).header("Content-Type", "application/json")
-            .POST(HttpRequest.BodyPublishers.ofString(Json.write(body))).build();
-        HttpResponse<String> res = http.send(req, HttpResponse.BodyHandlers.ofString(StandardCharsets.UTF_8));
-        boolean ok = res.statusCode() >= 200 && res.statusCode() < 300;
+        HttpURLConnection c = (HttpURLConnection) new URL(options.serverUrl().replaceAll("/+$", "") + path).openConnection();
+        int status;
+        String text;
+        try {
+            int ms = (int) Math.min(Integer.MAX_VALUE, options.timeout().toMillis());
+            c.setConnectTimeout(ms);
+            c.setReadTimeout(ms);
+            c.setInstanceFollowRedirects(false);
+            c.setRequestMethod("POST");
+            c.setRequestProperty("Content-Type", "application/json");
+            c.setDoOutput(true);
+            byte[] out = Json.write(body).getBytes(StandardCharsets.UTF_8);
+            c.setFixedLengthStreamingMode(out.length);
+            try (OutputStream os = c.getOutputStream()) { os.write(out); }
+            status = c.getResponseCode();
+            InputStream in = status >= 400 ? c.getErrorStream() : c.getInputStream();
+            text = in == null ? "" : readAll(in);
+        } finally {
+            c.disconnect();
+        }
+        boolean ok = status >= 200 && status < 300;
         Map<String, Object> map = new LinkedHashMap<>();
         try {
-            if (res.body() != null && !res.body().isBlank()) map.putAll(Json.object(res.body()));
+            if (!Licensing.isBlank(text)) map.putAll(Json.object(text));
         } catch (RuntimeException e) {
             // Not our server (a captive portal, a proxy): the same as being offline.
             if (ok) throw new IOException("Unexpected response from the license server.", e);
@@ -372,9 +398,19 @@ public final class LicenseClient {
         if (!ok) {
             map.put("error", true);
             if (!(map.get("code") instanceof String)) map.put("code", "error");
-            if (!(map.get("message") instanceof String)) map.put("message", "Server error (" + res.statusCode() + ").");
+            if (!(map.get("message") instanceof String)) map.put("message", "Server error (" + status + ").");
         }
         return map;
+    }
+
+    /** InputStream.readAllBytes needs Android API 33. */
+    static String readAll(InputStream in) throws IOException {
+        try (InputStream s = in) {
+            ByteArrayOutputStream buf = new ByteArrayOutputStream();
+            byte[] chunk = new byte[8192];
+            for (int n; (n = s.read(chunk)) != -1; ) buf.write(chunk, 0, n);
+            return new String(buf.toByteArray(), StandardCharsets.UTF_8);
+        }
     }
 
     private boolean saveIfValid(Object value) {
@@ -393,7 +429,7 @@ public final class LicenseClient {
                 (options.vendor() + ":run-history:" + options.product() + ":" + fingerprint().machineId + ":" + fingerprint().boardId).getBytes(StandardCharsets.UTF_8));
             Mac m = Mac.getInstance("HmacSHA256");
             m.init(new SecretKeySpec(k, "HmacSHA256"));
-            return HexFormat.of().withUpperCase().formatHex(m.doFinal(ms.getBytes(StandardCharsets.US_ASCII))).substring(0, 32);
+            return Licensing.hex(m.doFinal(ms.getBytes(StandardCharsets.US_ASCII)), true).substring(0, 32);
         } catch (Exception e) { throw new IllegalStateException(e); }
     }
 
@@ -407,11 +443,11 @@ public final class LicenseClient {
     }
 
     private String read(String name) {
-        try { Path f = dir.resolve(name); return Files.exists(f) ? Files.readString(f).trim() : null; } catch (IOException e) { return null; }
+        try { Path f = dir.resolve(name); return Files.exists(f) ? new String(Files.readAllBytes(f), StandardCharsets.UTF_8).trim() : null; } catch (IOException e) { return null; }
     }
 
     private void write(String name, String value) {
-        try { Files.createDirectories(dir); Files.writeString(dir.resolve(name), value); } catch (IOException e) { throw new IllegalStateException(e); }
+        try { Files.createDirectories(dir); Files.write(dir.resolve(name), value.getBytes(StandardCharsets.UTF_8)); } catch (IOException e) { throw new IllegalStateException(e); }
     }
 
     private void delete(String name) { try { Files.deleteIfExists(dir.resolve(name)); } catch (IOException ignored) { } }

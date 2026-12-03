@@ -42,22 +42,27 @@ public final class ErrorCodes {
     /** SDK only: there is no license on this device (consume, borrow). */
     public static final String NO_LICENSE = "no_license";
 
-    private static final Map<String, String> MESSAGES = Map.ofEntries(
-        Map.entry(NETWORK, "Could not connect to the license server."),
-        Map.entry(TRIAL_UNAVAILABLE, "This software has no trial. Contact your software vendor."),
-        Map.entry(TRIAL_ENDED, "The trial has ended. Enter a license key to continue."),
-        Map.entry(IP_BLOCKED, "Licensing from this network is blocked. Contact your software vendor."),
-        Map.entry(DEACTIVATION_LIMIT_REACHED, "This license has been removed from computers as often as allowed. Contact your software vendor."),
-        Map.entry(DEVICE_BANNED, "This device may not use the license. Contact your software vendor."),
-        Map.entry(LICENSE_LOCKED, "New activations of this license are locked after too many attempts. Contact your software vendor."),
-        Map.entry(CLOCK_OFFSET, "This computer's date or time is wrong. Correct it and try again."),
-        Map.entry(APP_VERSION_NOT_ALLOWED, "This version of the app may not use the license."),
-        Map.entry(LOCATION_NOT_ALLOWED, "The license may not be used from this country or network."),
-        Map.entry(BORROW_NOT_ALLOWED, "This license can't be borrowed for offline use, or not for that long."),
-        Map.entry(SEAT_COOLING_DOWN, "A seat was released recently; try again in a few minutes."),
-        Map.entry(USE_LIMIT_REACHED, "All uses of this license are used up."),
-        Map.entry(VIRTUAL_MACHINE_NOT_ALLOWED, "This license can't be used on a virtual machine."),
-        Map.entry(NO_LICENSE, "There is no license on this device."));
+    // Map.of needs Android API 30; the SDK supports API 26.
+    private static final Map<String, String> MESSAGES;
+    static {
+        Map<String, String> m = new java.util.HashMap<>();
+        m.put(NETWORK, "Could not connect to the license server.");
+        m.put(TRIAL_UNAVAILABLE, "This software has no trial. Contact your software vendor.");
+        m.put(TRIAL_ENDED, "The trial has ended. Enter a license key to continue.");
+        m.put(IP_BLOCKED, "Licensing from this network is blocked. Contact your software vendor.");
+        m.put(DEACTIVATION_LIMIT_REACHED, "This license has been removed from computers as often as allowed. Contact your software vendor.");
+        m.put(DEVICE_BANNED, "This device may not use the license. Contact your software vendor.");
+        m.put(LICENSE_LOCKED, "New activations of this license are locked after too many attempts. Contact your software vendor.");
+        m.put(CLOCK_OFFSET, "This computer's date or time is wrong. Correct it and try again.");
+        m.put(APP_VERSION_NOT_ALLOWED, "This version of the app may not use the license.");
+        m.put(LOCATION_NOT_ALLOWED, "The license may not be used from this country or network.");
+        m.put(BORROW_NOT_ALLOWED, "This license can't be borrowed for offline use, or not for that long.");
+        m.put(SEAT_COOLING_DOWN, "A seat was released recently; try again in a few minutes.");
+        m.put(USE_LIMIT_REACHED, "All uses of this license are used up.");
+        m.put(VIRTUAL_MACHINE_NOT_ALLOWED, "This license can't be used on a virtual machine.");
+        m.put(NO_LICENSE, "There is no license on this device.");
+        MESSAGES = java.util.Collections.unmodifiableMap(m);
+    }
 
     /** A default English message for a code (null when there is none). */
     public static String message(String code) { return code == null ? null : MESSAGES.get(code); }
