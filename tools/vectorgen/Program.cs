@@ -88,6 +88,10 @@ var tokens = new
         new { name = "signed by another key", token = otherKeyToken, expect = new { signatureValid = false } },
         new { name = "no dot", token = "abc", expect = new { signatureValid = false } },
         new { name = "three parts", token = "a.b.c", expect = new { signatureValid = false } },
+        // A later format (e.g. an ML-DSA or hybrid signature, token-spec §1.1) adds segments: a verifier that only knows
+        // ECDSA must refuse it, even when two of its parts are a valid ECDSA token.
+        new { name = "future format: valid token after a format prefix", token = "lr3." + v1Token, expect = new { signatureValid = false } },
+        new { name = "future format: valid token with an extra signature part", token = v1Token + ".AAAA", expect = new { signatureValid = false } },
         new { name = "empty", token = "", expect = new { signatureValid = false } },
     },
 };
