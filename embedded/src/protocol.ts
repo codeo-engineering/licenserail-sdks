@@ -185,9 +185,13 @@ export function trialRequest(o: TrialOptions): HttpRequestDescription {
   }
 }
 
-/** Codes on which the local license must be removed; on all others (network errors, 402, 429, 5xx) the app keeps it. */
+/**
+ * Codes on which the local license must be removed; on all others (network errors, 402, 429, 5xx) the app keeps it.
+ * license_expired isn't one: the server keeps the device activated, so the license stays, counts as Expired and is refreshed
+ * again until it is renewed.
+ */
 export const REVOKING_CODES: readonly string[] = [
-  'license_not_found', 'license_suspended', 'license_expired', 'activation_revoked', 'wrong_machine', 'invalid_token', 'license_revoked',
+  'license_not_found', 'activation_revoked', 'wrong_machine', 'invalid_token', 'license_revoked',
 ]
 
 export type ClientResponse =

@@ -94,6 +94,13 @@ public final class LicenseClient {
     // Written once (after the probe), read without a lock: waiting for the probe never blocks another call.
     private volatile Boolean virtualMachine;
     private volatile boolean virtualMachineChecked;
+    /** After license_expired, check() asks the server again at most this often; refresh() and activate() always ask. */
+    public static final Duration EXPIRED_RETRY = Duration.ofHours(1);
+    /** The token the server last refused with license_expired (kept, but Expired until a fresh token replaces it), and when. */
+    private record Refused(String token, Instant at) {}
+    private volatile Refused expired;
+    /** The clock of the license_expired retry limit; tests move it. */
+    java.time.Clock clock = java.time.Clock.systemUTC();
 
     public LicenseClient(LicenseOptions options) {
         this.options = options;
@@ -152,6 +159,8 @@ public final class LicenseClient {
         Instant lastSeen = decodeHistory(read("license.seen"));
         Instant now = Instant.now();
         Licensing.Status status = Licensing.evaluate(payload, options.product(), fingerprint(), now, lastSeen, options.appVersion());
+        Refused x = expired;
+        if (status == Licensing.Status.Valid && x != null && token.equals(x.token())) status = Licensing.Status.Expired; // valid only after a renewal
         if ((status == Licensing.Status.Valid || status == Licensing.Status.Expired || status == Licensing.Status.OfflineTooLong)
             && (lastSeen == null || now.isAfter(lastSeen))) write("license.seen", encodeHistory(now));
         return new CheckResult(status, payload == null ? null : new License(payload));
@@ -168,6 +177,8 @@ public final class LicenseClient {
                 startTrial();
                 r = evaluateLocal();
             }
+        } else if (recentlyExpired(r)) {
+            // license_expired on this very token less than EXPIRED_RETRY ago: the local result stands until the next retry.
         } else if (due || Arrays.asList(Licensing.Status.Expired, Licensing.Status.Suspended, Licensing.Status.OfflineTooLong, Licensing.Status.ClockTampered,
             Licensing.Status.Unverified, Licensing.Status.AppVersionNotAllowed).contains(r.status())) {
             List<String> anomalies = r.status() == Licensing.Status.ClockTampered ? Collections.singletonList("clock_rollback")
@@ -177,6 +188,12 @@ public final class LicenseClient {
         }
         if (r.license() != null && r.license().isTest()) System.err.println("[licenserail] Test license: not for production use.");
         return r;
+    }
+
+    private boolean recentlyExpired(CheckResult r) {
+        Refused x = expired;
+        return r.status() == Licensing.Status.Expired && x != null && x.token().equals(read("license.lic"))
+            && clock.instant().isBefore(x.at().plus(EXPIRED_RETRY));
     }
 
     public ActivationResult activate(String licenseKey) {
@@ -246,13 +263,20 @@ public final class LicenseClient {
         Map<String, Object> r = post(floating ? "/api/client/v2/floating/heartbeat" : "/api/client/v2/refresh", body);
         lastErrorCode = r.get("error") == null ? null : (String) r.get("code");
         if (r.get("error") == null) saveIfValid(r.get("token"));
-        else forgetIfRevoked(r);
+        else forgetIfRevoked(r, token);
     }
 
-    /** Refresh, borrow and consume: the local license is removed only on a revoking code (or an expired floating lease). */
-    private void forgetIfRevoked(Map<String, Object> r) {
+    /**
+     * Refresh, borrow and consume: the local license is removed only on a revoking code (or an expired floating lease).
+     * license_expired keeps it (the device stays activated on the server) but marks this token Expired, so the app is told and the
+     * next check() refreshes again (at most every EXPIRED_RETRY); a renewal is picked up by that refresh without entering the key.
+     */
+    private void forgetIfRevoked(Map<String, Object> r, String token) {
         if (Licensing.REVOKING_CODES.contains(r.get("code")) || ErrorCodes.LEASE_EXPIRED.equals(r.get("code"))) {
             delete("license.lic");
+            lastServerMessage = String.valueOf(r.get("message"));
+        } else if (ErrorCodes.LICENSE_EXPIRED.equals(r.get("code"))) {
+            expired = new Refused(token, clock.instant());
             lastServerMessage = String.valueOf(r.get("message"));
         }
     }
@@ -308,7 +332,7 @@ public final class LicenseClient {
         try {
             Map<String, Object> r = post("/api/client/v2/floating/borrow", body);
             if (r.get("error") != null) {
-                forgetIfRevoked(r);
+                forgetIfRevoked(r, token);
                 return refused(r);
             }
             if (!saveIfValid(r.get("token"))) return new ActivationResult(false, ErrorCodes.INVALID_TOKEN, "The server returned an invalid license.");
@@ -349,7 +373,7 @@ public final class LicenseClient {
         try {
             Map<String, Object> r = post("/api/client/v2/use", body);
             if (r.get("error") != null) {
-                forgetIfRevoked(r);
+                forgetIfRevoked(r, token);
                 return new UseResult(false, null, null, (String) r.get("code"), String.valueOf(r.get("message")), retryAfter(r));
             }
             Integer uses = r.get("uses") instanceof Number n ? n.intValue() : null;

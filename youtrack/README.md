@@ -66,7 +66,9 @@ if (!licenserail.consume(ctx, 1)) { /* not sent: no license, or a count below 1 
 returns false without a request for a count that isn't a whole number of at least 1 (`bad_request`) or when there is no
 license (`no_license`), and for a keyless trial (`bad_request`: a trial is never sent to the server; `refresh` skips it too).
 Like refresh, only a revoking code (for example `license_revoked`) or `lease_expired` removes the license; other refusals keep
-it.
+it. `license_expired` keeps it too (the server doesn't deactivate the installation): `check(ctx)` and `status(ctx)` report
+`Expired` (not valid, `lastError.code` is `license_expired`), and `check(ctx)` schedules a refresh at most hourly, so a
+renewal is picked up without entering the key again.
 
 `returnBorrow(ctx)` releases the seat of a floating license early (async, like deactivate). On a node-locked license or a
 keyless trial it sends nothing, stores `borrow_not_allowed` as `lastError` and returns false, so it never uses up a

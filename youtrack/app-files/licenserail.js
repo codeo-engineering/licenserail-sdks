@@ -28,6 +28,7 @@ const RELEASED = 'licenserailReleased';
 const USED = 'licenserailUsed';
 const LAST_SEEN_WRITE_MS = 60 * 60 * 1000;   // store "last run" at most hourly: few writes, enough for the clock check
 const VERSION_RETRY_MS = 5 * 60 * 1000;      // AppVersionNotAllowed: refresh at once, but not more often than every 5 minutes
+const EXPIRED_RETRY_MS = 60 * 60 * 1000;     // Expired: the license stays and is refreshed again at most hourly until renewed
 
 function props(ctx) {
   return ctx.globalStorage.extensionProperties;
@@ -79,7 +80,9 @@ function send(ctx, request, callback, withKey) {
  * Schedules the daily refresh when the token asks for it (needs `asyncFunctions: licenserail.asyncFunctions` in the
  * calling handler). When the app version is refused offline (AppVersionNotAllowed: the app was updated past the token's
  * maxAppVersion) it schedules a refresh at once (at most every 5 minutes), so an app updated before the license expires gets a
- * new cap without waiting a day. A keyless trial is never refreshed.
+ * new cap without waiting a day. An Expired license is refreshed too, at most hourly: after license_expired the license stays
+ * (the server keeps the installation activated), its status is Expired, and a renewal is picked up without the key. A keyless
+ * trial is never refreshed.
  */
 function check(ctx) {
   return inspect(ctx, true);
@@ -94,12 +97,19 @@ function inspect(ctx, scheduleRefresh) {
   const lastSeen = seenText ? new Date(Number(seenText)) : null;
   const now = new Date();
   // The app version is checked against the license's maxAppVersion; the token's matching and expiry flags are applied too.
-  const status = core.evaluate(payload, config.product, fp, now, lastSeen, config.appVersion);
+  let status = core.evaluate(payload, config.product, fp, now, lastSeen, config.appVersion);
+  const state = readState(ctx);
+  // The server said license_expired (kept as lastError until a fresh token clears it): not valid until a renewal.
+  const serverExpired = !!state.lastError && state.lastError.code === 'license_expired';
+  if (status === 'Valid' && serverExpired) status = 'Expired';
   if (status === 'Valid' && (!lastSeen || now.getTime() - lastSeen.getTime() > LAST_SEEN_WRITE_MS)) props(ctx)[PROPERTY.lastSeen] = String(now.getTime());
   if (payload) {
     const due = core.refreshDueAt(payload);   // null for a keyless trial: never refreshed
     const versionRefused = status === 'AppVersionNotAllowed' && due !== null && !versionRefreshedRecently(ctx, now);
-    if (scheduleRefresh && due && (due.getTime() <= now.getTime() || versionRefused) && typeof ctx.invokeAsync === 'function') {
+    const expired = status === 'Expired';
+    const expiredWaits = expired && serverExpired && happenedWithin(state.lastAttemptAt, now, EXPIRED_RETRY_MS);
+    if (scheduleRefresh && due && !expiredWaits && (due.getTime() <= now.getTime() || versionRefused || expired)
+        && typeof ctx.invokeAsync === 'function') {
       try {
         ctx.invokeAsync(REFRESH, 0, 'licenserail-refresh');
         if (versionRefused) writeState(ctx, { versionRefreshAt: now.toISOString() });
@@ -111,8 +121,13 @@ function inspect(ctx, scheduleRefresh) {
 
 /** Whether a refused version already scheduled a refresh in the last few minutes (so it isn't sent on every check). */
 function versionRefreshedRecently(ctx, now) {
-  const at = Date.parse(readState(ctx).versionRefreshAt || '');
-  return !isNaN(at) && now.getTime() - at >= 0 && now.getTime() - at < VERSION_RETRY_MS;
+  return happenedWithin(readState(ctx).versionRefreshAt, now, VERSION_RETRY_MS);
+}
+
+/** Whether the stored time (ISO text) lies within the last `ms` milliseconds. */
+function happenedWithin(isoTime, now, ms) {
+  const at = Date.parse(isoTime || '');
+  return !isNaN(at) && now.getTime() - at >= 0 && now.getTime() - at < ms;
 }
 
 /** Feature flag from the license (entitlements set in LicenseRail). */
@@ -194,7 +209,8 @@ function deactivate(ctx) {
  * `status(ctx)` then shows `uses` / `maxUses`, or `lastError` (`use_limit_reached` when they are used up). Returns false
  * without a request when the count is not a whole number of at least 1 (`bad_request`) or there is no license
  * (`no_license`), or when it is a keyless trial (`bad_request`: a trial is never sent to the server); the reason is stored as
- * `lastError`. The license is removed only on a revoking code or lease_expired (the same rule as refresh).
+ * `lastError`. The license is removed only on a revoking code or lease_expired (the same rule as refresh); license_expired
+ * keeps it, with the status Expired until a refresh brings a renewed token.
  */
 function consume(ctx, count) {
   const n = count === undefined ? 1 : count;

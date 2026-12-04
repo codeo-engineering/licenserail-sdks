@@ -8,7 +8,11 @@ namespace LicenseRail;
 final class Licensing
 {
     public const UNAVAILABLE = 'none';
-    public const REVOKING_CODES = ['license_not_found', 'license_suspended', 'license_expired', 'activation_revoked', 'wrong_machine', 'invalid_token', 'license_revoked'];
+    /**
+     * Refusals that remove the local license. license_expired isn't one: the server keeps the site activated, so the license stays,
+     * is reported Expired and is refreshed again; a renewal makes it valid without the key.
+     */
+    public const REVOKING_CODES = ['license_not_found', 'activation_revoked', 'wrong_machine', 'invalid_token', 'license_revoked'];
 
     private static function b64(string $text): ?string
     {

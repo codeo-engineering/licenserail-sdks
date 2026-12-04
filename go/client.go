@@ -130,6 +130,10 @@ type Client struct {
 	mu    sync.Mutex
 	stop  chan struct{}
 	probe *vmProbe
+	// expiredToken is the token the server last refused with license_expired: kept, but Expired until a fresh token replaces it.
+	// expiredAt is when that answer came (c.now()).
+	expiredToken string
+	expiredAt    time.Time
 	// LastServerMessage explains why a license was removed by the server.
 	LastServerMessage string
 }
@@ -232,6 +236,12 @@ func (c *Client) EvaluateLocal() CheckResult {
 	last := decodeHistory(c.read("license.seen"), c.opts.Vendor, c.opts.Product, c.fingerprint())
 	now := c.now()
 	s := EvaluateApp(p, c.opts.Product, c.fingerprint(), now, last, c.opts.AppVersion)
+	c.mu.Lock()
+	refusedAsExpired := token == c.expiredToken
+	c.mu.Unlock()
+	if s == Valid && refusedAsExpired { // the server said license_expired: valid only after a renewal
+		s = Expired
+	}
 	if (s == Valid || s == Expired || s == OfflineTooLong) && (last == nil || now.After(*last)) {
 		c.write("license.seen", encodeHistory(now, c.opts.Vendor, c.opts.Product, c.fingerprint()))
 	}
@@ -243,6 +253,9 @@ func (c *Client) Check(ctx context.Context) CheckResult {
 	r := c.EvaluateLocal()
 	if r.License != nil && r.License.Trial {
 		return r // a keyless trial is never refreshed: it is valid until it expires
+	}
+	if r.Status == Expired && c.recentlyRefusedAsExpired() {
+		return r // the server said license_expired less than expiredRetry ago: asked again after that
 	}
 	due := r.Valid() && (c.opts.RefreshOnStartup || !c.now().Before(r.License.RefreshAfter))
 	switch r.Status {
@@ -328,7 +341,7 @@ func (c *Client) Borrow(ctx context.Context, hours int) Result {
 		return Result{ErrorCode: "network", Message: ErrorMessages["network"]}
 	}
 	if !resp.ok {
-		c.forgetIfRevoked(resp)
+		c.forgetIfRevoked(resp, token)
 		return Result{ErrorCode: resp.Code, Message: ErrorMessage(resp.Code, resp.Message), RetryAfterSeconds: resp.retryAfter}
 	}
 	if !c.saveIfValid(resp.Token) {
@@ -367,7 +380,7 @@ func (c *Client) Consume(ctx context.Context, count int) UseResult {
 		return UseResult{ErrorCode: "network", Message: ErrorMessages["network"]}
 	}
 	if !resp.ok {
-		c.forgetIfRevoked(resp)
+		c.forgetIfRevoked(resp, token)
 		return UseResult{ErrorCode: resp.Code, Message: ErrorMessage(resp.Code, resp.Message), RetryAfterSeconds: resp.retryAfter}
 	}
 	r := UseResult{Success: true, Message: "The use has been recorded."}
@@ -397,10 +410,31 @@ func (c *Client) accept(resp serverResponse, success string) Result {
 	return Result{Success: true, Message: success}
 }
 
+// expiredRetry is how long Check waits after a license_expired answer before asking the server again (Refresh and Activate
+// always ask).
+const expiredRetry = time.Hour
+
+// recentlyRefusedAsExpired reports whether the stored token got license_expired less than expiredRetry ago.
+func (c *Client) recentlyRefusedAsExpired() bool {
+	token := c.read("license.lic")
+	now := c.now()
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return token != "" && token == c.expiredToken && now.Sub(c.expiredAt) < expiredRetry
+}
+
 // forgetIfRevoked deletes the local license on a revoking code or lease_expired (the one rule of Refresh, Consume and Borrow).
-func (c *Client) forgetIfRevoked(resp serverResponse) {
+// license_expired keeps it (the device stays activated on the server) but marks token Expired, so the app is told and the next
+// Check refreshes again (at most once per expiredRetry); a renewal is picked up by that refresh without entering the key.
+func (c *Client) forgetIfRevoked(resp serverResponse, token string) {
 	if RevokingCodes[resp.Code] || resp.Code == "lease_expired" {
 		c.remove("license.lic")
+		c.LastServerMessage = resp.Message
+	} else if resp.Code == "license_expired" {
+		now := c.now()
+		c.mu.Lock()
+		c.expiredToken, c.expiredAt = token, now
+		c.mu.Unlock()
 		c.LastServerMessage = resp.Message
 	}
 }
@@ -454,7 +488,7 @@ func (c *Client) Refresh(ctx context.Context, anomalies []string) error {
 	if resp.ok {
 		c.saveIfValid(resp.Token)
 	} else {
-		c.forgetIfRevoked(resp)
+		c.forgetIfRevoked(resp, token)
 	}
 	return nil
 }

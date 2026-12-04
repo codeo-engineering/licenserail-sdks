@@ -98,6 +98,8 @@ final class LicenseClient
     private ?int $retryAfter = null;
     /** The error code of the last refused refresh or heartbeat (e.g. clock_offset, app_version_not_allowed); null after a success. */
     public ?string $lastErrorCode = null;
+    /** The token the server last refused with license_expired: kept, but Expired until a fresh token replaces it. */
+    private ?string $expiredToken = null;
 
     /**
      * keyId: the environment's public signing key id (startTrial). virtualMachine: sent instead of detecting it. detectVirtualMachine:
@@ -193,6 +195,9 @@ final class LicenseClient
         $last = $this->decodeHistory($this->read('license.seen'));
         $now = new \DateTimeImmutable('now', new \DateTimeZone('UTC'));
         $status = Licensing::evaluate($p, $this->product, $this->fingerprint, $now, $last, $this->appVersion);
+        if ($status === 'Valid' && $token === $this->expiredToken) { // the server said license_expired: valid only after a renewal
+            $status = 'Expired';
+        }
         if (in_array($status, ['Valid', 'Expired', 'OfflineTooLong'], true) && ($last === null || $now > $last)) {
             $this->write('license.seen', $this->encodeHistory($now));
         }
@@ -293,16 +298,23 @@ final class LicenseClient
         if ($ok) {
             $this->saveIfValid($data['token'] ?? '');
         } else {
-            $this->forgetIfRevoked($data);
+            $this->forgetIfRevoked($data, $token);
         }
     }
 
-    /** Refresh, borrow and consume: the local license is removed only on a revoking code (or an expired floating lease). */
-    private function forgetIfRevoked(?array $data): void
+    /**
+     * Refresh, borrow and consume: the local license is removed only on a revoking code (or an expired floating lease).
+     * license_expired keeps it (the site stays activated on the server) but marks this token Expired, so the app is told; the next
+     * check() refreshes again (the stored token is expired or due), and a renewal is picked up without entering the key.
+     */
+    private function forgetIfRevoked(?array $data, string $token): void
     {
         $code = $data['code'] ?? null;
         if ($data !== null && (in_array($code, Licensing::REVOKING_CODES, true) || $code === ErrorCodes::LEASE_EXPIRED)) {
             $this->remove('license.lic');
+            $this->lastServerMessage = $data['message'] ?? null;
+        } elseif ($code === ErrorCodes::LICENSE_EXPIRED) {
+            $this->expiredToken = $token;
             $this->lastServerMessage = $data['message'] ?? null;
         }
     }
@@ -365,7 +377,7 @@ final class LicenseClient
             return new ActivationResult(false, 'Borrowing the license needs an internet connection.', ErrorCodes::NETWORK);
         }
         if (!$ok) {
-            $this->forgetIfRevoked($data);
+            $this->forgetIfRevoked($data, $token);
             return new ActivationResult(false, ErrorCodes::messageOr($data['code'] ?? null, $data['message'] ?? null), $data['code'] ?? null, $this->retryAfter);
         }
         if (!$this->saveIfValid($data['token'] ?? '')) {
@@ -413,7 +425,7 @@ final class LicenseClient
             return new UseResult(false, 'Could not connect to the license server.', null, null, ErrorCodes::NETWORK);
         }
         if (!$ok) {
-            $this->forgetIfRevoked($data);
+            $this->forgetIfRevoked($data, $token);
             return new UseResult(false, ErrorCodes::messageOr($data['code'] ?? null, $data['message'] ?? null), null, null, $data['code'] ?? null, $this->retryAfter);
         }
         $uses = isset($data['uses']) ? (int) $data['uses'] : null;

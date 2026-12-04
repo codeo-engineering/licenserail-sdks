@@ -181,6 +181,55 @@ test('client: refresh, consume and borrow remove the license on a revoking code 
   assert.equal((await r.client.refresh(true)).state.status, 'Missing')
 })
 
+test('client: license_expired keeps the license, reports Expired and a renewal is picked up by the next refresh', async () => {
+  const expired = { status: 403, body: '{"code":"license_expired","message":"The license has expired."}' }
+  const renewed = ok(base({ issuedAt: at(48).toISOString(), expiresAt: at(400 * 24).toISOString(), refreshAfter: at(72).toISOString(), offlineUntil: at(32 * 24).toISOString() }))
+  let now = t0
+  const h = harness([ok(base({ expiresAt: at(24).toISOString() })), expired, renewed], { now: () => now })
+  await h.client.activate('KEY')
+  now = at(48)   // expired offline and due for a refresh
+  const r = await h.client.refresh()
+  assert.deepEqual([r.ok, r.code, r.state.status, r.state.payload !== null], [false, 'license_expired', 'Expired', true])   // kept
+  assert.equal(h.sent[1].url, 'x/api/client/v2/refresh')
+  now = at(49)   // an hour later
+  assert.equal((await h.client.refresh()).state.status, 'Valid')   // the vendor renewed: valid again without the key
+  assert.equal(h.sent.length, 3)
+
+  // a token that hasn't expired by its own date: the server's answer counts, and every refresh asks again
+  let later = t0
+  const v = harness([ok(base({ maxUses: 5 })), expired, expired, renewed, expired], { now: () => later })
+  await v.client.activate('KEY')
+  later = at(48)
+  assert.equal((await v.client.refresh()).state.status, 'Expired')
+  assert.equal((await v.client.state()).status, 'Expired')
+  later = at(49)
+  assert.equal((await v.client.refresh()).state.status, 'Expired')   // asked again an hour later
+  later = at(50)
+  assert.equal((await v.client.refresh()).state.status, 'Valid')
+  assert.equal((await v.client.consume()).code, 'license_expired')     // consume keeps it too
+  assert.equal((await v.client.state()).status, 'Expired')
+  assert.equal(v.sent.length, 5)
+})
+
+test('client: after license_expired, refresh() asks at most hourly unless forced; activate() is never held back', async () => {
+  const expired = { status: 403, body: '{"code":"license_expired","message":"The license has expired."}' }
+  let now = t0
+  const h = harness([ok(base({ expiresAt: at(24).toISOString() })), expired, expired, expired,
+    ok(base({ issuedAt: at(49).toISOString(), refreshAfter: at(72).toISOString(), offlineUntil: at(32 * 24).toISOString() }))], { now: () => now })
+  await h.client.activate('KEY')
+  now = at(48)
+  assert.equal((await h.client.refresh()).code, 'license_expired')
+  now = new Date(at(49).getTime() - 60_000)
+  const held = await h.client.refresh()
+  assert.deepEqual([held.ok, held.state.status, h.sent.length], [true, 'Expired', 2])   // within the hour: no request
+  now = at(49)
+  assert.equal((await h.client.refresh()).code, 'license_expired')
+  assert.equal(h.sent.length, 3)                                                       // an hour later: asked again
+  assert.equal((await h.client.refresh(true)).code, 'license_expired')                // force is never held back
+  assert.equal((await h.client.activate('KEY')).state.status, 'Valid')
+  assert.equal(h.sent.length, 5)
+})
+
 test('client: returnBorrow only for a floating license', async () => {
   const h = harness([ok(base())])
   assert.equal((await h.client.returnBorrow()).ok, true)                // no license

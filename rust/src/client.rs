@@ -144,9 +144,17 @@ pub struct LicenseClient {
     dir: PathBuf,
     fp: Option<Fingerprint>,
     agent: ureq::Agent,
-    /// Why the server removed the license, if it did.
+    /// Why the server removed the license (or refused it with `license_expired`), if it did.
     pub last_server_message: Option<String>,
+    /// The token the server last refused with `license_expired`: kept, but `Expired` until a fresh token replaces it.
+    expired_token: Option<String>,
+    /// When that `license_expired` answer came (in memory only).
+    expired_at: Option<DateTime<Utc>>,
 }
+
+/// After `license_expired`, `check()` asks the server again for the same token at most this often; an explicit `refresh()` or
+/// `activate()` always asks.
+pub const EXPIRED_RETRY: Duration = Duration::from_secs(3600);
 
 fn fail(code: &str, message: &str) -> ActivationResult {
     ActivationResult { success: false, error_code: Some(code.to_string()), message: message.to_string() }
@@ -181,7 +189,7 @@ impl LicenseClient {
         });
         let agent = ureq::AgentBuilder::new().timeout(opts.timeout).build();
         // The virtual machine probe is not started here (never at app start): see warm_up_virtual_machine_detection.
-        Ok(LicenseClient { fp: opts.fingerprint.clone(), opts, key, dir, agent, last_server_message: None })
+        Ok(LicenseClient { fp: opts.fingerprint.clone(), opts, key, dir, agent, last_server_message: None, expired_token: None, expired_at: None })
     }
 
     fn fingerprint(&mut self) -> Fingerprint {
@@ -224,7 +232,10 @@ impl LicenseClient {
         let last = self.read("license.seen").and_then(|v| self.decode_history(&v, &fp));
         let now = Utc::now();
         let app = Some(self.opts.app_version.as_str()).filter(|v| !v.is_empty());
-        let status = evaluate_app(payload.as_ref(), &self.opts.product, &fp, now, last, app);
+        let mut status = evaluate_app(payload.as_ref(), &self.opts.product, &fp, now, last, app);
+        if status == Status::Valid && self.expired_token.as_deref() == Some(token.as_str()) {
+            status = Status::Expired; // the server said license_expired: valid again only after a renewal
+        }
         if matches!(status, Status::Valid | Status::Expired | Status::OfflineTooLong) && last.map_or(true, |l| now > l) {
             let h = self.encode_history(now, &fp);
             self.write("license.seen", &h);
@@ -237,6 +248,9 @@ impl LicenseClient {
         let mut r = self.evaluate_local();
         if r.license.as_ref().map_or(false, |l| l.trial == Some(true)) {
             return r; // a keyless trial is never refreshed: it is valid until it expires
+        }
+        if r.status == Status::Expired && self.expired_recently() {
+            return r; // the server said license_expired for this token less than EXPIRED_RETRY ago
         }
         let due = r.is_valid() && (self.opts.refresh_on_startup || Utc::now() >= r.license.as_ref().unwrap().refresh_after);
         if due
@@ -324,7 +338,7 @@ impl LicenseClient {
         match self.post("/api/client/v2/floating/borrow", &body) {
             Err(_) => fail("network", &error_message("network", None)),
             Ok((false, v)) => {
-                self.forget_if_revoked(&v);
+                self.forget_if_revoked(&v, &token);
                 server_fail(&v)
             }
             Ok((true, v)) => {
@@ -363,7 +377,7 @@ impl LicenseClient {
         match self.post("/api/client/v2/use", &body) {
             Err(_) => use_fail("network", &error_message("network", None)),
             Ok((false, v)) => {
-                self.forget_if_revoked(&v);
+                self.forget_if_revoked(&v, &token);
                 let code = v["code"].as_str().unwrap_or("error");
                 use_fail(code, &error_message(code, v["message"].as_str()))
             }
@@ -422,7 +436,7 @@ impl LicenseClient {
         if success {
             self.save_if_valid(v["token"].as_str().unwrap_or(""));
         } else {
-            self.forget_if_revoked(&v);
+            self.forget_if_revoked(&v, &token);
         }
         Ok(())
     }
@@ -451,11 +465,34 @@ impl LicenseClient {
     }
 
     /// The one rule refresh, heartbeat, consume and borrow share: a revoking code or `lease_expired` removes the local license.
-    fn forget_if_revoked(&mut self, v: &Value) {
+    /// `license_expired` keeps it (the device stays activated on the server) but marks this token `Expired`, so the app is told
+    /// and `check()` refreshes again (for the same token at most every `EXPIRED_RETRY`); a renewal is picked up by that refresh
+    /// without entering the key.
+    fn forget_if_revoked(&mut self, v: &Value, token: &str) {
         let code = v["code"].as_str().unwrap_or("");
         if REVOKING_CODES.contains(&code) || code == "lease_expired" {
             self.remove("license.lic");
             self.last_server_message = v["message"].as_str().map(str::to_string);
+        } else if code == "license_expired" {
+            self.expired_token = Some(token.to_string());
+            self.expired_at = Some(Utc::now());
+            self.last_server_message = Some(error_message(code, v["message"].as_str()));
+        }
+    }
+
+    /// The stored token is the one the server refused with `license_expired` less than `EXPIRED_RETRY` ago.
+    fn expired_recently(&self) -> bool {
+        match (&self.expired_token, self.expired_at, self.read("license.lic")) {
+            (Some(t), Some(at), Some(token)) => *t == token && (Utc::now() - at).num_seconds() < EXPIRED_RETRY.as_secs() as i64,
+            _ => false,
+        }
+    }
+
+    /// Tests only: moves the time of the last `license_expired` answer back by `by`.
+    #[doc(hidden)]
+    pub fn backdate_expired_refusal(&mut self, by: chrono::Duration) {
+        if let Some(at) = self.expired_at.as_mut() {
+            *at = *at - by;
         }
     }
 

@@ -48,8 +48,10 @@ $canExport = $client->license()?->hasFeature('export');
   `retryAfterSeconds` holds the server's Retry-After.
 - `'transport' => fn(string $url, string $json, int $timeout): ?array` replaces the HTTP call (`[status, body]` or
   `[status, body, headers]`, null = offline).
-- On `license_not_found`, `license_suspended`, `license_revoked`, `license_expired`, `activation_revoked`, `wrong_machine` and
-  `invalid_token` the local license is removed; other errors (network, `402`) keep it.
+- On `license_not_found`, `license_revoked`, `activation_revoked`, `wrong_machine` and `invalid_token` the
+  local license is removed; other errors (network, `402`) keep it.
+- `license_expired` keeps the local license: the server doesn't deactivate the site, it only refuses the refresh. The status
+  is `'Expired'` (not valid), and every `check()` refreshes again, so a renewal is picked up without the key.
 - Get the public key with `licenserail public-key --pem` or `licenserail init php`.
 
 Developed in [licenserail-sdks](https://github.com/codeo-engineering/licenserail-sdks) (`php/`); this code is copied from there on every release, send changes there. Tests: `composer test`

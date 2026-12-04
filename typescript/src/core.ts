@@ -74,9 +74,12 @@ export const CLOCK_TOLERANCE_MS = 10 * 60 * 1000
 /** The device clock may lag the server; a token "from the future" by less than this is accepted. */
 export const ISSUED_AT_TOLERANCE_MS = 24 * 60 * 60 * 1000
 
-/** Error codes on which the local license is deleted; on any other error (network, 402…) it is kept. */
+/**
+ * Error codes on which the local license is deleted; on any other error (network, 402…) it is kept. license_expired isn't one:
+ * the server keeps the device activated, so the license stays, is reported Expired and is refreshed again until it is renewed.
+ */
 export const REVOKING_CODES = new Set([
-  'license_not_found', 'license_suspended', 'license_expired', 'activation_revoked', 'wrong_machine', 'invalid_token', 'license_revoked',
+  'license_not_found', 'activation_revoked', 'wrong_machine', 'invalid_token', 'license_revoked',
 ])
 
 /** The `code` values the client API returns (`ActivationResult.errorCode`, `UseResult.errorCode`). */

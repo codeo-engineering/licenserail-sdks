@@ -18,7 +18,7 @@ mod client;
 mod fingerprint;
 pub mod virtualization;
 
-pub use client::{error_message, ActivationResult, CheckResult, LicenseClient, Options, UseResult, ERROR_MESSAGES};
+pub use client::{error_message, ActivationResult, CheckResult, LicenseClient, Options, UseResult, ERROR_MESSAGES, EXPIRED_RETRY};
 pub use fingerprint::collect_fingerprint;
 pub use virtualization::detect_virtual_machine;
 
@@ -36,9 +36,10 @@ use sha2::{Digest, Sha256};
 
 pub const UNAVAILABLE: &str = "none";
 
-/// Server error codes on which the local license is deleted; any other error keeps it.
+/// Server error codes on which the local license is deleted; any other error keeps it. `license_expired` isn't one: the server
+/// keeps the device activated, so the license stays, is reported `Expired` and is refreshed again (a renewal needs no key).
 pub const REVOKING_CODES: &[&str] = &[
-    "license_not_found", "license_suspended", "license_expired", "activation_revoked", "wrong_machine", "invalid_token", "license_revoked",
+    "license_not_found", "activation_revoked", "wrong_machine", "invalid_token", "license_revoked",
 ];
 
 /// Platforms whose apps run inside a host (an installation, not a computer); they always match exactly.

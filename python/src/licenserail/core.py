@@ -23,10 +23,10 @@ ISSUED_AT_TOLERANCE = timedelta(days=1)
 #: Platforms whose apps run inside a host (an installation, not a computer): matched exactly.
 HOST_PLATFORMS = frozenset({"youtrack"})
 
-#: Error codes on which the local license is deleted; others (network, 402...) keep it.
+#: Error codes on which the local license is deleted; others (network, 402...) keep it. license_expired isn't one: the server
+#: keeps the device activated, so the license stays, is reported Expired and is refreshed again; a renewal makes it valid.
 REVOKING_CODES = frozenset({
-    "license_not_found", "license_suspended", "license_expired", "activation_revoked", "wrong_machine", "invalid_token",
-    "license_revoked",
+    "license_not_found", "activation_revoked", "wrong_machine", "invalid_token", "license_revoked",
 })
 
 STATUSES = ("Valid", "Missing", "InvalidSignature", "WrongProduct", "WrongMachine", "Expired", "OfflineTooLong",

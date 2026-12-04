@@ -433,6 +433,7 @@ CheckResult Client::evaluate_local() {
     auto last = decode_history(read("license.seen"));
     int64_t now = now_ms();
     Status s = evaluate(license_, options_.product, *fp_, now, last, options_.app_version);
+    if (s == Status::Valid && token == expired_token_) s = Status::Expired;  // the server said license_expired: valid only after a renewal
     if ((s == Status::Valid || s == Status::Expired || s == Status::OfflineTooLong) && (!last || now > *last)) write("license.seen", encode_history(now));
     return {s, license_};
 }
@@ -440,6 +441,10 @@ CheckResult Client::evaluate_local() {
 CheckResult Client::check() {
     last_error_code_.clear();
     CheckResult r = evaluate_local();
+    // The server said license_expired for this very token less than kExpiredRetryMs ago: don't ask again yet.
+    if (r.status == Status::Expired && !expired_token_.empty() && read("license.lic") == expired_token_ &&
+        now_ms() - expired_at_ms_ < kExpiredRetryMs)
+        return r;
     bool due = r.valid() && (options_.refresh_on_startup || now_ms() >= r.license->refresh_after_ms);
     if (r.license && r.license->is_trial()) {
         // A trial is never refreshed: its token is valid until it ends. Only the run history needs the server: ask for the trial again.
@@ -523,13 +528,17 @@ bool Client::refresh(const std::vector<std::string>& anomalies) {
     json j = json::parse(r.body, nullptr, false);
     last_error_code_ = is_ok(r.status) ? "" : text(j, "code", "error");
     if (is_ok(r.status)) return save_if_valid(text(j, "token"));
-    forget_if_revoked(text(j, "code"), text(j, "message"));
+    forget_if_revoked(text(j, "code"), text(j, "message"), token);
     return false;
 }
 
-void Client::forget_if_revoked(const std::string& code, const std::string& message) {
+void Client::forget_if_revoked(const std::string& code, const std::string& message, const std::string& token) {
     last_server_message_ = message;
     if (is_revoking_code(code) || code == "lease_expired") remove("license.lic");
+    else if (code == "license_expired") {  // the device stays activated: kept, Expired, refreshed again
+        expired_token_ = token;
+        expired_at_ms_ = now_ms();
+    }
 }
 
 ActivationResult Client::start_trial(const std::string& key_id) {
@@ -563,7 +572,7 @@ ActivationResult Client::borrow(int hours) {
     json j = json::parse(r.body, nullptr, false);
     if (!is_ok(r.status)) {
         std::string code = text(j, "code", "error");
-        forget_if_revoked(code, text(j, "message"));
+        forget_if_revoked(code, text(j, "message"), token);
         return {false, code, refusal_message(j, code)};
     }
     if (!save_if_valid(text(j, "token"))) return {false, "invalid_token", "The server returned an invalid license."};
@@ -590,7 +599,7 @@ UseResult Client::consume(int count) {
     json j = json::parse(r.body, nullptr, false);
     if (!is_ok(r.status)) {
         std::string code = text(j, "code", "error");
-        forget_if_revoked(code, text(j, "message"));
+        forget_if_revoked(code, text(j, "message"), token);
         return {false, 0, 0, code, refusal_message(j, code)};
     }
     int uses = j.is_object() && j.contains("uses") && j["uses"].is_number_integer() ? j["uses"].get<int>() : 0;

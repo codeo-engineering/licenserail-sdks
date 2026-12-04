@@ -89,6 +89,9 @@ const fetchTransport = (timeoutMs: number): Transport => async (r) => {
   }
 }
 
+/** After license_expired, refresh() asks the server again at most this often (until a fresh token arrives), unless forced. */
+const EXPIRED_RETRY_MS = 60 * 60 * 1000
+
 /** The one rule (refresh, consume, borrow) for removing the local license: a revoking code or lease_expired. */
 const removesLicense = (code: string, revoking: boolean) => revoking || code === 'lease_expired'
 
@@ -97,6 +100,16 @@ export function createLicenseClient(o: ClientOptions) {
   const now = () => (o.now ? o.now() : new Date())
   const key = (k: string) => (o.prefix ?? 'licenserail:') + k
   const target = { apiUrl: o.apiUrl, product: o.product, fingerprint: o.fingerprint }
+  /** The token the server last refused with license_expired, and when: kept, but Expired until a fresh token replaces it. */
+  let expired: { token: string; at: number } | null = null
+
+  /**
+   * license_expired keeps the license (the device stays activated on the server) but marks the token that was sent Expired, so
+   * the app is told and the next refresh asks again; a renewal is picked up by that refresh without entering the key.
+   */
+  const keepIfExpired = (r: ErrorResponse, sent?: string) => {
+    if (sent && r.code === 'license_expired') expired = { token: sent, at: now().getTime() }
+  }
 
   async function load(): Promise<{ token: string | null; lastSeen: Date | null }> {
     const token = await o.storage.get(key('token'))
@@ -108,7 +121,8 @@ export function createLicenseClient(o: ClientOptions) {
     const { token, lastSeen } = await load()
     if (!token) return { status: 'Missing', payload: null, summary: null }
     const payload = await verifyTokenAsync(token, o.publicKeyPem)
-    const status = evaluate(payload, o.product, o.fingerprint, now(), lastSeen, o.appVersion)
+    let status = evaluate(payload, o.product, o.fingerprint, now(), lastSeen, o.appVersion)
+    if (status === 'Valid' && token === expired?.token) status = 'Expired'   // the server said license_expired: valid after a renewal
     if (status === 'Valid') await o.storage.set(key('lastSeen'), String(now().getTime()))
     return { status, payload, summary: payload ? summarize(payload, o.hostUsers?.()) : null }
   }
@@ -123,7 +137,7 @@ export function createLicenseClient(o: ClientOptions) {
   const failure = (r: ErrorResponse) =>
     ({ ok: false as const, code: r.code, message: r.message, ...(r.retryAfterSeconds !== undefined ? { retryAfterSeconds: r.retryAfterSeconds } : {}) })
 
-  async function accept(response: TransportResponse): Promise<ActionResult> {
+  async function accept(response: TransportResponse, sent?: string): Promise<ActionResult> {
     const r = readResponse(response.status, response.body, response.retryAfter)
     if (r.ok && r.token) {
       const payload = await verifyTokenAsync(r.token, o.publicKeyPem)
@@ -134,6 +148,7 @@ export function createLicenseClient(o: ClientOptions) {
     }
     if (!r.ok) {
       if (removesLicense(r.code, r.revokesLocalLicense)) await o.storage.remove(key('token'))
+      keepIfExpired(r, sent)
       return { ...failure(r), state: await state() }
     }
     return { ok: true, state: await state() }
@@ -176,18 +191,22 @@ export function createLicenseClient(o: ClientOptions) {
     /** Refreshes when the token asks for it (or always with force); keeps the token on network errors. A keyless trial is never
      * sent to the server, even with force: it is returned as it is. When the offline check refuses the app version
      * (AppVersionNotAllowed: the app was updated past the token's maxAppVersion), it refreshes at once, so an app updated before
-     * the license expires gets a new cap without waiting for refreshAfter. */
+     * the license expires gets a new cap without waiting for refreshAfter. An Expired license is refreshed at once too: after
+     * license_expired the license stays and refresh asks again, at most once per EXPIRED_RETRY_MS (an hour) unless forced, so a
+     * renewal is picked up without entering the key. activate() is never held back. */
     async refresh(force = false): Promise<ActionResult> {
       const { token } = await load()
       const current = await state()
       if (!token || !current.payload) return { ok: false, code: 'no_license', message: 'No license to refresh.', state: current }
       if (current.payload.trial === true) return { ok: true, state: current }
       const due = refreshDueAt(current.payload)
-      const versionRefused = current.status === 'AppVersionNotAllowed'
-      if (!force && !versionRefused && (!due || due.getTime() > now().getTime())) return { ok: true, state: current }
+      const serverOnly = current.status === 'AppVersionNotAllowed' || current.status === 'Expired'
+      const expiredWaits = current.status === 'Expired' && expired?.token === token && now().getTime() - expired.at < EXPIRED_RETRY_MS
+      if (!force && expiredWaits) return { ok: true, state: current }
+      if (!force && !serverOnly && (!due || due.getTime() > now().getTime())) return { ok: true, state: current }
       return accept(await send(refreshRequest({
         ...target, token, appVersion: o.appVersion, hostUsers: o.hostUsers?.(), floating: current.payload.floating === true, clientTime: now(),
-      })))
+      })), token)
     },
 
     /**
@@ -205,7 +224,7 @@ export function createLicenseClient(o: ClientOptions) {
       if (current.payload?.trial === true) return { ok: false, code: 'bad_request', message: "A trial can't be borrowed.", state: current }
       if (current.payload?.floating !== true)
         return { ok: false, code: 'borrow_not_allowed', message: 'Only a checked-out floating license can be borrowed.', state: current }
-      return accept(await send(borrowRequest({ ...target, token, hours, appVersion: o.appVersion, clientTime: now() })))
+      return accept(await send(borrowRequest({ ...target, token, hours, appVersion: o.appVersion, clientTime: now() })), token)
     },
 
     /**
@@ -238,6 +257,7 @@ export function createLicenseClient(o: ClientOptions) {
       const r = readUseResponse(res.status, res.body, res.retryAfter)
       if (r.ok) return r
       if (removesLicense(r.code, r.revokesLocalLicense)) await o.storage.remove(key('token'))
+      keepIfExpired(r, token)
       return failure(r)
     },
 

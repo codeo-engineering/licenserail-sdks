@@ -16,7 +16,7 @@ from cryptography.hazmat.primitives.asymmetric import ec  # noqa: E402
 from cryptography.hazmat.primitives.asymmetric.utils import decode_dss_signature  # noqa: E402
 
 from licenserail import License, LicenseClient  # noqa: E402
-from licenserail.client import ERROR_MESSAGES, _parse_retry_after, error_message  # noqa: E402
+from licenserail.client import ERROR_MESSAGES, EXPIRED_RETRY, _parse_retry_after, error_message  # noqa: E402
 from licenserail.core import Fingerprint, compare_versions, evaluate, is_version  # noqa: E402
 from licenserail import virtualization  # noqa: E402
 from licenserail.virtualization import (  # noqa: E402
@@ -367,6 +367,53 @@ class Requests(unittest.TestCase):
             self.server.responses[path] = (410, {"code": "lease_expired", "message": "Expired lease."})
             self.assertEqual(call(c).error_code, "lease_expired", path)
             self.assertIsNone(c.license, path)
+
+    EXPIRED = (403, {"code": "license_expired", "message": "The license has expired."})
+
+    def test_license_expired_keeps_the_license_and_a_renewal_is_picked_up(self):
+        self.server.responses["/api/client/v2/activate"] = (200, {"token": sign(payload(expiresAt="2026-12-02T12:00:00Z"))})
+        c = self.client()
+        c.activate("K-1")
+        self.clock[0] = NOW + timedelta(days=10)  # expired offline and due for a refresh
+        self.server.responses["/api/client/v2/refresh"] = self.EXPIRED
+        result = c.check()
+        self.assertEqual(self.server.requests[-1][0], "/api/client/v2/refresh")
+        self.assertEqual(result.status, "Expired")
+        self.assertFalse(result.valid)
+        self.assertIsNotNone(c.license)  # kept: the device is still activated on the server
+        self.assertEqual(c.last_server_message, "The license has expired.")
+        # the vendor renews: the next check (after the hour) refreshes again and is valid, without the key
+        self.clock[0] += EXPIRED_RETRY
+        self.server.responses["/api/client/v2/refresh"] = (200, {"token": sign(payload(
+            issuedAt="2026-12-11T14:00:00Z", expiresAt="2027-12-11T12:00:00Z", refreshAfter="2026-12-12T12:00:00Z",
+            offlineUntil="2027-01-10T12:00:00Z"))})
+        self.assertTrue(c.check().valid)
+        self.assertEqual(len(self.server.requests), 3)
+
+    def test_license_expired_on_a_locally_valid_token_is_reported_and_retried(self):
+        self.server.responses["/api/client/v2/activate"] = (200, {"token": sign(payload())})
+        c = self.client()
+        c.activate("K-1")
+        self.clock[0] = NOW + timedelta(days=10)  # refreshAfter has passed; the token itself hasn't expired
+        self.server.responses["/api/client/v2/refresh"] = self.EXPIRED
+        self.assertEqual(c.check().status, "Expired")
+        self.assertEqual(c.evaluate_local().status, "Expired")
+        self.assertEqual(c.check().status, "Expired")  # within the hour: not asked again
+        self.assertEqual(len(self.server.requests), 2)
+        self.clock[0] += EXPIRED_RETRY + timedelta(minutes=1)
+        self.assertEqual(c.check().status, "Expired")  # after the hour: asked again
+        self.assertEqual(len(self.server.requests), 3)
+        c.refresh()  # an explicit refresh is never throttled
+        self.assertEqual(len(self.server.requests), 4)
+        self.clock[0] += EXPIRED_RETRY
+        self.server.responses["/api/client/v2/refresh"] = (200, {"token": sign(payload(
+            issuedAt="2026-12-11T14:00:00Z", refreshAfter="2026-12-12T12:00:00Z", offlineUntil="2027-01-10T12:00:00Z"))})
+        self.assertTrue(c.check().valid)
+        # consume keeps it on license_expired too
+        self.server.responses["/api/client/v2/use"] = self.EXPIRED
+        self.assertEqual(c.consume().error_code, "license_expired")
+        self.assertIsNotNone(c.license)
+        self.assertEqual(c.evaluate_local().status, "Expired")
 
     def test_return_borrow_refuses_node_locked_and_trial(self):
         self.server.responses["/api/client/v2/activate"] = (200, {"token": sign(payload())})

@@ -13,7 +13,7 @@ import urllib.error
 import urllib.request
 import warnings
 from dataclasses import dataclass, field
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Callable, Optional
 
@@ -22,6 +22,9 @@ from .core import (
     verify_token,
 )
 from .virtualization import CREATE_NO_WINDOW, detect_virtual_machine, start_detection
+
+#: How long check() waits after a license_expired answer before asking the server again (refresh() and activate() always ask).
+EXPIRED_RETRY = timedelta(hours=1)
 
 MESSAGES = {
     "Valid": "The license is valid.",
@@ -262,6 +265,10 @@ class LicenseClient:
         self._vm_override = virtual_machine
         self._detect_vm = detect_virtual_machine
         self.last_server_message: Optional[str] = None
+        #: The token the server last refused with license_expired: kept, but Expired until a fresh token replaces it; and when
+        #: that answer came (self._now()).
+        self._expired_token: Optional[str] = None
+        self._expired_at: Optional[datetime] = None
         self._heartbeat: Optional[threading.Timer] = None
         self._warned_test = False
 
@@ -306,6 +313,8 @@ class LicenseClient:
         last_seen = decode_run_history(self._read("license.seen"), self.vendor, self.product, self.fingerprint)
         now = self._now()
         status = evaluate(payload, self.product, self.fingerprint, now, last_seen, self.app_version)
+        if status == "Valid" and token == self._expired_token:  # the server said license_expired: valid only after a renewal
+            status = "Expired"
         if status in ("Valid", "Expired", "OfflineTooLong") and (last_seen is None or now > last_seen):
             self._write("license.seen", encode_run_history(now, self.vendor, self.product, self.fingerprint))
         if payload and payload.get("test") and not self._warned_test:
@@ -318,6 +327,8 @@ class LicenseClient:
         result = self.evaluate_local()
         if result.license and result.license.payload.get("trial") is True:
             return result  # a keyless trial is never refreshed: it is valid until it expires
+        if result.status == "Expired" and self._recently_refused_as_expired():
+            return result  # the server said license_expired less than EXPIRED_RETRY ago: asked again after that
         due = result.valid and (self.refresh_on_startup or self._now() >= parse_time(result.license.payload["refreshAfter"]))
         if due or result.status in ("Expired", "Suspended", "OfflineTooLong", "ClockTampered", "Unverified", "AppVersionNotAllowed"):
             anomalies = ["clock_rollback"] if result.status == "ClockTampered" else ["history_missing"] if result.status == "Unverified" else None
@@ -384,7 +395,7 @@ class LicenseClient:
         except OSError:
             return ActivationResult(False, ERROR_MESSAGES["network"], "network")
         if not ok:
-            self._forget_if_revoked(data)
+            self._forget_if_revoked(data, token)
             return ActivationResult(False, error_message(data.get("code"), data.get("message")), data.get("code"), _retry_after(data))
         if not self._save_if_valid(data.get("token", "")):
             return ActivationResult(False, "The server returned an invalid license.", "invalid_token")
@@ -415,7 +426,7 @@ class LicenseClient:
         except OSError:
             return UseResult(False, ERROR_MESSAGES["network"], "network")
         if not ok:
-            self._forget_if_revoked(data)
+            self._forget_if_revoked(data, token)
             return UseResult(False, error_message(data.get("code"), data.get("message")), data.get("code"), retry_after_seconds=_retry_after(data))
         return UseResult(True, "The use has been recorded.", None, data.get("uses"), data.get("maxUses"))
 
@@ -458,7 +469,7 @@ class LicenseClient:
         if ok:
             self._save_if_valid(data.get("token", ""))
         else:
-            self._forget_if_revoked(data)
+            self._forget_if_revoked(data, token)
 
     # ---------------------------------------------------------------- internals
 
@@ -472,11 +483,23 @@ class LicenseClient:
             body["virtualMachine"] = vm
         body["clientTime"] = self._client_time()
 
-    def _forget_if_revoked(self, data: dict) -> None:
-        """The one rule refresh(), consume() and borrow() share: a revoking code or lease_expired removes the local license."""
+    def _recently_refused_as_expired(self) -> bool:
+        """Whether the stored token got license_expired less than EXPIRED_RETRY ago (check() then doesn't ask again)."""
+        token = self._read("license.lic")
+        return (bool(token) and token == self._expired_token and self._expired_at is not None
+                and self._now() - self._expired_at < EXPIRED_RETRY)
+
+    def _forget_if_revoked(self, data: dict, token: str) -> None:
+        """The one rule refresh(), consume() and borrow() share: a revoking code or lease_expired removes the local license.
+        license_expired keeps it (the device stays activated on the server) but marks this token Expired, so the app is told and
+        the next check() refreshes again (at most once per EXPIRED_RETRY); a renewal is picked up by that refresh without
+        entering the key."""
         if data.get("code") in REVOKING_CODES or data.get("code") == "lease_expired":
             self._stop_heartbeat()
             self._delete("license.lic")
+            self.last_server_message = data.get("message")
+        elif data.get("code") == "license_expired":
+            self._expired_token, self._expired_at = token, self._now()
             self.last_server_message = data.get("message")
 
     def _accept(self, ok: bool, data: dict, success: str) -> ActivationResult:

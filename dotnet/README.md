@@ -69,8 +69,12 @@ bool canExport = client.Current.License?.HasFeature("export") == true;
   and the server's `Message` come back as is. When a refusal has no message, `Message` is the code's English fallback text
   (`ErrorCodes.Messages`, `ErrorCodes.Message(code)`; the same text in every LicenseRail SDK, `test-vectors/error-messages.json`).
   On a 429 (`rate_limited`) `RetryAfterSeconds` holds the server's Retry-After.
-- On `license_not_found`, `license_suspended`, `license_revoked`, `license_expired`, `activation_revoked`, `wrong_machine` and
-  `invalid_token` the local license is removed; other errors (network, `402`) keep it.
+- On `license_not_found`, `license_revoked`, `activation_revoked`, `wrong_machine` and `invalid_token` the
+  local license is removed; other errors (network, `402`) keep it.
+- `license_expired` keeps the local license: the server doesn't deactivate the device, it only refuses the refresh. The state
+  is `LicenseStatus.Expired` (not valid), and `CheckAsync()` refreshes again, at most once an hour
+  (`LicenseClient.ExpiredRetryInterval`) until a fresh token arrives, so a renewal is picked up without the key.
+  `RefreshAsync()` and `ActivateAsync()` are never held back.
 - Get the public key with `licenserail public-key --pem` or `licenserail init dotnet`.
 
 ## Changes

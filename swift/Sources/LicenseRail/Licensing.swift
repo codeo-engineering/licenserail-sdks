@@ -107,7 +107,9 @@ public enum LicenseStatus: String {
 
 public enum Licensing {
     public static let unavailable = "none"
-    public static let revokingCodes: Set<String> = ["license_not_found", "license_suspended", "license_expired", "activation_revoked", "wrong_machine",
+    /// Refusals that remove the local license. license_expired isn't one: the server keeps the device activated, so the license stays,
+    /// is reported `.expired` and is refreshed again; a renewal makes it valid without the key.
+    public static let revokingCodes: Set<String> = ["license_not_found", "activation_revoked", "wrong_machine",
                                                     "invalid_token", "license_revoked"]
 
     /// Fallback English texts for error codes: every server code, then the codes the client returns itself ("network",

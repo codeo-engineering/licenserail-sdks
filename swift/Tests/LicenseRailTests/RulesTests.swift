@@ -294,7 +294,7 @@ final class RulesTests: XCTestCase {
         server.replies.append((403, ["code": "license_suspended", "message": "Suspended."]))
         let suspendedBorrow = await c.borrow(hours: 2)
         XCTAssertEqual(suspendedBorrow.errorCode, "license_suspended")
-        XCTAssertNil(c.license, "borrow: a revoking code removes the license")
+        XCTAssertNotNil(c.license, "borrow: a suspension keeps the license (it is temporary)")
 
         let dir2 = dir.appendingPathComponent("off")
         let off = try client(server, dir: dir2, virtualMachine: nil, detect: false)
@@ -401,6 +401,67 @@ final class RulesTests: XCTestCase {
         XCTAssertEqual(server.calls.count, n + 1)
         XCTAssertEqual(server.lastPath, "/api/client/v2/refresh")
         XCTAssertEqual(r.status, .valid)
+    }
+
+    /// license_expired keeps the license (the server doesn't deactivate the device): `.expired`, refreshed again by check() at most
+    /// hourly (refresh() always), and a renewal is picked up without the key.
+    func testLicenseExpiredKeepsTheLicenseAndARenewalIsPickedUp() async throws {
+        let server = Server()
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("licenserail-rules-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let c = try client(server, dir: dir, virtualMachine: nil, detect: false)
+        let past = iso(Date() - 3600)
+        let expired: (Int, [String: Any]) = (403, ["code": "license_expired", "message": "The license has expired."])
+        server.replies.append((200, ["token": try sign(["expiresAt": past, "refreshAfter": past])]))
+        _ = await c.activate(licenseKey: "LR-TEST")
+        XCTAssertEqual(c.evaluateLocal().status, .expired)
+        server.replies.append(expired)
+        var n = server.calls.count
+        var r = await c.check()
+        XCTAssertEqual(server.calls.count, n + 1, "an expired token is still refreshed")
+        XCTAssertEqual(server.lastPath, "/api/client/v2/refresh")
+        XCTAssertEqual(r.status, .expired)
+        XCTAssertNotNil(r.license)
+        XCTAssertNotNil(c.license, "license_expired keeps the license")
+        XCTAssertEqual(c.lastErrorCode, "license_expired")
+        XCTAssertEqual(c.lastServerMessage, "The license has expired.")
+        n = server.calls.count
+        r = await c.check()
+        XCTAssertEqual(r.status, .expired)
+        XCTAssertEqual(server.calls.count, n, "a second check() within the hour sends nothing")
+        server.replies.append(expired)
+        try await c.refresh()
+        XCTAssertEqual(server.calls.count, n + 1, "an explicit refresh() is never held back")
+        c.clock = { Date() + 61 * 60 }
+        server.replies.append((200, ["token": try sign([:])]))
+        r = await c.check()
+        XCTAssertTrue(r.isValid, "after the hour check() asks again and picks up the renewal")
+        XCTAssertEqual(server.calls.count, n + 2)
+
+        // A token still valid offline: the server's license_expired is reported until a fresh token arrives.
+        server.replies.append((200, ["token": try sign(["refreshAfter": past])]))
+        try await c.refresh()
+        server.replies.append(expired)
+        r = await c.check()
+        XCTAssertEqual(r.status, .expired)
+        XCTAssertEqual(c.evaluateLocal().status, .expired)
+        n = server.calls.count
+        r = await c.check()
+        XCTAssertEqual(r.status, .expired)
+        XCTAssertEqual(server.calls.count, n, "no request within the hour")
+        c.clock = { Date() + 122 * 60 }
+        server.replies.append(expired)
+        r = await c.check()
+        XCTAssertEqual(r.status, .expired)
+        XCTAssertEqual(server.calls.count, n + 1, "check() asks again after the hour")
+        server.replies.append(expired)
+        let used = await c.consume()
+        XCTAssertEqual(used.errorCode, "license_expired")
+        XCTAssertNotNil(c.license, "consume: license_expired keeps the license")
+        c.clock = { Date() + 183 * 60 }
+        server.replies.append((200, ["token": try sign([:])]))
+        r = await c.check()
+        XCTAssertTrue(r.isValid)
     }
 
     /// The portable SHA-256/HMAC (platforms without CryptoKit or swift-crypto) agrees with the crypto library.

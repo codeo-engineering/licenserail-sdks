@@ -594,6 +594,79 @@ public class RuleTests
         Assert.Equal("This computer's date or time is wrong.", h.Client.LastServerMessage);
     }
 
+    private const string LicenseExpiredReply = "{\"code\":\"license_expired\",\"message\":\"The license has expired.\"}";
+
+    [Fact]
+    public async Task LicenseExpiredKeepsTheLicenseAndARenewalIsPickedUp()
+    {
+        using var h = new Harness();
+        h.Reply(Payload(p => p with { ExpiresAt = T0.AddDays(1) }));
+        await h.Client.ActivateAsync("KEY");
+        h.Clock.Now = T0.AddDays(2); // expired offline and due for a refresh
+        h.Reply(HttpStatusCode.Forbidden, LicenseExpiredReply);
+        LicenseState state = await h.Client.CheckAsync();
+        Assert.Equal("/api/client/v2/refresh", h.Server.Requests[^1].Path);
+        Assert.Equal(LicenseStatus.Expired, state.Status);
+        Assert.NotNull(state.License); // kept: the device is still activated on the server
+        Assert.Equal("The license has expired.", h.Client.LastServerMessage);
+
+        // the vendor renews: the next check (an hour later) refreshes again and is valid, without the key
+        h.Clock.Now = T0.AddDays(2).AddHours(1);
+        h.Reply(Payload(p => p with { IssuedAt = T0.AddDays(2), ExpiresAt = T0.AddDays(400), RefreshAfter = T0.AddDays(3), OfflineUntil = T0.AddDays(32) }));
+        state = await h.Client.CheckAsync();
+        Assert.True(state.IsValid);
+        Assert.Equal(3, h.Server.Requests.Count);
+    }
+
+    [Fact]
+    public async Task LicenseExpiredOnALocallyValidTokenIsReportedAndRetried()
+    {
+        using var h = new Harness();
+        h.Reply(Payload());
+        await h.Client.ActivateAsync("KEY");
+        h.Clock.Now = T0.AddDays(2); // refreshAfter has passed; the token itself hasn't expired
+        h.Reply(HttpStatusCode.Forbidden, LicenseExpiredReply);
+        Assert.Equal(LicenseStatus.Expired, (await h.Client.CheckAsync()).Status);
+        Assert.Equal(LicenseStatus.Expired, h.Client.EvaluateLocal().Status);
+        h.Clock.Now = T0.AddDays(2).AddHours(1);
+        h.Reply(HttpStatusCode.Forbidden, LicenseExpiredReply);
+        Assert.Equal(LicenseStatus.Expired, (await h.Client.CheckAsync()).Status); // asked again an hour later
+        Assert.Equal(3, h.Server.Requests.Count);
+        h.Clock.Now = T0.AddDays(2).AddHours(2);
+        h.Reply(Payload(p => p with { IssuedAt = T0.AddDays(2), RefreshAfter = T0.AddDays(3), OfflineUntil = T0.AddDays(32) }));
+        Assert.True((await h.Client.CheckAsync()).IsValid);
+
+        // consume and borrow keep it on license_expired too
+        h.Reply(HttpStatusCode.Forbidden, LicenseExpiredReply);
+        Assert.Equal(ErrorCodes.LicenseExpired, (await h.Client.ConsumeAsync()).ErrorCode);
+        Assert.Equal(LicenseStatus.Expired, h.Client.EvaluateLocal().Status);
+    }
+
+    [Fact]
+    public async Task AfterLicenseExpiredCheckAsksTheServerAtMostHourly()
+    {
+        using var h = new Harness();
+        h.Reply(Payload(p => p with { ExpiresAt = T0.AddDays(1) }));
+        await h.Client.ActivateAsync("KEY");
+        h.Clock.Now = T0.AddDays(2);
+        h.Reply(HttpStatusCode.Forbidden, LicenseExpiredReply);
+        Assert.Equal(LicenseStatus.Expired, (await h.Client.CheckAsync()).Status);
+        Assert.Equal(2, h.Server.Requests.Count);
+        h.Clock.Now = T0.AddDays(2).AddMinutes(59);
+        Assert.Equal(LicenseStatus.Expired, (await h.Client.CheckAsync()).Status);
+        Assert.Equal(2, h.Server.Requests.Count); // within the hour: no request
+        h.Clock.Now = T0.AddDays(2).AddHours(1);
+        h.Reply(HttpStatusCode.Forbidden, LicenseExpiredReply);
+        Assert.Equal(LicenseStatus.Expired, (await h.Client.CheckAsync()).Status);
+        Assert.Equal(3, h.Server.Requests.Count); // an hour later: asked again
+        h.Reply(HttpStatusCode.Forbidden, LicenseExpiredReply);
+        await h.Client.RefreshAsync(); // an explicit refresh is never held back
+        Assert.Equal(4, h.Server.Requests.Count);
+        h.Reply(Payload(p => p with { IssuedAt = h.Clock.Now, ExpiresAt = T0.AddDays(400), RefreshAfter = T0.AddDays(5), OfflineUntil = T0.AddDays(32) }));
+        Assert.True((await h.Client.ActivateAsync("KEY")).Success); // activation is never held back and ends the wait
+        Assert.True((await h.Client.CheckAsync()).IsValid);
+    }
+
     // ------------------------------------------------------------------ error codes
 
     [Fact]

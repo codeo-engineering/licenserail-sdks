@@ -45,8 +45,11 @@ let canExport = client.license?.hasFeature("export") == true
 - Server refusals come back as `errorCode` (`device_banned`, `license_locked`, `clock_offset`, `app_version_not_allowed`,
   `location_not_allowed`, `seat_cooling_down`, `deactivation_limit_reached`, `virtual_machine_not_allowed`, `ip_blocked`...); they keep
   the local license. `lastErrorCode` holds the last refused refresh. `transport:` replaces URLSession.
-- On `license_not_found`, `license_suspended`, `license_revoked`, `license_expired`, `activation_revoked`, `wrong_machine` and
-  `invalid_token` the local license is removed; other errors (network, `402`) keep it.
+- On `license_not_found`, `license_revoked`, `activation_revoked`, `wrong_machine` and `invalid_token` the
+  local license is removed; other errors (network, `402`) keep it.
+- `license_expired` keeps the local license: the server doesn't deactivate the device, it only refuses the refresh. The status
+  is `.expired` (not valid), and `check()` refreshes again, at most once an hour (`LicenseClient.expiredRetry`; `refresh()` and
+  `activate()` always ask), so a renewal is picked up without the key.
 - Get the public key with `licenserail public-key --pem` or `licenserail init swift`.
 
 Developed in [licenserail-sdks](https://github.com/codeo-engineering/licenserail-sdks) (`swift/`); this code is copied from there on every release, send changes there.

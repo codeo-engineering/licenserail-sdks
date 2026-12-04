@@ -27,9 +27,11 @@ const (
 	issuedAtTolerance = 24 * time.Hour
 )
 
-// RevokingCodes are server error codes on which the local license is deleted; any other error keeps it.
+// RevokingCodes are server error codes on which the local license is deleted; any other error keeps it. license_expired
+// isn't one: the server keeps the device activated, so the license stays, is reported Expired and is refreshed again; a
+// renewal makes it valid without the key.
 var RevokingCodes = map[string]bool{
-	"license_not_found": true, "license_suspended": true, "license_expired": true, "activation_revoked": true,
+	"license_not_found": true, "activation_revoked": true,
 	"wrong_machine": true, "invalid_token": true, "license_revoked": true,
 }
 

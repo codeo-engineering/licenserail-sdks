@@ -233,7 +233,7 @@ $check($client->consume()->errorCode === ErrorCodes::LICENSE_REVOKED && $client-
 $replies[] = [200, json_encode(['token' => $sign($payload(['floating' => true]))])];
 $client->activate('LR-TEST');
 $replies[] = [403, '{"code":"license_suspended","message":"Suspended."}'];
-$check($client->borrow(2)->errorCode === ErrorCodes::LICENSE_SUSPENDED && $client->license() === null, 'borrow: a revoking code removes the license');
+$check($client->borrow(2)->errorCode === ErrorCodes::LICENSE_SUSPENDED && $client->license() !== null, 'borrow: a suspension keeps the license (it is temporary)');
 
 $dir2 = $dir . '-2';
 $off = new LicenseClient(['serverUrl' => 'https://licensing.test', 'vendor' => 'ten_x', 'product' => 'app', 'publicKeyPem' => $pem,
@@ -265,7 +265,7 @@ $n = count($calls);
 $check($k->check()->isValid() && count($calls) === $n + 1 && str_ends_with($last()['url'], '/api/client/v2/refresh'), 'keyed trial: check() refreshes');
 $replies[] = [403, '{"code":"license_suspended","message":"Suspended."}'];
 $k->refresh();
-$check(str_ends_with($last()['url'], '/api/client/v2/refresh') && $k->license() === null, 'keyed trial: refresh picks up a suspension');
+$check(str_ends_with($last()['url'], '/api/client/v2/refresh') && $k->license() !== null, 'keyed trial: refresh picks up a suspension and keeps the license');
 $replies[] = [200, json_encode(['token' => $sign($payload(['kind' => 'trial']))])];
 $k->activate('LR-TRIAL');
 $replies[] = [204, ''];
@@ -301,6 +301,41 @@ $n = count($calls);
 $check($v->check()->isValid() && count($calls) === $n + 1 && str_ends_with($last()['url'], '/api/client/v2/refresh'),
     'AppVersionNotAllowed: check() refreshes at once and gets the new cap');
 
+// license_expired keeps the license (the server doesn't deactivate the site): Expired, refreshed again on the next check() (a
+// new request: a new client), and a renewal is picked up without the key.
+$dir6 = sys_get_temp_dir() . '/licenserail-rules-' . bin2hex(random_bytes(4));
+$request = static fn(): LicenseClient => new LicenseClient(['serverUrl' => 'https://licensing.test', 'vendor' => 'ten_x', 'product' => 'app',
+    'publicKeyPem' => $pem, 'storageDir' => $dir6, 'fingerprint' => $device, 'transport' => $transport]);
+$past = gmdate('c', time() - 3600);
+$expiredReply = [403, '{"code":"license_expired","message":"The license has expired."}'];
+$x = $request();
+$replies = [[200, json_encode(['token' => $sign($payload(['expiresAt' => $past, 'refreshAfter' => $past]))])]];
+$x->activate('LR-TEST');
+$replies = [$expiredReply];
+$n = count($calls);
+$xr = $request()->check();
+$check(count($calls) === $n + 1 && str_ends_with($last()['url'], '/api/client/v2/refresh'), 'license_expired: an expired token is still refreshed');
+$check($xr->status === 'Expired' && $xr->license !== null && $x->license() !== null, 'license_expired: the license is kept, Expired');
+$replies = [[200, json_encode(['token' => $sign($payload([]))])]];
+$check($request()->check()->isValid() && count($calls) === $n + 2, 'license_expired: the renewal is picked up by the next check()');
+// A token still valid offline: the server's license_expired is reported, and every later check() asks again.
+$replies = [[200, json_encode(['token' => $sign($payload(['refreshAfter' => $past]))])], $expiredReply];
+$x = $request();
+$x->refresh();
+$xr = $x->check();
+$check($xr->status === 'Expired' && $x->evaluateLocal()->status === 'Expired' && $x->lastErrorCode === ErrorCodes::LICENSE_EXPIRED
+    && $x->lastServerMessage === 'The license has expired.' && $x->license() !== null, 'license_expired on a locally valid token: Expired, kept');
+$replies = [$expiredReply];
+$n = count($calls);
+$check($x->check()->status === 'Expired' && count($calls) === $n + 1, 'license_expired: check() asks again');
+$replies = [$expiredReply];
+$check($request()->check()->status === 'Expired' && count($calls) === $n + 2, 'license_expired: a new request asks again');
+$replies = [$expiredReply];
+$check($x->consume()->errorCode === ErrorCodes::LICENSE_EXPIRED && $x->license() !== null && $x->evaluateLocal()->status === 'Expired',
+    'consume: license_expired keeps the license');
+$replies = [[200, json_encode(['token' => $sign($payload([]))])]];
+$check($x->check()->isValid(), 'license_expired: valid again after a renewal');
+
 // ------------------------------------------------------------------ error codes and their fallback messages
 $messages = json_decode(file_get_contents(__DIR__ . '/../../test-vectors/error-messages.json'), true);
 $constants = (new ReflectionClass(ErrorCodes::class))->getConstants();
@@ -334,7 +369,7 @@ $replies = [[502, '']];
 $r = $e->activate('KEY-1');
 $check(!$r->success && $r->message === $messages['unknownMessage'], 'empty error body: Server error.');
 
-foreach ([$dir, $dir2, $dir3, $dir4, $dir5] as $d) {
+foreach ([$dir, $dir2, $dir3, $dir4, $dir5, $dir6] as $d) {
     array_map('unlink', glob("$d/*") ?: []);
     @rmdir($d);
 }

@@ -571,6 +571,55 @@ fn return_borrow_and_revoking_codes() {
 }
 
 #[test]
+fn license_expired_keeps_the_license_and_a_renewal_is_picked_up() {
+    let now = Utc::now();
+    let expired = json!({ "code": "license_expired", "message": "The license has expired." });
+    // Expired offline and due: check() still asks the server.
+    let server = MockServer::start();
+    let old = payload_json(now, json!({ "expiresAt": ts(now - Duration::hours(1)), "refreshAfter": ts(now - Duration::hours(2)) }));
+    server.respond("/api/client/v2/activate", 200, json!({ "token": sign(&old) }));
+    let mut c = client(&server, "license-expired", |_| {});
+    c.activate("K-1", None);
+    server.respond("/api/client/v2/refresh", 403, expired.clone());
+    let r = c.check();
+    server.last("/api/client/v2/refresh");
+    assert_eq!(r.status, Status::Expired);
+    assert!(r.license.is_some() && c.license().is_some(), "license_expired keeps the license");
+    assert_eq!(c.last_server_message.as_deref(), Some("The license has expired."));
+    let before = server.count();
+    assert_eq!(c.check().status, Status::Expired);
+    assert_eq!(server.count(), before, "within EXPIRED_RETRY check() doesn't ask again");
+    c.backdate_expired_refusal(Duration::minutes(61));
+    assert_eq!(c.check().status, Status::Expired);
+    assert_eq!(server.count(), before + 1, "after EXPIRED_RETRY check() asks again");
+    c.refresh(None).unwrap();
+    assert_eq!(server.count(), before + 2, "an explicit refresh() is never held back");
+    // The vendor renews: the next check after the hour is valid, without the key.
+    let renewed = payload_json(now, json!({ "expiresAt": ts(now + Duration::days(365)) }));
+    server.respond("/api/client/v2/refresh", 200, json!({ "token": sign(&renewed) }));
+    c.backdate_expired_refusal(Duration::minutes(61));
+    assert!(c.check().is_valid());
+
+    // A token that is still valid locally (refreshAfter passed) is Expired once the server says so, and retried.
+    let server2 = MockServer::start();
+    server2.respond("/api/client/v2/activate", 200, json!({ "token": sign(&payload_json(now, json!({ "refreshAfter": ts(now - Duration::hours(1)) }))) }));
+    let mut d = client(&server2, "license-expired-local", |_| {});
+    assert!(d.activate("K-1", None).success);
+    server2.respond("/api/client/v2/refresh", 403, expired.clone());
+    assert_eq!(d.check().status, Status::Expired);
+    assert_eq!(d.evaluate_local().status, Status::Expired);
+    assert!(d.license().is_some());
+    server2.respond("/api/client/v2/refresh", 200, json!({ "token": sign(&payload_json(now, json!({}))) }));
+    d.refresh(None).unwrap();
+    assert!(d.check().is_valid(), "a later successful refresh makes it valid");
+    // consume keeps it too
+    server2.respond("/api/client/v2/use", 403, expired);
+    assert_eq!(d.consume(1).error_code.as_deref(), Some("license_expired"));
+    assert!(d.license().is_some(), "consume: license_expired keeps the license");
+    assert_eq!(d.evaluate_local().status, Status::Expired);
+}
+
+#[test]
 fn version_length_and_whitespace() {
     assert!(is_version("\u{a0}2.0\u{a0}"), "NBSP is trimmed");
     assert!(is_version("\t3.1\n"));

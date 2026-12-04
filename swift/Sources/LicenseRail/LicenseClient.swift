@@ -70,6 +70,12 @@ public final class LicenseClient {
     public private(set) var lastServerMessage: String?
     /// The error code of the last refused refresh or heartbeat (e.g. clock_offset, app_version_not_allowed); nil after a success.
     public private(set) var lastErrorCode: String?
+    /// After license_expired, `check()` asks the server again at most this often; `refresh()` and `activate()` always ask.
+    public static let expiredRetry: TimeInterval = 3600
+    /// The token the server last refused with license_expired (kept, but `.expired` until a fresh token replaces it), and when.
+    private var expired: (token: String, at: Date)?
+    /// The clock of the license_expired retry limit; tests move it.
+    internal var clock: () -> Date = Date.init
     /// Whether the app runs on a virtual machine (macOS), in a container (Linux) or in the simulator (iOS), detected once per process,
     /// as sent to the server. The options' `virtualMachine` wins; nil when detection is turned off or nothing could be read.
     /// Synchronous: runs the probe on the calling thread if it hasn't run yet (activations, checkouts and trials don't use this).
@@ -109,7 +115,8 @@ public final class LicenseClient {
         let p = Licensing.verify(token: token, key: key)
         let last = decodeHistory(read("license.seen"))
         let now = Date()
-        let s = Licensing.evaluate(p, product: options.product, machine: fp, now: now, lastSeen: last, appVersion: options.appVersion)
+        var s = Licensing.evaluate(p, product: options.product, machine: fp, now: now, lastSeen: last, appVersion: options.appVersion)
+        if s == .valid, token == expired?.token { s = .expired } // the server said license_expired: valid only after a renewal
         if [.valid, .expired, .offlineTooLong].contains(s), last.map({ now > $0 }) ?? true { write("license.seen", encodeHistory(now)) }
         return CheckResult(status: s, license: p)
     }
@@ -124,6 +131,8 @@ public final class LicenseClient {
                 _ = await startTrial()
                 r = evaluateLocal()
             }
+        } else if r.status == .expired, let x = expired, x.token == read("license.lic"), clock() < x.at + LicenseClient.expiredRetry {
+            // license_expired on this very token less than expiredRetry ago: the local result stands until the next retry.
         } else if due || [.expired, .suspended, .offlineTooLong, .clockTampered, .unverified, .appVersionNotAllowed].contains(r.status) {
             let anomalies: [String]? = r.status == .clockTampered ? ["clock_rollback"] : r.status == .unverified ? ["history_missing"] : nil
             try? await refresh(anomalies: anomalies)
@@ -200,14 +209,19 @@ public final class LicenseClient {
         let code = data["code"] as? String ?? ""
         lastErrorCode = ok ? nil : code
         if ok { _ = saveIfValid(data["token"] as? String ?? "") }
-        else { forgetIfRevoked(data) }
+        else { forgetIfRevoked(data, token: token) }
     }
 
     /// Refresh, borrow and consume: the local license is removed only on a revoking code (or an expired floating lease).
-    private func forgetIfRevoked(_ data: [String: Any]) {
+    /// license_expired keeps it (the device stays activated on the server) but marks this token `.expired`, so the app is told and the
+    /// next `check()` refreshes again (at most every `expiredRetry`); a renewal is picked up by that refresh without entering the key.
+    private func forgetIfRevoked(_ data: [String: Any], token: String) {
         let code = data["code"] as? String ?? ""
         if Licensing.revokingCodes.contains(code) || code == "lease_expired" {
             delete("license.lic")
+            lastServerMessage = data["message"] as? String
+        } else if code == "license_expired" {
+            expired = (token, clock())
             lastServerMessage = data["message"] as? String
         }
     }
@@ -258,7 +272,7 @@ public final class LicenseClient {
         do {
             let (ok, data) = try await post("/api/client/v2/floating/borrow", body)
             guard ok else {
-                forgetIfRevoked(data)
+                forgetIfRevoked(data, token: token)
                 return ActivationResult(success: false, errorCode: data["code"] as? String ?? "", message: Licensing.errorMessage(code: data["code"] as? String, serverMessage: data["message"] as? String))
             }
             guard saveIfValid(data["token"] as? String ?? "") else {
@@ -294,7 +308,7 @@ public final class LicenseClient {
         do {
             let (ok, data) = try await post("/api/client/v2/use", ["token": token, "fingerprint": fpJSON(), "count": count])
             guard ok else {
-                forgetIfRevoked(data)
+                forgetIfRevoked(data, token: token)
                 return UseResult(success: false, uses: nil, maxUses: nil, errorCode: data["code"] as? String, message: Licensing.errorMessage(code: data["code"] as? String, serverMessage: data["message"] as? String))
             }
             let uses = data["uses"] as? Int, max = data["maxUses"] as? Int

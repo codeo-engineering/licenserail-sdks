@@ -99,10 +99,17 @@ public sealed record LicenseState(LicenseStatus Status, License? License)
 /// </summary>
 public sealed class LicenseClient : IDisposable
 {
+    /// <summary>
+    /// Refusals that remove the local license. license_expired isn't one: the server keeps the device activated, so the license
+    /// stays, is reported <see cref="LicenseStatus.Expired"/> and is refreshed again; a renewal makes it valid without the key.
+    /// </summary>
     public static readonly IReadOnlySet<string> RevokingCodes = new HashSet<string>
     {
-        "license_not_found", "license_suspended", "license_expired", "activation_revoked", "wrong_machine", "invalid_token", "license_revoked",
+        "license_not_found", "activation_revoked", "wrong_machine", "invalid_token", "license_revoked",
     };
+
+    /// <summary>After license_expired, <see cref="CheckAsync"/> asks the server again at most this often (until a fresh token arrives).</summary>
+    public static readonly TimeSpan ExpiredRetryInterval = TimeSpan.FromHours(1);
 
     private readonly LicenseClientOptions _options;
     private readonly HttpClient _http;
@@ -112,6 +119,10 @@ public sealed class LicenseClient : IDisposable
     private readonly TimeProvider _clock;
     private readonly string _dir;
     private Timer? _heartbeat;
+    /// <summary>The token the server last refused with license_expired, and when: kept, but Expired until a fresh token replaces it.</summary>
+    private volatile ExpiredAnswer? _expired;
+
+    private sealed record ExpiredAnswer(string Token, DateTimeOffset At);
 
     public LicenseClient(LicenseClientOptions options) : this(options, null, null, null) { }
 
@@ -188,6 +199,8 @@ public sealed class LicenseClient : IDisposable
         DateTimeOffset now = _clock.GetUtcNow();
         DateTimeOffset? lastSeen = DecodeHistory(Read("license.seen"));
         LicenseEvaluation e = LicenseEvaluator.Evaluate(payload, _options.Product, _fingerprint.Value, now, lastSeen, _options.AppVersion);
+        if (e.Status == LicenseStatus.Valid && _expired?.Token == token) // the server said license_expired: valid only after a renewal
+            e = e with { Status = LicenseStatus.Expired };
         if (e.Status is LicenseStatus.Valid or LicenseStatus.Expired or LicenseStatus.OfflineTooLong && (lastSeen is null || now > lastSeen))
             Write("license.seen", EncodeHistory(now));
         return Current = new(e.Status, payload is null ? null : new License(payload));
@@ -199,7 +212,7 @@ public sealed class LicenseClient : IDisposable
         LicenseState state = EvaluateLocal();
         bool trial = state.License?.Payload.Trial == true; // trials are never refreshed; StartTrialAsync asks again
         bool due = state.IsValid && (_options.RefreshOnStartup || _clock.GetUtcNow() >= state.License!.Payload.RefreshAfter);
-        if (!trial && (due || state.Status is LicenseStatus.Expired or LicenseStatus.Suspended or LicenseStatus.OfflineTooLong
+        if (!trial && !ExpiredAndAskedRecently(state) && (due || state.Status is LicenseStatus.Expired or LicenseStatus.Suspended or LicenseStatus.OfflineTooLong
                 or LicenseStatus.ClockTampered or LicenseStatus.Unverified or LicenseStatus.AppVersionNotAllowed))
         {
             string[]? anomalies = state.Status switch
@@ -316,6 +329,7 @@ public sealed class LicenseClient : IDisposable
                     Delete("license.lic");
                     LastServerMessage = error!.Message;
                 }
+                KeepIfExpired(error, token);
                 return Fail(error);
             }
             if (!SaveIfValid(fresh!))
@@ -357,6 +371,7 @@ public sealed class LicenseClient : IDisposable
                     Delete("license.lic");
                     LastServerMessage = error!.Message;
                 }
+                KeepIfExpired(error, token);
                 return new(false, null, null, error?.Code, error?.Message ?? ErrorCodes.Message(null)) { RetryAfterSeconds = error?.RetryAfterSeconds };
             }
             int? uses = IntProperty(body, "uses"), max = IntProperty(body, "maxUses");
@@ -436,7 +451,10 @@ public sealed class LicenseClient : IDisposable
             LastServerMessage = error!.Message;
         }
         else if (error is not null)
+        {
             LastServerMessage = error.Message; // e.g. clock_offset or app_version_not_allowed: the license stays
+            KeepIfExpired(error, token);
+        }
     }
 
     private void StartHeartbeat()
@@ -461,6 +479,27 @@ public sealed class LicenseClient : IDisposable
 
     private static ActivationResult Fail(ErrorBody? error) =>
         new(false, error?.Code, error?.Message ?? ErrorCodes.Message(null)) { RetryAfterSeconds = error?.RetryAfterSeconds };
+
+    /// <summary>
+    /// license_expired keeps the license (the device stays activated on the server) but marks this token Expired, so the app is
+    /// told and a later check refreshes again; a renewal is picked up by that refresh without entering the key.
+    /// </summary>
+    private void KeepIfExpired(ErrorBody? error, string token)
+    {
+        if (error?.Code == ErrorCodes.LicenseExpired)
+        {
+            _expired = new(token, _clock.GetUtcNow());
+            LastServerMessage = error.Message;
+        }
+    }
+
+    /// <summary>
+    /// Expired after a license_expired answer for this very token less than <see cref="ExpiredRetryInterval"/> ago: CheckAsync
+    /// doesn't ask the server again yet. A fresh token (refresh, activation) ends it; RefreshAsync is never held back.
+    /// </summary>
+    private bool ExpiredAndAskedRecently(LicenseState state) =>
+        state.Status == LicenseStatus.Expired && _expired is { } x && x.Token == Read("license.lic")
+        && _clock.GetUtcNow() - x.At < ExpiredRetryInterval;
 
     /// <summary>The one rule (refresh, consume, borrow) for removing the local license: a revoking code or lease_expired.</summary>
     private static bool IsRevoking(ErrorBody? error) =>

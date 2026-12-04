@@ -59,9 +59,12 @@ let can_export = client.license().map_or(false, |l| l.has_feature("export"));
 - Activate, refresh, heartbeat, trial and borrow send `clientTime` (UTC); a wrong device clock gives `clock_offset`.
 - Error codes are in `error_code`; `error_message(code, None)` / `ERROR_MESSAGES` have fallback texts (for example
   `deactivation_limit_reached`, `device_banned`, `license_locked`, `seat_cooling_down`, `virtual_machine_not_allowed`).
-- On `license_not_found`, `license_suspended`, `license_revoked`, `license_expired`, `activation_revoked`, `wrong_machine` and
-  `invalid_token` the local license is removed (in `consume` and `borrow` too); other errors (network, `402`,
-  `use_limit_reached`, `borrow_not_allowed`) keep it.
+- On `license_not_found`, `license_revoked`, `activation_revoked`, `wrong_machine` and `invalid_token` the
+  local license is removed (in `consume` and `borrow` too); other errors (network, `402`, `use_limit_reached`,
+  `borrow_not_allowed`) keep it.
+- `license_expired` keeps the local license: the server doesn't deactivate the device, it only refuses the refresh. The status
+  is `Status::Expired` (not valid), and `check()` refreshes again, so a renewal is picked up without the key. For the same
+  token `check()` asks at most once an hour (`EXPIRED_RETRY`, in memory only); an explicit `refresh()` always asks.
 - Get the public key with `licenserail public-key --pem` or `licenserail init rust`.
 
 Source: [licenserail-sdks](https://github.com/codeo-engineering/licenserail-sdks) (`rust/`). Tests (shared vectors in `../test-vectors`): `cargo test`.

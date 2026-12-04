@@ -45,8 +45,11 @@ boolean canExport = client.license() != null && client.license().hasFeature("exp
   or `ErrorCodes.message(code)` (the same English fallback in every LicenseRail SDK) when it sent none. On a 429
   `retryAfterSeconds()` holds the server's Retry-After (null otherwise). Record patterns that deconstruct `ActivationResult` or
   `UseResult` need the new last component; the old constructors still work.
-- On `license_not_found`, `license_suspended`, `license_revoked`, `license_expired`, `activation_revoked`, `wrong_machine` and
-  `invalid_token` the local license is removed; other errors (network, `402`) keep it.
+- On `license_not_found`, `license_revoked`, `activation_revoked`, `wrong_machine` and `invalid_token` the
+  local license is removed; other errors (network, `402`) keep it.
+- `license_expired` keeps the local license: the server doesn't deactivate the device, it only refuses the refresh. The status
+  is `Licensing.Status.Expired` (not valid), and `check()` refreshes again, at most once an hour (`EXPIRED_RETRY`; `refresh()` and
+  `activate()` always ask), so a renewal is picked up without the key.
 - Get the public key with `licenserail public-key --pem` or `licenserail init java`.
 
 ## Android

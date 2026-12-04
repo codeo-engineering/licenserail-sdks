@@ -753,3 +753,65 @@ func TestRefusalFallsBackToTheTableAndCarriesRetryAfter(t *testing.T) {
 		}
 	}
 }
+
+func TestLicenseExpiredKeepsTheLicenseAndARenewalIsPickedUp(t *testing.T) {
+	m, s, now := newMockServer(t), newSigner(t), testNow
+	expires := testNow.Add(24 * time.Hour)
+	m.respond("/api/client/v2/activate", 200, map[string]string{"token": s.sign(t, testPayload(func(p *Payload) { p.ExpiresAt = &expires }))})
+	c := newTestClient(t, m, s, &now, nil)
+	c.Activate(context.Background(), "K-1", "")
+	now = testNow.Add(10 * 24 * time.Hour) // expired offline and due for a refresh
+	expired := map[string]string{"code": "license_expired", "message": "The license has expired."}
+	m.respond("/api/client/v2/refresh", 403, expired)
+	if r := c.Check(context.Background()); r.Status != Expired || r.License == nil || c.License() == nil {
+		t.Errorf("license_expired keeps the license, reported Expired: %+v", r)
+	}
+	m.last(t, "/api/client/v2/refresh")
+	if c.LastServerMessage != "The license has expired." {
+		t.Errorf("message: %q", c.LastServerMessage)
+	}
+	// the vendor renews: the next check (after the hour) refreshes again and is valid, without the key
+	now = now.Add(expiredRetry)
+	later := testNow.Add(400 * 24 * time.Hour)
+	m.respond("/api/client/v2/refresh", 200, map[string]string{"token": s.sign(t, testPayload(func(p *Payload) {
+		p.IssuedAt, p.ExpiresAt, p.RefreshAfter, p.OfflineUntil = now, &later, now.Add(24*time.Hour), now.Add(30*24*time.Hour)
+	}))})
+	if r := c.Check(context.Background()); r.Status != Valid || m.count() != 3 {
+		t.Errorf("renewal picked up: %+v, %d requests", r, m.count())
+	}
+}
+
+func TestLicenseExpiredOnALocallyValidTokenIsReportedAndRetried(t *testing.T) {
+	m, s, now := newMockServer(t), newSigner(t), testNow
+	m.respond("/api/client/v2/activate", 200, map[string]string{"token": s.sign(t, testPayload(nil))})
+	c := newTestClient(t, m, s, &now, nil)
+	c.Activate(context.Background(), "K-1", "")
+	now = testNow.Add(10 * 24 * time.Hour) // refreshAfter has passed; the token itself hasn't expired
+	expired := map[string]string{"code": "license_expired", "message": "The license has expired."}
+	m.respond("/api/client/v2/refresh", 403, expired)
+	if r := c.Check(context.Background()); r.Status != Expired || c.EvaluateLocal().Status != Expired {
+		t.Errorf("reported Expired: %+v", r)
+	}
+	if r := c.Check(context.Background()); r.Status != Expired || m.count() != 2 {
+		t.Errorf("within the hour Check doesn't ask again: %+v, %d requests", r, m.count())
+	}
+	now = now.Add(expiredRetry + time.Minute)
+	if r := c.Check(context.Background()); r.Status != Expired || m.count() != 3 {
+		t.Errorf("after the hour Check asks again: %+v, %d requests", r, m.count())
+	}
+	if _ = c.Refresh(context.Background(), nil); m.count() != 4 {
+		t.Errorf("an explicit Refresh is never throttled: %d requests", m.count())
+	}
+	now = now.Add(expiredRetry)
+	m.respond("/api/client/v2/refresh", 200, map[string]string{"token": s.sign(t, testPayload(func(p *Payload) {
+		p.IssuedAt, p.RefreshAfter, p.OfflineUntil = now, now.Add(24*time.Hour), now.Add(30*24*time.Hour)
+	}))})
+	if r := c.Check(context.Background()); r.Status != Valid {
+		t.Errorf("valid after the renewal: %+v", r)
+	}
+	// consume keeps it on license_expired too
+	m.respond("/api/client/v2/use", 403, expired)
+	if r := c.Consume(context.Background(), 1); r.ErrorCode != "license_expired" || c.License() == nil || c.EvaluateLocal().Status != Expired {
+		t.Errorf("consume license_expired keeps the license: %+v", r)
+	}
+}

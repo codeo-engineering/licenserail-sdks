@@ -57,6 +57,7 @@ function ctx(extra = {}) {
     response, invoked: [], invokeAsync(name, delay, key) { this.invoked.push({ name, delay, key }) }, ...extra,
   }
 }
+const writeState = (change) => { storage.licenserailState = JSON.stringify({ ...JSON.parse(storage.licenserailState || '{}'), ...change }) }
 const endpoint = (path, method) => handler.endpoints.find((e) => e.path === path && e.method === method)
 const b64url = (b) => Buffer.from(b).toString('base64url')
 function token(over = {}) {
@@ -245,6 +246,43 @@ test('consume: uses are counted on the server; refusals without a request; only 
   const back = ctx()
   endpoint('status', 'GET').handle(back)
   assert.equal(back.response.body.uses, null)   // the token's counter again
+})
+
+test('license_expired keeps the license, reports Expired, retries at most hourly and picks up a renewal', () => {
+  const expiredReply = { code: 'license_expired', message: 'The license has expired.' }
+  // Expired by its own date and due: check() schedules the refresh.
+  deliver(200, { token: token({ expiresAt: new Date(Date.now() - 1000).toISOString(), refreshAfter: new Date(Date.now() - 2000).toISOString() }) })
+  const first = ctx()
+  assert.equal(lr.check(first).status, 'Expired')
+  assert.deepEqual(first.invoked, [{ name: 'licenserailRefresh', delay: 0, key: 'licenserail-refresh' }])
+  report.asyncFunctions.licenserailRefresh(ctx())
+  assert.equal(calls.at(-1).uri, '/api/client/v2/refresh')
+  deliver(403, expiredReply)
+  const kept = ctx()
+  endpoint('status', 'GET').handle(kept)
+  assert.deepEqual([kept.response.body.status, kept.response.body.valid, kept.response.body.lastError.code], ['Expired', false, 'license_expired'])
+  const again = ctx()
+  lr.check(again)
+  assert.deepEqual(again.invoked, [])   // just tried: not on every check
+  writeState({ lastAttemptAt: new Date(Date.now() - 2 * 3600000).toISOString() })
+  const later = ctx()
+  lr.check(later)
+  assert.deepEqual(later.invoked, [{ name: 'licenserailRefresh', delay: 0, key: 'licenserail-refresh' }])   // an hour later: asked again
+  report.asyncFunctions.licenserailRefresh(ctx())
+  deliver(200, { token: token() })   // the vendor renewed
+  assert.equal(lr.check(ctx()).valid, true)
+
+  // A token that is valid by its own dates: the server's license_expired still counts until a fresh token arrives.
+  deliver(200, { token: token({ refreshAfter: new Date(Date.now() - 1000).toISOString() }) })
+  report.asyncFunctions.licenserailRefresh(ctx())
+  deliver(403, expiredReply)
+  assert.equal(lr.check(ctx()).status, 'Expired')
+  lr.consume(ctx())
+  deliver(403, expiredReply)   // consume keeps it too
+  assert.equal(lr.check(ctx()).status, 'Expired')
+  report.asyncFunctions.licenserailRefresh(ctx())
+  deliver(200, { token: token() })
+  assert.equal(lr.check(ctx()).valid, true)
 })
 
 test('a revoked license is removed; a trial uses the key id and no key', () => {

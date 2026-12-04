@@ -30,8 +30,9 @@ const char* to_string(Status s) {
     return "Unknown";
 }
 
+// license_expired isn't one: the server keeps the device activated, so the license stays, is Expired and is refreshed again.
 bool is_revoking_code(const std::string& c) {
-    return c == "license_not_found" || c == "license_suspended" || c == "license_expired" || c == "activation_revoked" ||
+    return c == "license_not_found" || c == "activation_revoked" ||
            c == "wrong_machine" || c == "invalid_token" || c == "license_revoked";
 }
 

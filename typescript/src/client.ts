@@ -162,6 +162,8 @@ export class LicenseClient {
   private fp: Fingerprint | null = null
   private heartbeat: ReturnType<typeof setInterval> | null = null
   private warnedTest = false
+  /** The token the server last refused with license_expired, and when: kept, but Expired until a fresh token replaces it. */
+  private expired: { token: string; at: number } | null = null
   /** The last message from the server (e.g. why a license was removed). */
   lastServerMessage: string | null = null
 
@@ -240,7 +242,8 @@ export class LicenseClient {
     const payload = verifyToken(token, this.key)
     const lastSeen = decodeRunHistory(this.read(this.historyPath), this.options.vendor, this.options.product, this.fingerprint())
     const now = this.now()
-    const status = evaluate(payload, this.options.product, this.fingerprint(), now, lastSeen, this.options.appVersion)
+    let status = evaluate(payload, this.options.product, this.fingerprint(), now, lastSeen, this.options.appVersion)
+    if (status === 'Valid' && token === this.expired?.token) status = 'Expired'   // the server said license_expired: valid after a renewal
     if ((status === 'Valid' || status === 'Expired' || status === 'OfflineTooLong') && (!lastSeen || now > lastSeen))
       this.write(this.historyPath, encodeRunHistory(now, this.options.vendor, this.options.product, this.fingerprint()))
     if (payload?.test && !this.warnedTest) {
@@ -255,6 +258,7 @@ export class LicenseClient {
     let result = this.evaluateLocal()
     if (result.license?.payload.trial === true) return result   // trials are never refreshed; startTrial() asks again
     const due = result.valid && (this.options.refreshOnStartup || this.now() >= new Date(result.license!.payload.refreshAfter))
+    if (this.expiredAndAskedRecently(result)) return result   // license_expired: asked again at most hourly
     if (due || ['Expired', 'Suspended', 'OfflineTooLong', 'ClockTampered', 'Unverified', 'AppVersionNotAllowed'].includes(result.status)) {
       try {
         await this.refresh(result.status === 'ClockTampered' ? ['clock_rollback'] : result.status === 'Unverified' ? ['history_missing'] : undefined)
@@ -345,6 +349,7 @@ export class LicenseClient {
         this.clear()
         this.lastServerMessage = r.error!.message
       }
+      this.keepIfExpired(r, token)
       return refused(r)
     }
     if (!this.saveIfValid(r.token!)) return { success: false, errorCode: 'invalid_token', message: 'The server returned an invalid license.' }
@@ -373,6 +378,7 @@ export class LicenseClient {
         this.clear()
         this.lastServerMessage = r.error!.message
       }
+      this.keepIfExpired(r, token)
       return refused(r)
     }
     const uses = typeof r.json?.uses === 'number' ? r.json.uses : undefined
@@ -435,7 +441,27 @@ export class LicenseClient {
       this.lastServerMessage = r.error!.message
     } else if (r.error) {
       this.lastServerMessage = r.error.message   // e.g. clock_offset or app_version_not_allowed: the license stays
+      this.keepIfExpired(r, token)
     }
+  }
+
+  /**
+   * license_expired keeps the license (the device stays activated on the server) but marks this token Expired, so the app is
+   * told and the next check refreshes again; a renewal is picked up by that refresh without entering the key.
+   */
+  private keepIfExpired(r: Reply, token: string): void {
+    if (r.error?.code !== ERROR_CODES.licenseExpired) return
+    this.expired = { token, at: this.now().getTime() }
+    this.lastServerMessage = r.error.message
+  }
+
+  /**
+   * Expired after a license_expired answer for this very token less than EXPIRED_RETRY_MS ago: check() doesn't ask the server
+   * again yet. A fresh token (refresh, activation) ends it; refresh() itself is never held back.
+   */
+  private expiredAndAskedRecently(result: CheckResult): boolean {
+    return result.status === 'Expired' && !!this.expired && this.expired.token === this.read(this.tokenPath)
+      && this.now().getTime() - this.expired.at < EXPIRED_RETRY_MS
   }
 
   /** A user-facing sentence for a status. */
@@ -507,6 +533,9 @@ export class LicenseClient {
 }
 
 /** The one rule (refresh, consume, borrow) for removing the local license: a revoking code or lease_expired. */
+/** After license_expired, check() asks the server again at most this often (until a fresh token arrives). */
+const EXPIRED_RETRY_MS = 60 * 60 * 1000
+
 function removesLicense(r: Reply): boolean {
   return !!r.error && (REVOKING_CODES.has(r.error.code) || r.error.code === 'lease_expired')
 }

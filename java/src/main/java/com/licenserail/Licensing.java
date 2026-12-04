@@ -22,8 +22,11 @@ public final class Licensing {
     public static final String UNAVAILABLE = "none";
     public static final Duration CLOCK_TOLERANCE = Duration.ofMinutes(10);
     public static final Duration ISSUED_AT_TOLERANCE = Duration.ofDays(1);
-    /** Error codes on which the local license is deleted; others (network, 402...) keep it. */
-    public static final Set<String> REVOKING_CODES = setOf("license_not_found", "license_suspended", "license_expired", "activation_revoked",
+    /**
+     * Error codes on which the local license is deleted; others (network, 402...) keep it. license_expired isn't one: the server keeps
+     * the device activated, so the license stays, is reported Expired and is refreshed again; a renewal makes it valid without the key.
+     */
+    public static final Set<String> REVOKING_CODES = setOf("license_not_found", "activation_revoked",
         "wrong_machine", "invalid_token", "license_revoked");
 
     /** AppVersionNotAllowed: this app version is newer than the license's maxAppVersion. */

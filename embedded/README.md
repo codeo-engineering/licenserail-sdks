@@ -52,7 +52,10 @@ gets a new cap; a keyless trial is not refreshed) and applies the token's `match
 `clientTime`; the server refuses requests when it is far off (`clock_offset`). `consume(count)` and `borrow(hours)` refuse a
 count or hours below 1 (`bad_request`) and a missing license (`no_license`) without a request; `borrow` also refuses a license
 that isn't a checked-out floating one (`borrow_not_allowed`). Refresh, consume and borrow remove the local license only on a
-revoking code or `lease_expired`; any other refusal keeps it. A keyless trial (`trial: true`) is never sent to the server:
+revoking code or `lease_expired`; any other refusal keeps it. `license_expired` keeps it too (the server doesn't deactivate the
+device): `state()` then reports `Expired`, and `refresh()` asks the server again (an `Expired` license doesn't wait for
+`refreshAfter`), at most once an hour unless `force` is set, so a renewal is picked up without entering the key. `activate()`
+is never held back. A keyless trial (`trial: true`) is never sent to the server:
 `refresh()` (even with `force`) returns it as it is, `consume()` and `borrow()` return `bad_request`. `returnBorrow()`
 releases the seat of a floating license; on a node-locked license or a keyless trial it returns `borrow_not_allowed` without a
 request, so it never uses up a deactivation.

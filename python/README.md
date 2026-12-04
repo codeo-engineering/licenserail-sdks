@@ -29,6 +29,9 @@ if client.license and client.license.has_feature("export"):
 - `consume(count=1)`: use counting; returns `UseResult(uses, max_uses)`, `error_code == "use_limit_reached"` when used up; a count
   below 1 gives `bad_request` without a request.
 - `refresh()`, `consume()` and `borrow()` share one rule for removing the local license: a revoking code or `lease_expired`.
+  `license_expired` keeps it: the server doesn't deactivate the device, it only refuses the refresh. The status is `Expired`
+  (not valid), and `check()` refreshes again (at most once an hour after a `license_expired` answer; `refresh()` always asks), so
+  a renewal is picked up without the key.
 - Dates: `license.expires_at` is what the offline check enforces (the end of grace with grace days; None when the expiration
   strategy keeps the license working); `license.license_expires_at` is the license's own expiry for showing to the user (None =
   perpetual), never enforced.

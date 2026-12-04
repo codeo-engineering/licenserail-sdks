@@ -324,7 +324,7 @@ static void client() {
     replies.push_back(token_reply({{"floating", true}}));
     c.activate("LR-TEST");
     replies.push_back({403, R"({"code":"license_suspended","message":"Suspended."})"});
-    check(c.borrow(2).error_code == "license_suspended" && !std::filesystem::exists(dir / "license.lic"), "borrow: a revoking code removes the license");
+    check(c.borrow(2).error_code == "license_suspended" && std::filesystem::exists(dir / "license.lic"), "borrow: a suspension keeps the license (it is temporary)");
 
     Options off = o;
     off.virtual_machine.reset();
@@ -347,7 +347,7 @@ static void client() {
     check(k.check().valid() && calls.size() == n + 1 && ends_with(calls.back().url, "/api/client/v2/refresh"), "keyed trial: check() refreshes");
     replies.push_back({403, R"({"code":"license_suspended","message":"Suspended."})"});
     k.refresh();
-    check(!std::filesystem::exists(dir / "license.lic") && k.last_error_code() == "license_suspended", "keyed trial: refresh picks up a suspension");
+    check(std::filesystem::exists(dir / "license.lic") && k.last_error_code() == "license_suspended", "keyed trial: refresh picks up a suspension and keeps the license");
     replies.push_back(token_reply({{"kind", "trial"}}));
     k.activate("LR-TRIAL");
     replies.push_back({204, ""});
@@ -389,6 +389,44 @@ static void client() {
     n = calls.size();
     check(v13.check().valid() && calls.size() == n + 1 && ends_with(calls.back().url, "/api/client/v2/refresh"),
           "AppVersionNotAllowed: check() refreshes at once and gets the new cap");
+
+    // license_expired keeps the license (the device stays activated); check() reports Expired, asks again, and a renewal is picked up.
+    std::filesystem::remove_all(dir, ec);
+    auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::system_clock::now().time_since_epoch()).count();
+    const HttpResponse expired_reply{403, R"({"code":"license_expired","message":"The license has expired."})"};
+    Client e(off);
+    replies.push_back(token_reply({{"expiresAt", format_time(ms - 3600000LL)}, {"refreshAfter", format_time(ms - 7200000LL)}}));
+    e.activate("LR-TEST");  // stored, already expired offline
+    replies.push_back(expired_reply);
+    n = calls.size();
+    CheckResult er = e.check();
+    check(calls.size() == n + 1 && ends_with(calls.back().url, "/api/client/v2/refresh"), "license_expired: an expired token is still refreshed");
+    check(er.status == Status::Expired && er.license && std::filesystem::exists(dir / "license.lic") && e.last_error_code() == "license_expired" &&
+              e.last_server_message() == "The license has expired.",
+          "license_expired: the license is kept and reported Expired");
+    check(e.check().status == Status::Expired && calls.size() == n + 1, "license_expired: a second check() within the hour sends nothing");
+    e.backdate_expired_refusal(Client::kExpiredRetryMs + 60000);
+    replies.push_back(expired_reply);
+    check(e.check().status == Status::Expired && calls.size() == n + 2, "license_expired: after the hour check() asks again");
+    replies.push_back(expired_reply);
+    e.refresh();
+    check(calls.size() == n + 3, "license_expired: an explicit refresh() is never held back");
+    e.backdate_expired_refusal(Client::kExpiredRetryMs + 60000);
+    replies.push_back(token_reply({{"expiresAt", format_time(ms + 365LL * 86400000LL)}}));
+    check(e.check().valid() && calls.size() == n + 4, "license_expired: a renewal is picked up by the next check, without the key");
+    // A token still valid locally is Expired once the server says so, and retried.
+    replies.push_back(token_reply({{"refreshAfter", format_time(ms - 3600000LL)}}));
+    check(e.activate("LR-TEST").success, "license_expired: due token activated");
+    replies.push_back(expired_reply);
+    check(e.check().status == Status::Expired && e.evaluate_local().status == Status::Expired && std::filesystem::exists(dir / "license.lic"),
+          "license_expired on a locally valid token: Expired, kept");
+    n = calls.size();
+    check(e.check().status == Status::Expired && calls.size() == n, "license_expired: the next check within the hour sends nothing");
+    replies.push_back(token_reply(json::object()));
+    check(e.refresh() && e.check().valid(), "license_expired: a later successful refresh makes it valid");
+    replies.push_back(expired_reply);
+    check(e.consume().error_code == "license_expired" && std::filesystem::exists(dir / "license.lic") && e.evaluate_local().status == Status::Expired,
+          "consume: license_expired keeps the license");
     std::filesystem::remove_all(dir, ec);
 }
 

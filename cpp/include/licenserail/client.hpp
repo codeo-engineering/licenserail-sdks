@@ -129,12 +129,19 @@ public:
     /// Error code of the last refused refresh/heartbeat (e.g. clock_offset, app_version_not_allowed, network); empty after a success
     /// and at the start of check().
     const std::string& last_error_code() const { return last_error_code_; }
+    /// After license_expired, check() asks the server again for the same token at most this often (milliseconds); an explicit
+    /// refresh() or activate() always asks.
+    static constexpr int64_t kExpiredRetryMs = 60LL * 60 * 1000;
+    /// Tests only: moves the time of the last license_expired answer back by `ms`.
+    void backdate_expired_refusal(int64_t ms) { expired_at_ms_ -= ms; }
 
 private:
     HttpResponse post(const std::string& path, const std::string& body);
     bool save_if_valid(const std::string& token);
     /// Refresh, borrow and consume: removes the local license only on a revoking code (or an expired floating lease).
-    void forget_if_revoked(const std::string& code, const std::string& message);
+    /// license_expired keeps it but marks `token` Expired, so check() refreshes again (for the same token at most every
+    /// kExpiredRetryMs) and a renewal needs no key.
+    void forget_if_revoked(const std::string& code, const std::string& message, const std::string& token);
     std::string read(const std::string& name) const;
     void write(const std::string& name, const std::string& value) const;
     void remove(const std::string& name) const;
@@ -148,6 +155,10 @@ private:
     std::optional<Payload> license_;
     std::string last_server_message_;
     std::string last_error_code_;
+    /// The token the server last refused with license_expired: kept, but Expired until a fresh token replaces it.
+    std::string expired_token_;
+    /// When that license_expired answer came (in memory only).
+    int64_t expired_at_ms_ = 0;
     std::optional<bool> virtual_machine_;
     bool virtual_machine_checked_ = false;
 };

@@ -55,8 +55,11 @@ const canExport = client.license?.hasFeature('export')
   `portal_disabled`; `errorCode` and the server's `message` come back as is. When the server sends no message, `message` is the
   English fallback text from `ERROR_MESSAGES` (the same in every LicenseRail SDK; `errorMessage(code, serverMessage?)` looks it
   up). On `rate_limited` (429) the result has `retryAfterSeconds` when the server sent Retry-After.
-- On `license_not_found`, `license_suspended`, `license_revoked`, `license_expired`, `activation_revoked`, `wrong_machine` and
-  `invalid_token` the local license is removed; other errors (network, `402`) keep it.
+- On `license_not_found`, `license_revoked`, `activation_revoked`, `wrong_machine` and `invalid_token` the
+  local license is removed; other errors (network, `402`) keep it.
+- `license_expired` keeps the local license: the server doesn't deactivate the device, it only refuses the refresh. The
+  status is `Expired` (not valid), and `check()` refreshes again, at most once an hour until a fresh token arrives, so a
+  renewal is picked up without the key. `refresh()` and `activate()` are never held back.
 - Get the public key with `licenserail public-key --pem` or `licenserail init typescript`.
 
 ## Changes

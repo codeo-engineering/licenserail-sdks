@@ -384,7 +384,7 @@ public final class RulesTests {
             reply(200, Map.of("token", sign(payload(Map.of("floating", true)))));
             c.activate("LR-TEST");
             reply(403, Map.of("code", "license_suspended", "message", "Suspended."));
-            check(ErrorCodes.LICENSE_SUSPENDED.equals(c.borrow(2).errorCode()) && c.license() == null, "borrow: a revoking code removes the license");
+            check(ErrorCodes.LICENSE_SUSPENDED.equals(c.borrow(2).errorCode()) && c.license() != null, "borrow: a suspension keeps the license (it is temporary)");
 
             // Refresh (node-locked) and detection off
             Path storage2 = Files.createTempDirectory("licenserail-rules");
@@ -424,7 +424,7 @@ public final class RulesTests {
             check(k.check().isValid() && calls.size() == n + 1 && last().path().equals("/api/client/v2/refresh"), "keyed trial: check() refreshes");
             reply(403, Map.of("code", "license_suspended", "message", "Suspended."));
             k.refresh(null);
-            check(last().path().equals("/api/client/v2/refresh") && k.license() == null, "keyed trial: refresh picks up a suspension");
+            check(last().path().equals("/api/client/v2/refresh") && k.license() != null, "keyed trial: refresh picks up a suspension and keeps the license");
             reply(200, Map.of("token", sign(payload(Map.of("kind", "trial")))));
             k.activate("LR-TRIAL");
             reply(200, Map.of("ok", true));
@@ -463,6 +463,45 @@ public final class RulesTests {
             n = calls.size();
             check(v13.check().isValid() && calls.size() == n + 1 && last().path().equals("/api/client/v2/refresh"),
                 "AppVersionNotAllowed: check() refreshes at once and gets the new cap");
+
+            // license_expired keeps the license (the server doesn't deactivate the device): Expired, refreshed again, and a renewal
+            // is picked up without the key.
+            Path storage5 = Files.createTempDirectory("licenserail-rules");
+            LicenseClient e = new LicenseClient(LicenseOptions.builder().serverUrl(url).vendor("ten_x").product("app").publicKeyPem(pem)
+                .detectVirtualMachine(false).storageDir(storage5).fingerprint(() -> DEVICE).build());
+            String past = Instant.now().minus(Duration.ofHours(1)).toString();
+            reply(200, Map.of("token", sign(payload(Map.of("expiresAt", past, "refreshAfter", past)))));
+            check(e.activate("LR-TEST").success() == false && e.license() != null, "expired token stored (activation result reflects Expired)");
+            reply(403, Map.of("code", "license_expired", "message", "The license has expired."));
+            n = calls.size();
+            LicenseClient.CheckResult ex = e.check();
+            check(calls.size() == n + 1 && last().path().equals("/api/client/v2/refresh"), "license_expired: an expired token is still refreshed");
+            check(ex.status() == Licensing.Status.Expired && ex.license() != null && e.license() != null
+                && "license_expired".equals(e.lastErrorCode()) && "The license has expired.".equals(e.lastServerMessage()), "license_expired: kept, Expired");
+            n = calls.size();
+            check(e.check().status() == Licensing.Status.Expired && calls.size() == n, "license_expired: a second check() within the hour sends nothing");
+            reply(403, Map.of("code", "license_expired", "message", "The license has expired."));
+            e.refresh(null);
+            check(calls.size() == n + 1 && e.license() != null, "license_expired: an explicit refresh() is never held back");
+            e.clock = java.time.Clock.offset(java.time.Clock.systemUTC(), Duration.ofMinutes(61));
+            reply(200, Map.of("token", sign(payload(Map.of()))));
+            check(e.check().isValid() && calls.size() == n + 2, "license_expired: after the hour check() asks again and picks up the renewal");
+            // A token that is still valid locally: the server's license_expired is reported until a fresh token arrives.
+            reply(200, Map.of("token", sign(payload(Map.of("refreshAfter", past)))));
+            e.refresh(null);
+            reply(403, Map.of("code", "license_expired", "message", "The license has expired."));
+            check(e.check().status() == Licensing.Status.Expired && e.evaluateLocal().status() == Licensing.Status.Expired && e.license() != null,
+                "license_expired on a locally valid token: Expired");
+            n = calls.size();
+            check(e.check().status() == Licensing.Status.Expired && calls.size() == n, "license_expired: no request within the hour");
+            e.clock = java.time.Clock.offset(java.time.Clock.systemUTC(), Duration.ofMinutes(122));
+            reply(403, Map.of("code", "license_expired", "message", "The license has expired."));
+            check(e.check().status() == Licensing.Status.Expired && calls.size() == n + 1, "license_expired: check() asks again after the hour");
+            reply(403, Map.of("code", "license_expired", "message", "The license has expired."));
+            check(ErrorCodes.LICENSE_EXPIRED.equals(e.consume().errorCode()) && e.license() != null, "consume: license_expired keeps the license");
+            e.clock = java.time.Clock.offset(java.time.Clock.systemUTC(), Duration.ofMinutes(183));
+            reply(200, Map.of("token", sign(payload(Map.of()))));
+            check(e.check().isValid(), "license_expired: valid again after a renewal");
 
             // Virtual machine detection never starts in the constructor, nor from the warm-up when detection is off or the answer is set.
             check(!VirtualMachines.started(), "no probe started by constructors or by clients with detection off / a fixed answer");

@@ -455,6 +455,70 @@ test('an app newer than the license is refused offline; new error codes reach th
   clock.done()
 })
 
+const licenseExpired = '{"code":"license_expired","message":"The license has expired."}'
+
+test('license_expired keeps the license, reports Expired and a renewal is picked up by the next check', async () => {
+  const h = harness()
+  h.reply(payload({ expiresAt: at(24).toISOString() }))
+  await h.client.activate('KEY')
+  h.setNow(at(48))   // expired offline and due for a refresh
+  h.replyRaw(403, licenseExpired)
+  let r = await h.client.check()
+  assert.equal(h.sent.at(-1).path, '/api/client/v2/refresh')
+  assert.deepEqual([r.status, r.valid, r.license !== null], ['Expired', false, true])   // kept: the device is still activated
+  assert.equal(h.client.lastServerMessage, 'The license has expired.')
+  h.setNow(at(49))   // an hour later
+  h.reply(payload({ issuedAt: at(48).toISOString(), expiresAt: at(400 * 24).toISOString(), refreshAfter: at(72).toISOString(), offlineUntil: at(32 * 24).toISOString() }))
+  r = await h.client.check()   // the vendor renewed: valid again without the key
+  assert.equal(r.valid, true)
+  assert.equal(h.sent.length, 3)
+  h.done()
+
+  // a token that hasn't expired by its own date: the server's answer counts, and every check asks again
+  const v = harness()
+  v.reply(payload())
+  await v.client.activate('KEY')
+  v.setNow(at(48))
+  v.replyRaw(403, licenseExpired)
+  assert.equal((await v.client.check()).status, 'Expired')
+  assert.equal(v.client.evaluateLocal().status, 'Expired')
+  v.setNow(at(49))
+  v.replyRaw(403, licenseExpired)
+  assert.equal((await v.client.check()).status, 'Expired')
+  assert.equal(v.sent.length, 3)
+  v.setNow(at(50))
+  v.reply(payload({ issuedAt: at(48).toISOString(), refreshAfter: at(72).toISOString(), offlineUntil: at(32 * 24).toISOString() }))
+  assert.equal((await v.client.check()).valid, true)
+  v.replyRaw(403, licenseExpired)   // consume keeps it too
+  assert.equal((await v.client.consume()).errorCode, 'license_expired')
+  assert.equal(v.client.evaluateLocal().status, 'Expired')
+  v.done()
+})
+
+test('after license_expired, check() asks the server at most hourly; refresh() and activate() are never held back', async () => {
+  const h = harness()
+  h.reply(payload({ expiresAt: at(24).toISOString() }))
+  await h.client.activate('KEY')
+  h.setNow(at(48))
+  h.replyRaw(403, licenseExpired)
+  assert.equal((await h.client.check()).status, 'Expired')
+  assert.equal(h.sent.length, 2)
+  h.setNow(new Date(at(49).getTime() - 60_000))
+  assert.equal((await h.client.check()).status, 'Expired')
+  assert.equal(h.sent.length, 2)   // within the hour: no request
+  h.setNow(at(49))
+  h.replyRaw(403, licenseExpired)
+  assert.equal((await h.client.check()).status, 'Expired')
+  assert.equal(h.sent.length, 3)   // an hour later: asked again
+  h.replyRaw(403, licenseExpired)
+  await h.client.refresh()
+  assert.equal(h.sent.length, 4)
+  h.reply(payload({ issuedAt: at(49).toISOString(), expiresAt: at(400 * 24).toISOString(), refreshAfter: at(72).toISOString(), offlineUntil: at(32 * 24).toISOString() }))
+  assert.equal((await h.client.activate('KEY')).success, true)
+  assert.equal((await h.client.check()).valid, true)
+  h.done()
+})
+
 test('a refusal without a message gets the fallback text; Retry-After becomes retryAfterSeconds', async () => {
   const v = load('error-messages.json')
   const h = harness()
