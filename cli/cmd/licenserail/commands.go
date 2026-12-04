@@ -389,12 +389,17 @@ func env(c *client, a args) error {
 		if a.arg(1) != "live" && a.arg(1) != "test" {
 			return errors.New("environment must be live or test")
 		}
-		c.cfg.Environment = a.arg(1)
+		// A CLI session can't use Live: switching anyway answered every later command with live_not_allowed (2026-12-04).
 		if a.arg(1) == "live" && !c.cfg.TokenIsKey {
-			fmt.Println("Note: CLI sessions work in Test. For Live, create a Live API key in the dashboard and run `licenserail login --token <key>`.")
+			return errors.New("CLI sessions work in Test only. For Live, create a Live API key in the dashboard (API keys page) and run `licenserail login --token lr_live_...`")
 		}
+		c.cfg.Environment = a.arg(1)
 		return c.cfg.save()
 	default:
+		if c.json {
+			c.print(map[string]interface{}{"environment": c.cfg.Environment})
+			return nil
+		}
 		fmt.Println(c.cfg.Environment)
 		return nil
 	}
@@ -447,6 +452,11 @@ func login(c *client, a args) error {
 	if err != nil {
 		return err
 	}
+	if email == "" { // the two-step login (--login-id, --code) doesn't repeat the address
+		if e, ok := res["email"].(string); ok {
+			email = e
+		}
+	}
 	c.cfg.Token, c.cfg.TokenIsKey, c.cfg.Email, c.cfg.Environment = fmt.Sprint(res["userToken"]), false, email, "test"
 	c.cfg.Tenants = nil
 	if list, ok := res["tenants"].([]interface{}); ok {
@@ -463,7 +473,11 @@ func login(c *client, a args) error {
 		c.print(res)
 		return nil
 	}
-	fmt.Printf("Signed in as %s (Test environment).\n", email)
+	if email != "" {
+		fmt.Printf("Signed in as %s (Test environment).\n", email)
+	} else {
+		fmt.Println("Signed in (Test environment).")
+	}
 	if key, ok := res["testApiKey"].(string); ok && key != "" {
 		fmt.Printf("Your organization was created. Test API key (shown once): %s\n", key)
 	}

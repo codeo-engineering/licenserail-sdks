@@ -304,8 +304,30 @@ func cell(v interface{}) string {
 	}
 }
 
+// jsonOutput is --json: errors are printed as JSON on stdout too, so a script or agent parses one format (they were plain text).
+var jsonOutput bool
+
 func fail(err error) {
 	var ae *apiError
+	if jsonOutput {
+		body := map[string]interface{}{"error": map[string]interface{}{"message": err.Error()}}
+		if errors.As(err, &ae) {
+			if _, ok := ae.Body["error"]; ok {
+				body = ae.Body
+			} else if len(ae.Body) > 0 {
+				body = map[string]interface{}{"error": ae.Body}
+			}
+			if er, ok := body["error"].(map[string]interface{}); ok {
+				er["status"] = ae.Status
+			}
+		}
+		out, _ := json.MarshalIndent(body, "", "  ")
+		fmt.Println(string(out))
+		if er, ok := body["error"].(map[string]interface{}); ok && (er["code"] == "approval_required" || er["code"] == "approval_pending") {
+			os.Exit(3)
+		}
+		os.Exit(1)
+	}
 	if errors.As(err, &ae) {
 		if er, ok := ae.Body["error"].(map[string]interface{}); ok && (er["code"] == "approval_required" || er["code"] == "approval_pending") {
 			fmt.Fprintf(os.Stderr, "This Live action needs a person's approval.\nApprove it here: %v\nThen run the same command again with --approval %v\n", er["approvalUrl"], er["approvalId"])
@@ -378,6 +400,7 @@ func main() {
 		usage()
 		return
 	}
+	jsonOutput = a.bools["json"]
 	if f := unknownFlag(a); f != "" {
 		fail(fmt.Errorf("unknown flag --%s (run `licenserail help`)", f))
 	}
