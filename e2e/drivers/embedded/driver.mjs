@@ -4,7 +4,7 @@ import { createLicenseClient, installationFingerprint } from '@codeo-solutions/l
 
 const e = process.env
 const [m, d, h, b] = (e.LR_DEVICE ?? '').split(',')
-const file = (k) => join(e.LR_STORAGE, { 'licenserail:token': 'license.lic', 'licenserail:lastSeen': 'license.seen' }[k])
+const file = (k) => join(e.LR_STORAGE, { 'licenserail:token': 'license.lic', 'licenserail:lastSeen': 'license.seen', 'licenserail:expired': 'license.expired' }[k])
 const client = createLicenseClient({
   apiUrl: e.LR_URL, product: e.LR_PRODUCT, publicKeyPem: readFileSync(e.LR_PUBLIC_KEY_FILE, 'utf8'), appVersion: '1.2.3', timeoutMs: Number(e.LR_TIMEOUT) * 1000, machineName: 'host',
   fingerprint: m ? { machineId: m, diskId: d, hostName: h, boardId: b, os: 'linux' }

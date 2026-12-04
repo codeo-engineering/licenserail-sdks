@@ -344,13 +344,15 @@ const scenarios = {
     await is(a, 'Valid', 'online after the extension')
   },
 
-  'an expired license is removed when the server says so': async ({ app, v }) => {
+  // Since 0.1.8 the SDKs keep the license file on license_expired (so a renewal is picked up and the app can say "expired",
+  // not "no license"); it reads Expired, also after a restart.
+  'an expired license reads Expired when the server says so': async ({ app, v }) => {
     const l = await v.license()
     const a = app()
     ok(await a.activate(l.key), 'activate')
     await api('PATCH', `/api/v2/licenses/${l.id}`, { expiresAt: new Date(Date.now() - 1000).toISOString() })
     await a.refresh()
-    await is(a, 'Missing', 'status')
+    await is(a, 'Expired', 'status')
   },
 
   'a changed license file is rejected': async ({ app, v }) => {
