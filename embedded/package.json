@@ -1,5 +1,5 @@
 {
-  "name": "@codeo-engineering/licenserail-embedded",
+  "name": "@codeo-solutions/licenserail-embedded",
   "version": "0.1.8",
   "description": "LicenseRail client core for apps inside a host platform (YouTrack apps, browser extensions, web apps): offline ES256 verification without WebCrypto, installation identity, activation, trials. No dependencies.",
   "license": "MIT",

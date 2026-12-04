@@ -5,9 +5,17 @@
 - Without **publish** it runs all SDK tests and the end-to-end tests, builds the package and keeps it as an artifact. Nothing is published.
 - With **publish** (from `main` only) it does the same and then publishes. A published version can't be replaced.
 
-**npm packages** are under the Codeo organization: `@codeo-engineering/licenserail`, `@codeo-engineering/licenserail-embedded`
-and `@codeo-engineering/licenserail-youtrack`. The unscoped `licenserail`, `licenserail-embedded` and `licenserail-youtrack` 0.1.0
-(2026-11-25, from a personal account) were a mistake and are removed. Nothing else is published yet.
+**npm packages** are under the Codeo Solutions organization (npm org `codeo-solutions`, created 2026-12-04):
+`@codeo-solutions/licenserail`, `@codeo-solutions/licenserail-embedded` and `@codeo-solutions/licenserail-youtrack`.
+
+- Up to 0.1.6 they were published as `@codeo-engineering/...`. Those stay on npm. After the first `@codeo-solutions` release,
+  deprecate them: `npm deprecate "@codeo-engineering/licenserail@*" "Moved to @codeo-solutions/licenserail"` (same for
+  `-embedded` and `-youtrack`).
+- The unscoped `licenserail`, `licenserail-embedded` and `licenserail-youtrack` 0.1.0 (2026-11-25, from a personal account) were
+  a mistake and were unpublished on 2026-11-26. Hold those names with the placeholders in `tools/npm-placeholders` so nobody
+  else can publish under them: `node tools/npm-placeholders/make.mjs`, then in each folder `npm publish` (signed in to npm as
+  a member of `codeo-solutions`), then `npm deprecate "<name>@*" "Use @codeo-solutions/<name>"`. A placeholder only throws
+  an error that names the scoped package.
 
 All packages share one version. `node tools/check-versions.mjs 0.1.0` lists the places that differ; the workflow runs it too.
 
@@ -18,7 +26,7 @@ environment `release` of this repository (Settings → Environments), with a req
 
 | Package | Account / setup | Secret in `release` |
 |---|---|---|
-| npm `@codeo-engineering/licenserail`, `-embedded`, `-youtrack` | npmjs.com, organization `codeo-engineering`; per package Settings → Trusted publishing → GitHub Actions: `codeo-engineering` / `licenserail-sdks`, workflow `release.yml`, environment `release`, **Allow npm publish** checked (set up 2026-12-01; a connection that hasn't published within 2 days expires and must be recreated). After the first trusted publish: Publishing access → "Require two-factor authentication and disallow tokens" and revoke the old token | none (`NPM_TOKEN` no longer used) |
+| npm `@codeo-solutions/licenserail`, `-embedded`, `-youtrack` | npmjs.com, organization `codeo-solutions`. Trusted publishing can only be set on a package that exists, so the first version of each package under the new scope is published once by hand (`npm publish --access public` from the built folder, signed in as a member of the org); then per package Settings → Trusted publishing → GitHub Actions: `codeo-engineering` / `licenserail-sdks`, workflow `release.yml`, environment `release`, **Allow npm publish** checked (set up 2026-12-01; a connection that hasn't published within 2 days expires and must be recreated). After the first trusted publish: Publishing access → "Require two-factor authentication and disallow tokens" and revoke the old token | none (`NPM_TOKEN` no longer used) |
 | NuGet `LicenseRail` | nuget.org; the account's user name in the repository variable `NUGET_USER`; Trusted Publishing policy: owner `codeo-engineering`, repository `licenserail-sdks`, workflow `release.yml`, environment `release`, push new packages, `LicenseRail*` (a private repository keeps it temporary for 7 days until the first publish) | none |
 | PyPI `licenserail` | pypi.org; pending trusted publisher: owner `codeo-engineering`, repository `licenserail-sdks`, workflow `release.yml`, environment `release` | none |
 | crates.io `licenserail` | crates.io (GitHub sign-in, verified email); token with publish-new and publish-update | `CARGO_REGISTRY_TOKEN` |

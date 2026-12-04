@@ -1,0 +1,17 @@
+{
+  "name": "licenserail",
+  "version": "0.1.1",
+  "description": "Placeholder. The LicenseRail package is @codeo-solutions/licenserail.",
+  "license": "MIT",
+  "author": "Codeo Solutions Limited",
+  "homepage": "https://licenserail.com",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/codeo-engineering/licenserail-sdks.git",
+    "directory": "tools/npm-placeholders"
+  },
+  "main": "index.js",
+  "files": [
+    "index.js"
+  ]
+}

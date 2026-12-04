@@ -9,6 +9,10 @@ when they are released).
 Published: none yet.
 
 - Swift and PHP: `startTrial` takes a device name like `activate` does (`startTrial(machineName:)`, `startTrial(?string $machineName)`); the computer's name stays the default
+- npm packages move to the Codeo Solutions organization: `@codeo-solutions/licenserail`, `@codeo-solutions/licenserail-embedded`,
+  `@codeo-solutions/licenserail-youtrack` (were `@codeo-engineering/...`, which get deprecated after the first release)
+- `tools/npm-placeholders`: placeholder packages that hold the unscoped names `licenserail`, `licenserail-embedded` and
+  `licenserail-youtrack` (unpublished on 2026-11-26 and free for anyone to take); each only throws an error naming the scoped package
 
 ## 0.1.7 — 2026-12-03
 

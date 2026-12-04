@@ -1,5 +1,5 @@
 {
-  "name": "@codeo-engineering/licenserail",
+  "name": "@codeo-solutions/licenserail",
   "version": "0.1.8",
   "description": "LicenseRail client SDK: offline license verification, activation, refresh, floating leases and the management API.",
   "license": "MIT",
