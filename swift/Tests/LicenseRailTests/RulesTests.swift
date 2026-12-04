@@ -529,4 +529,16 @@ final class RulesTests: XCTestCase {
             }
         }
     }
+
+    #if os(Linux)
+    /// Swift on Linux sent no ids at all before 2026-12-04, so every activation got device_not_identified.
+    func testLinuxFingerprintIsCollected() {
+        let fp = LicenseClient.collectFingerprint(vendor: "ten_x", product: "app")
+        XCTAssertEqual(fp.os, "linux")
+        XCTAssertNotEqual(fp.hostName, Licensing.unavailable, "the host name is always there")
+        if let id = try? String(contentsOfFile: "/etc/machine-id", encoding: .utf8), !id.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            XCTAssertNotEqual(fp.machineId, Licensing.unavailable)
+        }
+    }
+    #endif
 }

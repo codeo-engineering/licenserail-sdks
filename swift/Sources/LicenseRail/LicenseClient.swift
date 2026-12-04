@@ -430,6 +430,47 @@ public final class LicenseClient {
     }
     #endif
 
+    #if os(Linux)
+    /// The first readable, non-empty file of `paths`, trimmed; nil when none.
+    static func readFirst(_ paths: [String]) -> String? {
+        for path in paths {
+            if let text = try? String(contentsOfFile: path, encoding: .utf8) {
+                let t = text.trimmingCharacters(in: .whitespacesAndNewlines)
+                if !t.isEmpty { return t }
+            }
+        }
+        return nil
+    }
+
+    /// The root file system's UUID: its device from /proc/self/mountinfo, then `blkid -s UUID -o value <device>` (stdout only;
+    /// killed after 5 seconds), the same source as the Go and .NET SDKs. nil when unreadable.
+    static func rootVolumeUUID() -> String? {
+        guard let info = readFirst(["/proc/self/mountinfo"]) else { return nil }
+        for line in info.split(separator: "\n") {
+            let f = line.split(separator: " ").map(String.init)
+            guard f.count > 4, f[4] == "/", let dash = f.firstIndex(of: "-"), dash + 2 < f.count else { continue }
+            for blkid in ["/usr/sbin/blkid", "/sbin/blkid", "/usr/bin/blkid"] where FileManager.default.isExecutableFile(atPath: blkid) {
+                let p = Process()
+                p.executableURL = URL(fileURLWithPath: blkid)
+                p.arguments = ["-s", "UUID", "-o", "value", f[dash + 2]]
+                let out = Pipe()
+                p.standardOutput = out
+                p.standardError = FileHandle.nullDevice
+                p.standardInput = FileHandle.nullDevice
+                do { try p.run() } catch { return nil }
+                DispatchQueue.global().asyncAfter(deadline: .now() + 5) { if p.isRunning { p.terminate() } }
+                let data = out.fileHandleForReading.readDataToEndOfFile()
+                p.waitUntilExit()
+                guard p.terminationStatus == 0 else { return nil }
+                let uuid = String(data: data, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines)
+                return uuid?.isEmpty == false ? uuid : nil
+            }
+            return nil
+        }
+        return nil
+    }
+    #endif
+
     public static func collectFingerprint(vendor: String, product: String) -> Fingerprint {
         #if os(macOS)
         func ioreg(_ key: String) -> String? {
@@ -446,6 +487,18 @@ public final class LicenseClient {
         return Fingerprint(machineId: Licensing.hashComponent(vendor: vendor, product: product, part: "machine", raw: installId), diskId: Licensing.unavailable,
                            hostName: Licensing.hashComponent(vendor: vendor, product: product, part: "host", raw: UIDevice.current.model),
                            boardId: Licensing.unavailable, os: "ios")
+        #elseif os(Linux)
+        // The same sources as the Go and .NET SDKs, so one Linux machine gets the same fingerprint from every SDK. Before
+        // 2026-12-04 Swift on Linux sent no ids at all, so every activation was refused with device_not_identified.
+        var board = readFirst(["/sys/class/dmi/id/product_uuid"])
+        if let b = board, b.replacingOccurrences(of: "-", with: "").allSatisfy({ $0 == "0" || $0 == "F" || $0 == "f" }) {
+            board = nil // a placeholder some firmware reports instead of a real id
+        }
+        return Fingerprint(machineId: Licensing.hashComponent(vendor: vendor, product: product, part: "machine",
+                                                              raw: readFirst(["/etc/machine-id", "/var/lib/dbus/machine-id"])),
+                           diskId: Licensing.hashComponent(vendor: vendor, product: product, part: "disk", raw: rootVolumeUUID()),
+                           hostName: Licensing.hashComponent(vendor: vendor, product: product, part: "host", raw: ProcessInfo.processInfo.hostName),
+                           boardId: Licensing.hashComponent(vendor: vendor, product: product, part: "board", raw: board), os: "linux")
         #else
         return Fingerprint(machineId: Licensing.unavailable, diskId: Licensing.unavailable, hostName: Licensing.unavailable, boardId: Licensing.unavailable)
         #endif
