@@ -390,6 +390,15 @@ $check($net->check()->isValid() && $net->lastErrorCode === 'network', "check() o
 $replies = [[200, json_encode(['token' => $sign($payload([]))])]];
 $check($net->check()->isValid() && $net->lastErrorCode === null, 'a successful refresh clears lastErrorCode');
 
+// A suspension comes as a signed token, not an error: it is named, and cleared when the license is resumed.
+$replies = [[200, json_encode(['token' => $sign($payload(['suspended' => true]))])]];
+$net->refresh();
+$check($net->evaluateLocal()->status === 'Suspended' && $net->lastErrorCode === ErrorCodes::LICENSE_SUSPENDED
+    && $net->lastServerMessage === ErrorCodes::message(ErrorCodes::LICENSE_SUSPENDED), 'a suspension sets lastErrorCode and lastServerMessage');
+$replies = [[200, json_encode(['token' => $sign($payload([]))])]];
+$net->refresh();
+$check($net->evaluateLocal()->isValid() && $net->lastErrorCode === null && $net->lastServerMessage === null, 'a resumed license clears both');
+
 // The test-license warning: error_log, once per process, off with suppressTestLicenseWarning.
 $dir8 = sys_get_temp_dir() . '/licenserail-rules-' . bin2hex(random_bytes(4));
 $logFile = $dir8 . '-error.log';

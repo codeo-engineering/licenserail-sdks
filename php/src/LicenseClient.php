@@ -321,7 +321,13 @@ final class LicenseClient
                 'clientTime' => self::clientTime()]);
         $this->lastErrorCode = $ok ? null : ($data['code'] ?? ErrorCodes::NETWORK); // no answer from the license server: 'network'
         if ($ok) {
-            $this->saveIfValid($data['token'] ?? '');
+            $fresh = $data['token'] ?? '';
+            $this->saveIfValid($fresh);
+            // A suspension comes as a signed token, not an error: name it, so the app can say why (both were empty), and clear
+            // an older message once the license is fine again (it stayed after a successful refresh).
+            $suspended = (Licensing::verifyToken($fresh, $this->publicKey)['suspended'] ?? false) === true;
+            $this->lastErrorCode = $suspended ? ErrorCodes::LICENSE_SUSPENDED : null;
+            $this->lastServerMessage = $suspended ? ErrorCodes::message(ErrorCodes::LICENSE_SUSPENDED) : null;
         } else {
             $this->forgetIfRevoked($data, $token);
         }

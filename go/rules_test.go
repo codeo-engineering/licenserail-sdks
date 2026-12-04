@@ -879,6 +879,25 @@ func TestCheckReportsANetworkFailureInLastErrorCodeAndClearsItOnSuccess(t *testi
 	}
 }
 
+func TestASuspensionIsNamedAndClearedWhenResumed(t *testing.T) {
+	m, s, now := newMockServer(t), newSigner(t), testNow
+	m.respond("/api/client/v2/activate", 200, map[string]string{"token": s.sign(t, testPayload(nil))})
+	c := newTestClient(t, m, s, &now, nil)
+	c.Activate(context.Background(), "K-1", "")
+	// A suspension comes as a signed token, not an error.
+	m.respond("/api/client/v2/refresh", 200, map[string]string{"token": s.sign(t, testPayload(func(p *Payload) { p.Suspended = true }))})
+	c.Refresh(context.Background(), nil)
+	if r := c.EvaluateLocal(); r.Status != Suspended || c.LastErrorCode() != "license_suspended" ||
+		c.LastServerMessage != ErrorMessage("license_suspended", "") {
+		t.Errorf("suspended and named: %+v, %q, %q", r, c.LastErrorCode(), c.LastServerMessage)
+	}
+	m.respond("/api/client/v2/refresh", 200, map[string]string{"token": s.sign(t, testPayload(nil))})
+	c.Refresh(context.Background(), nil)
+	if r := c.EvaluateLocal(); r.Status != Valid || c.LastErrorCode() != "" || c.LastServerMessage != "" {
+		t.Errorf("resumed: both cleared: %+v, %q, %q", r, c.LastErrorCode(), c.LastServerMessage)
+	}
+}
+
 func TestTestLicenseWarningCanBeTurnedOff(t *testing.T) {
 	m, s, now := newMockServer(t), newSigner(t), testNow
 	m.respond("/api/client/v2/activate", 200, map[string]string{"token": s.sign(t, testPayload(func(p *Payload) { p.Test = true }))})

@@ -680,6 +680,25 @@ fn check_reports_network_and_a_success_clears_it() {
 }
 
 #[test]
+fn a_suspension_is_named_and_cleared_when_resumed() {
+    let now = Utc::now();
+    let server = MockServer::start();
+    server.respond("/api/client/v2/activate", 200, json!({ "token": sign(&payload_json(now, json!({}))) }));
+    let mut c = client(&server, "suspended", |_| {});
+    assert!(c.activate("K-1", None).success);
+    server.respond("/api/client/v2/refresh", 200, json!({ "token": sign(&payload_json(now, json!({ "suspended": true }))) }));
+    c.refresh(None).unwrap();
+    assert_eq!(c.evaluate_local().status, Status::Suspended);
+    assert_eq!(c.last_error_code(), Some("license_suspended"));
+    assert_eq!(c.last_server_message.as_deref(), Some(message("license_suspended")));
+    server.respond("/api/client/v2/refresh", 200, json!({ "token": sign(&payload_json(now, json!({}))) }));
+    c.refresh(None).unwrap();
+    assert!(c.evaluate_local().is_valid());
+    assert_eq!(c.last_error_code(), None);
+    assert_eq!(c.last_server_message, None);
+}
+
+#[test]
 fn version_length_and_whitespace() {
     assert!(is_version("\u{a0}2.0\u{a0}"), "NBSP is trimmed");
     assert!(is_version("\t3.1\n"));

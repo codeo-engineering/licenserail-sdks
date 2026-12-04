@@ -583,7 +583,17 @@ bool Client::refresh(const std::vector<std::string>& anomalies) {
     if (r.status == 0) { last_error_code_ = "network"; return false; }
     json j = json::parse(r.body, nullptr, false);
     last_error_code_ = is_ok(r.status) ? "" : text(j, "code", "error");
-    if (is_ok(r.status)) return save_if_valid(text(j, "token"));
+    if (is_ok(r.status)) {
+        std::string fresh = text(j, "token");
+        bool saved = save_if_valid(fresh);
+        // A suspension comes as a signed token, not an error: name it, so the app can say why (both were empty), and clear an older
+        // message once the license is fine again (it stayed after a successful refresh).
+        auto fresh_payload = verify_token(fresh, options_.public_key_pem);
+        bool suspended = fresh_payload && fresh_payload->suspended;
+        last_error_code_ = suspended ? "license_suspended" : "";
+        last_server_message_ = suspended ? error_message("license_suspended") : "";
+        return saved;
+    }
     forget_if_revoked(text(j, "code"), text(j, "message"), token);
     return false;
 }

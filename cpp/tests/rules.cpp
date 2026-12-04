@@ -438,6 +438,15 @@ static void client() {
     check(e.check().valid() && e.last_error_code() == "network", "network: check() reports it; the result is unchanged");
     replies.push_back(token_reply(json::object()));
     check(e.refresh() && e.last_error_code().empty(), "network: a successful refresh clears it");
+    // A suspension comes as a signed token, not an error: it is named in last_error_code/last_server_message; resumed, both cleared.
+    replies.push_back(token_reply({{"suspended", true}}));
+    e.refresh();
+    check(e.evaluate_local().status == Status::Suspended && e.last_error_code() == "license_suspended" &&
+              e.last_server_message() == error_message("license_suspended"),
+          "suspended: status, code and message");
+    // A field of its own: an identical token would be the one consume() above was refused for (license_expired), so Expired.
+    replies.push_back(token_reply({{"customer", "Resumed"}}));
+    check(e.refresh() && e.evaluate_local().valid() && e.last_error_code().empty() && e.last_server_message().empty(), "resumed: valid, both cleared");
     // license_expired survives a restart: the refused token is still locally valid, and a new process used to report it Valid
     // again until refreshAfter.
     std::filesystem::remove_all(dir, ec);

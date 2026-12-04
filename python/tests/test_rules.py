@@ -494,6 +494,21 @@ class Requests(unittest.TestCase):
         self.assertTrue(c.check().valid)
         self.assertIsNone(c.last_error_code)
 
+    def test_a_suspension_is_named_and_cleared_when_resumed(self):
+        self.server.responses["/api/client/v2/activate"] = (200, {"token": sign(payload())})
+        c = self.client()
+        c.activate("K-1")
+        self.server.responses["/api/client/v2/refresh"] = (200, {"token": sign(payload(suspended=True))})  # not an error
+        c.refresh()
+        self.assertEqual(c.evaluate_local().status, "Suspended")
+        self.assertEqual(c.last_error_code, "license_suspended")
+        self.assertEqual(c.last_server_message, error_message("license_suspended"))
+        self.server.responses["/api/client/v2/refresh"] = (200, {"token": sign(payload())})
+        c.refresh()
+        self.assertTrue(c.evaluate_local().valid)
+        self.assertIsNone(c.last_error_code)
+        self.assertIsNone(c.last_server_message)
+
     def test_refresh_body(self):
         self.server.responses["/api/client/v2/activate"] = (200, {"token": sign(payload())})
         c = self.client()

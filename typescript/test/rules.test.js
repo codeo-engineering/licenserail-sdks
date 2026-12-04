@@ -567,6 +567,23 @@ test('a check() that cannot reach the server says network until a refresh succee
   h.done()
 })
 
+test('a suspension is named and cleared when resumed', async () => {
+  const h = harness()
+  h.reply(payload())
+  await h.client.activate('KEY')
+  h.reply(payload({ suspended: true }))   // a suspension comes as a signed token, not an error
+  await h.client.refresh()
+  assert.equal(h.client.evaluateLocal().status, 'Suspended')
+  assert.equal(h.client.lastErrorCode, 'license_suspended')
+  assert.equal(h.client.lastServerMessage, errorMessage('license_suspended'))
+  h.reply(payload())
+  await h.client.refresh()
+  assert.equal(h.client.evaluateLocal().valid, true)
+  assert.equal(h.client.lastErrorCode, null)
+  assert.equal(h.client.lastServerMessage, null)
+  h.done()
+})
+
 test('a refusal without a message gets the fallback text; Retry-After becomes retryAfterSeconds', async () => {
   const v = load('error-messages.json')
   const h = harness()

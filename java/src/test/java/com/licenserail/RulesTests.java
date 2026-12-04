@@ -549,6 +549,20 @@ public final class RulesTests {
             reply(200, Map.of("token", sign(payload(Map.of()))));
             check(net.check().isValid() && net.lastErrorCode() == null, "a successful refresh clears lastErrorCode");
 
+            // A suspension (a signed token, not an error) is named in lastErrorCode/lastServerMessage; resumed, both are cleared.
+            Path storage9 = Files.createTempDirectory("licenserail-rules");
+            LicenseClient sus = new LicenseClient(LicenseOptions.builder().serverUrl(url).vendor("ten_x").product("app").publicKeyPem(pem)
+                .detectVirtualMachine(false).storageDir(storage9).fingerprint(() -> DEVICE).build());
+            reply(200, Map.of("token", sign(payload(Map.of()))));
+            sus.activate("LR-TEST");
+            reply(200, Map.of("token", sign(payload(Map.of("suspended", true)))));
+            sus.refresh(null);
+            check(sus.evaluateLocal().status() == Licensing.Status.Suspended && ErrorCodes.LICENSE_SUSPENDED.equals(sus.lastErrorCode())
+                && ErrorCodes.message(ErrorCodes.LICENSE_SUSPENDED).equals(sus.lastServerMessage()), "suspended: status, code and message");
+            reply(200, Map.of("token", sign(payload(Map.of()))));
+            sus.refresh(null);
+            check(sus.evaluateLocal().isValid() && sus.lastErrorCode() == null && sus.lastServerMessage() == null, "resumed: valid, both cleared");
+
             // The test-license warning: System.err, once per process, off with suppressTestLicenseWarning.
             Path storage8 = Files.createTempDirectory("licenserail-rules");
             LicenseOptions.Builder tb = LicenseOptions.builder().serverUrl(url).vendor("ten_x").product("app").publicKeyPem(pem)

@@ -542,7 +542,15 @@ func (c *Client) Refresh(ctx context.Context, anomalies []string) error {
 	}
 	if resp.ok {
 		if c.saveIfValid(resp.Token) {
-			c.setLastErrorCode("")
+			// A suspension comes as a signed token, not an error: name it, so the app can say why (both were empty), and clear
+			// an older message once the license is fine again (it stayed after a successful refresh).
+			if p := VerifyToken(resp.Token, c.key); p != nil && p.Suspended {
+				c.setLastErrorCode("license_suspended")
+				c.LastServerMessage = ErrorMessage("license_suspended", "")
+			} else {
+				c.setLastErrorCode("")
+				c.LastServerMessage = ""
+			}
 		} else {
 			c.setLastErrorCode("invalid_token")
 		}

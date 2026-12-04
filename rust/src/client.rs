@@ -467,8 +467,13 @@ impl LicenseClient {
             }
         };
         if success {
-            self.last_error_code = None;
-            self.save_if_valid(v["token"].as_str().unwrap_or(""));
+            let fresh = v["token"].as_str().unwrap_or("");
+            self.save_if_valid(fresh);
+            // A suspension comes as a signed token, not an error: name it, so the app can say why (both were empty), and clear
+            // an older message once the license is fine again (it stayed after a successful refresh).
+            let suspended = verify_token(fresh, &self.key).map_or(false, |p| p.suspended);
+            self.last_error_code = suspended.then(|| "license_suspended".to_string());
+            self.last_server_message = suspended.then(|| error_message("license_suspended", None));
         } else {
             self.last_error_code = Some(v["code"].as_str().filter(|c| !c.is_empty()).unwrap_or("network").to_string());
             self.forget_if_revoked(&v, &token);

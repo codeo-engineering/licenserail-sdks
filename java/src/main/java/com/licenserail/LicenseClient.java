@@ -279,8 +279,15 @@ public final class LicenseClient {
             throw e;
         }
         lastErrorCode = r.get("error") == null ? null : (String) r.get("code");
-        if (r.get("error") == null) saveIfValid(r.get("token"));
-        else forgetIfRevoked(r, token);
+        if (r.get("error") == null) {
+            saveIfValid(r.get("token"));
+            // A suspension comes as a signed token, not an error: name it, so the app can say why (both were empty), and clear
+            // an older message once the license is fine again (it stayed after a successful refresh).
+            Map<String, Object> fresh = r.get("token") instanceof String s ? Licensing.verifyToken(s, key) : null;
+            boolean suspended = fresh != null && Boolean.TRUE.equals(fresh.get("suspended"));
+            lastErrorCode = suspended ? ErrorCodes.LICENSE_SUSPENDED : null;
+            lastServerMessage = suspended ? ErrorCodes.message(ErrorCodes.LICENSE_SUSPENDED) : null;
+        } else forgetIfRevoked(r, token);
     }
 
     /**

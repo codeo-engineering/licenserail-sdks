@@ -447,8 +447,14 @@ export class LicenseClient {
     const r = await this.post(floating ? '/api/client/v2/floating/heartbeat' : '/api/client/v2/refresh',
       { token, fingerprint: this.fingerprint(), appVersion: this.options.appVersion ?? null, anomalies: anomalies ?? null, clientTime: this.clientTime() })
     this.lastErrorCode = r.ok ? null : r.error?.code ?? ERROR_CODES.network   // no code: not the license server's answer
-    if (r.ok) this.saveIfValid(r.token!)
-    else if (removesLicense(r)) {
+    if (r.ok) {
+      this.saveIfValid(r.token!)
+      // A suspension comes as a signed token, not an error: name it, so the app can say why (both were empty), and clear
+      // an older message once the license is fine again (it stayed after a successful refresh).
+      const suspended = verifyToken(r.token!, this.key)?.suspended === true
+      this.lastErrorCode = suspended ? ERROR_CODES.licenseSuspended : null
+      this.lastServerMessage = suspended ? errorMessage(ERROR_CODES.licenseSuspended) : null
+    } else if (removesLicense(r)) {
       this.clear()
       this.lastServerMessage = r.error!.message
     } else if (r.error) {

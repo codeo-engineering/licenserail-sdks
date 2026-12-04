@@ -484,7 +484,13 @@ class LicenseClient:
                                "clientTime": self._client_time()})
         self.last_error_code = None if ok else (data.get("code") or "network")  # no code: not the license server's answer
         if ok:
-            self._save_if_valid(data.get("token", ""))
+            fresh = data.get("token", "")
+            self._save_if_valid(fresh)
+            # A suspension comes as a signed token, not an error: name it, so the app can say why (both were empty), and clear
+            # an older message once the license is fine again (it stayed after a successful refresh).
+            suspended = (verify_token(fresh, self._key) or {}).get("suspended") is True
+            self.last_error_code = "license_suspended" if suspended else None
+            self.last_server_message = error_message("license_suspended") if suspended else None
         else:
             self._forget_if_revoked(data, token)
 

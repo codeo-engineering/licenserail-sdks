@@ -30,6 +30,7 @@ Published: none yet.
 - Swift on Linux collects a fingerprint (machine-id, DMI product UUID, root volume UUID via blkid, host name: the Go and .NET sources); it sent no ids, so every activation was refused with `device_not_identified`. Swift tests now also run here on Linux in Docker (18/18)
 - All SDKs: a `license_expired` refusal is stored next to the license (`license.expired`: sha256 of the token and the time), so a restart keeps the license Expired; it used to be held only in memory, and a new process reported the refused token Valid until refreshAfter. .NET: an app restarted with a floating seat keeps heartbeating (the heartbeat started only in ActivateAsync, so the lease ran out while the app ran)
 - CLI: with `--json` errors are JSON on stdout too (`{"error": {code, message, status}}`, exit 1; approvals exit 3), and `env show` prints JSON; `env use live` with a CLI session is refused with the way to Live (it switched, then every command failed with `live_not_allowed`); the two-step login no longer prints "Signed in as  "
+- All SDKs: a suspension (a signed token marked suspended) sets the last error code to `license_suspended` and the last server message to the suspension text, so the app can say why (both were empty); a good refresh clears both (the old message stayed)
 
 ## 0.1.7 — 2026-12-03
 

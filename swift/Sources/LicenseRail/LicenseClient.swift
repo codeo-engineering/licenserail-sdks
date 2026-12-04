@@ -226,7 +226,15 @@ public final class LicenseClient {
         }
         let code = data["code"] as? String ?? ""
         lastErrorCode = ok ? nil : code
-        if ok { _ = saveIfValid(data["token"] as? String ?? "") }
+        if ok {
+            let fresh = data["token"] as? String ?? ""
+            _ = saveIfValid(fresh)
+            // A suspension comes as a signed token, not an error: name it, so the app can say why (both were empty), and clear
+            // an older message once the license is fine again (it stayed after a successful refresh).
+            let suspended = Licensing.verify(token: fresh, key: key)?.suspended == true
+            lastErrorCode = suspended ? "license_suspended" : nil
+            lastServerMessage = suspended ? Licensing.errorMessage(code: "license_suspended") : nil
+        }
         else { forgetIfRevoked(data, token: token) }
     }
 

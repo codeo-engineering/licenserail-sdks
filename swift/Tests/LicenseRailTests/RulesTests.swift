@@ -528,6 +528,26 @@ final class RulesTests: XCTestCase {
                                              publicKeyPEM: signer.publicKey.pemRepresentation).suppressTestLicenseWarning, "warns by default")
     }
 
+    /// A suspension comes as a signed token, not an error: it is named in lastErrorCode/lastServerMessage; resumed, both are cleared.
+    func testASuspensionIsNamedAndClearedWhenResumed() async throws {
+        let server = Server()
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("licenserail-rules-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let c = try client(server, dir: dir, virtualMachine: true, detect: false)
+        server.replies.append((200, ["token": try sign([:])]))
+        _ = await c.activate(licenseKey: "LR-TEST")
+        server.replies.append((200, ["token": try sign(["suspended": true])]))
+        try await c.refresh()
+        XCTAssertEqual(c.evaluateLocal().status, .suspended)
+        XCTAssertEqual(c.lastErrorCode, "license_suspended")
+        XCTAssertEqual(c.lastServerMessage, Licensing.errorMessage(code: "license_suspended"))
+        server.replies.append((200, ["token": try sign([:])]))
+        try await c.refresh()
+        XCTAssertTrue(c.evaluateLocal().isValid)
+        XCTAssertNil(c.lastErrorCode)
+        XCTAssertNil(c.lastServerMessage)
+    }
+
     /// The portable SHA-256/HMAC (platforms without CryptoKit or swift-crypto) agrees with the crypto library.
     /// Every server code and client code has exactly the shared English text (test-vectors/error-messages.json), and nothing else.
     func testErrorMessagesMatchTheSharedTable() throws {
