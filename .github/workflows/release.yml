@@ -179,6 +179,7 @@ jobs:
     if: ${{ !failure() && !cancelled() && (inputs.package == 'crates') }}
     runs-on: ubuntu-latest
     environment: ${{ inputs.publish && 'release' || '' }}
+    permissions: { contents: read, id-token: write } # trusted publishing: a short-lived crates.io token, no stored secret
     defaults: { run: { working-directory: rust } }
     steps:
       - uses: actions/checkout@v5
@@ -187,9 +188,12 @@ jobs:
       - uses: actions/upload-artifact@v4
         with: { name: crates, path: rust/target/package/*.crate, if-no-files-found: error }
       - if: inputs.publish
+        id: crates-auth
+        uses: rust-lang/crates-io-auth-action@v1
+      - if: inputs.publish
         run: cargo publish
         env:
-          CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
+          CARGO_REGISTRY_TOKEN: ${{ steps.crates-auth.outputs.token }}
 
   maven:
     needs: [tests, e2e]
