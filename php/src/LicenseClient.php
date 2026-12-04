@@ -295,8 +295,11 @@ final class LicenseClient
         }
     }
 
-    /** Starts (or gets back) this site's keyless trial (needs the keyId option); stored and checked like a license, kind 'trial'. */
-    public function startTrial(): ActivationResult
+    /**
+     * Starts (or gets back) this site's keyless trial (needs the keyId option); stored and checked like a license, kind 'trial'.
+     * $machineName is the name shown to the vendor; the server's host name by default.
+     */
+    public function startTrial(?string $machineName = null): ActivationResult
     {
         if ($this->keyId === null || trim($this->keyId) === '') {
             return new ActivationResult(false, 'Set the keyId option to start a trial.', ErrorCodes::BAD_REQUEST);
@@ -304,7 +307,7 @@ final class LicenseClient
         if (!Licensing::matches($this->fingerprint, $this->fingerprint)) {
             return new ActivationResult(false, "This device can't be identified, so a trial can't start on it.", ErrorCodes::DEVICE_NOT_IDENTIFIED);
         }
-        $body = ['keyId' => $this->keyId, 'product' => $this->product, 'fingerprint' => $this->fingerprint, 'machineName' => (string) gethostname(),
+        $body = ['keyId' => $this->keyId, 'product' => $this->product, 'fingerprint' => $this->fingerprint, 'machineName' => $machineName ?? (string) gethostname(),
             'appVersion' => $this->appVersion];
         if ($this->virtualMachine() !== null) {
             $body['virtualMachine'] = $this->virtualMachine();

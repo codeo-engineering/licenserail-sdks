@@ -214,15 +214,16 @@ public final class LicenseClient {
 
     /// Starts (or gets back) this device's keyless trial (needs `keyId` in the options). The trial token is stored and checked like a
     /// license (`isTrial`, the token's `trial: true`); it ends at `expiresAt` and is never refreshed. A keyed license of kind "trial"
-    /// refreshes and deactivates like any license.
-    public func startTrial() async -> ActivationResult {
+    /// refreshes and deactivates like any license. `machineName` is the device name shown to the vendor; the computer's name by
+    /// default (pass your own, for example an empty string, to send less personal data).
+    public func startTrial(machineName: String? = nil) async -> ActivationResult {
         guard let keyId = options.keyId, !keyId.trimmingCharacters(in: .whitespaces).isEmpty else {
             return ActivationResult(success: false, errorCode: "bad_request", message: "Set keyId in the options to start a trial.")
         }
         guard fp.matches(fp) else {
             return ActivationResult(success: false, errorCode: "device_not_identified", message: "This device can't be identified, so a trial can't start on it.")
         }
-        var body: [String: Any] = ["keyId": keyId, "product": options.product, "fingerprint": fpJSON(), "machineName": ProcessInfo.processInfo.hostName,
+        var body: [String: Any] = ["keyId": keyId, "product": options.product, "fingerprint": fpJSON(), "machineName": machineName ?? ProcessInfo.processInfo.hostName,
                                    "clientTime": LicenseClient.clientTime()]
         body["appVersion"] = options.appVersion
         body["virtualMachine"] = await virtualMachineField()
