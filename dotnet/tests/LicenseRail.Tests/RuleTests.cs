@@ -667,6 +667,24 @@ public class RuleTests
     }
 
     [Fact]
+    public async Task A_suspension_is_named_and_cleared_when_resumed()
+    {
+        using var h = new Harness();
+        h.Reply(Payload());
+        await h.Client.ActivateAsync("KEY");
+        h.Reply(Payload(p => p with { Suspended = true }));
+        await h.Client.RefreshAsync();
+        Assert.Equal(LicenseStatus.Suspended, h.Client.EvaluateLocal().Status);
+        Assert.Equal(ErrorCodes.LicenseSuspended, h.Client.LastErrorCode);
+        Assert.Equal(ErrorCodes.Message(ErrorCodes.LicenseSuspended), h.Client.LastServerMessage);
+        h.Reply(Payload());
+        await h.Client.RefreshAsync();
+        Assert.True(h.Client.EvaluateLocal().IsValid);
+        Assert.Null(h.Client.LastErrorCode);
+        Assert.Null(h.Client.LastServerMessage);
+    }
+
+    [Fact]
     public async Task LicenseExpiredSurvivesARestart()
     {
         // The refused token is still locally valid: a restart used to turn it Valid again until refreshAfter.

@@ -462,7 +462,14 @@ public sealed class LicenseClient : IDisposable
             new { token, fingerprint = _fingerprint.Value, appVersion = _options.AppVersion, anomalies, clientTime = ClientTime }, ct).ConfigureAwait(false);
         LastErrorCode = ok ? null : error?.Code ?? ErrorCodes.Network; // no code: not the license server's answer
         if (ok)
+        {
             SaveIfValid(fresh!);
+            // A suspension comes as a signed token, not an error: name it, so the app can say why (both were empty), and clear
+            // an older message once the license is fine again (it stayed after a successful refresh).
+            bool suspended = LicenseToken.Verify(fresh!, _key)?.Suspended == true;
+            LastErrorCode = suspended ? ErrorCodes.LicenseSuspended : null;
+            LastServerMessage = suspended ? ErrorCodes.Message(ErrorCodes.LicenseSuspended) : null;
+        }
         else if (IsRevoking(error))
         {
             Delete("license.lic");
