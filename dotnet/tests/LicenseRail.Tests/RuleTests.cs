@@ -229,7 +229,13 @@ public class RuleTests
 
         public Harness(bool? vmOverride = null, bool detect = true, bool detected = true, string? keyId = "kid-1")
         {
-            Client = new LicenseClient(new LicenseClientOptions
+            Client = NewClient(vmOverride, detect, detected, keyId);
+        }
+
+        /// <summary>Another client on the same storage, server and clock: the app started again.</summary>
+        public LicenseClient NewClient(bool? vmOverride = null, bool detect = true, bool detected = true, string? keyId = "kid-1")
+        {
+            return new LicenseClient(new LicenseClientOptions
             {
                 ServerUrl = new Uri("https://api.example/"), Vendor = "ten_x", Product = "app", PublicKeyPem = Key.ExportSubjectPublicKeyInfoPem(),
                 KeyId = keyId, StorageDirectory = Dir, AppVersion = "2.0.0", MachineName = "PC", VirtualMachine = vmOverride, DetectVirtualMachine = detect,
@@ -645,6 +651,45 @@ public class RuleTests
         h.Reply(HttpStatusCode.Forbidden, LicenseExpiredReply);
         Assert.Equal(ErrorCodes.LicenseExpired, (await h.Client.ConsumeAsync()).ErrorCode);
         Assert.Equal(LicenseStatus.Expired, h.Client.EvaluateLocal().Status);
+    }
+
+    [Fact]
+    public async Task A_restarted_app_keeps_heartbeating_its_floating_seat()
+    {
+        // The heartbeat used to start only in ActivateAsync, so after a restart the lease ran out while the app was running.
+        using var h = new Harness();
+        h.Reply(Payload(p => p with { Floating = true, OfflineUntil = T0.AddMinutes(5), LeaseExpiresAt = T0.AddMinutes(5) }));
+        await h.Client.ActivateAsync("KEY");
+        using var restarted = h.NewClient();
+        Assert.True((await restarted.CheckAsync()).IsValid);
+        var timer = typeof(LicenseClient).GetField("_heartbeat", System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance)!;
+        Assert.NotNull(timer.GetValue(restarted));
+    }
+
+    [Fact]
+    public async Task LicenseExpiredSurvivesARestart()
+    {
+        // The refused token is still locally valid: a restart used to turn it Valid again until refreshAfter.
+        using var h = new Harness();
+        h.Reply(Payload());
+        await h.Client.ActivateAsync("KEY");
+        h.Clock.Now = T0.AddDays(2);
+        h.Reply(HttpStatusCode.Forbidden, LicenseExpiredReply);
+        Assert.Equal(LicenseStatus.Expired, (await h.Client.CheckAsync()).Status);
+        h.Reply(HttpStatusCode.Forbidden, LicenseExpiredReply);
+        h.Reply(Payload(p => p with { IssuedAt = T0.AddDays(2), RefreshAfter = T0.AddDays(3), OfflineUntil = T0.AddDays(32) }));
+        using (var restarted = h.NewClient())
+        {
+            Assert.Equal(LicenseStatus.Expired, restarted.EvaluateLocal().Status);
+            Assert.Equal(LicenseStatus.Expired, (await restarted.CheckAsync()).Status);
+            Assert.Equal(2, h.Server.Requests.Count); // within the hour: no request from the new process either
+            h.Clock.Now = T0.AddDays(2).AddHours(1);
+            Assert.Equal(LicenseStatus.Expired, (await restarted.CheckAsync()).Status); // asked again
+            h.Clock.Now = T0.AddDays(2).AddHours(2);
+            Assert.True((await restarted.CheckAsync()).IsValid); // renewed: the fresh token ends it
+        }
+        using var again = h.NewClient();
+        Assert.True(again.EvaluateLocal().IsValid);
     }
 
     [Fact]

@@ -206,6 +206,8 @@ public sealed class LicenseClient : IDisposable
             return Current = new(LicenseStatus.Missing, null);
         LicensePayload? payload = LicenseToken.Verify(token, _key);
         DateTimeOffset now = _clock.GetUtcNow();
+        if (_expired is null && StoredExpiredAnswer(token) is { } at)
+            _expired = new(token, at); // refused as expired before this process started
         DateTimeOffset? lastSeen = DecodeHistory(Read("license.seen"));
         LicenseEvaluation e = LicenseEvaluator.Evaluate(payload, _options.Product, _fingerprint.Value, now, lastSeen, _options.AppVersion);
         if (e.Status == LicenseStatus.Valid && _expired?.Token == token) // the server said license_expired: valid only after a renewal
@@ -237,6 +239,9 @@ public sealed class LicenseClient : IDisposable
             }
             state = EvaluateLocal();
         }
+        // A floating seat held from an earlier run needs its heartbeat too, not only one taken by ActivateAsync in this process.
+        if (state.IsValid && state.License?.IsFloating == true && _heartbeat is null)
+            StartHeartbeat();
         if (state.License?.IsTest == true && !_options.SuppressTestLicenseWarning && Interlocked.Exchange(ref _warnedTest, 1) == 0)
             Console.Error.WriteLine("[licenserail] Test license: not for production use.");
         return state;
@@ -503,8 +508,26 @@ public sealed class LicenseClient : IDisposable
         {
             _expired = new(token, _clock.GetUtcNow());
             LastServerMessage = error.Message;
+            // Kept next to the license, so a restart doesn't turn the refused token Valid again until refreshAfter (2026-12-04).
+            Write("license.expired", JsonSerializer.Serialize(new { token = TokenHash(token), at = _expired.At.ToUnixTimeSeconds() }));
         }
     }
+
+    /// <summary>When the stored token was refused with license_expired, from <c>license.expired</c>; null for another token.</summary>
+    private DateTimeOffset? StoredExpiredAnswer(string token)
+    {
+        try
+        {
+            if (Read("license.expired") is not { } raw) return null;
+            using JsonDocument d = JsonDocument.Parse(raw);
+            return d.RootElement.GetProperty("token").GetString() == TokenHash(token)
+                ? DateTimeOffset.FromUnixTimeSeconds(d.RootElement.GetProperty("at").GetInt64())
+                : null;
+        }
+        catch (Exception) { return null; }
+    }
+
+    private static string TokenHash(string token) => Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(token))).ToLowerInvariant();
 
     /// <summary>
     /// Expired after a license_expired answer for this very token less than <see cref="ExpiredRetryInterval"/> ago: CheckAsync
