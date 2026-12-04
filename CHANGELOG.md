@@ -8,6 +8,7 @@ when they are released).
 
 Published: none yet.
 
+- PHP (WordPress): the license, its history and the install id are stored in the site's options instead of `wp-content/uploads/licenserail`, which web servers often serve to anyone (exposing the license token); files left there by earlier versions are moved into options and deleted on first use, keeping the same device identity. `storageDir` still stores files where you choose
 - Swift and PHP: `startTrial` takes a device name like `activate` does (`startTrial(machineName:)`, `startTrial(?string $machineName)`); the computer's name stays the default
 - npm packages move to the Codeo Solutions organization: `@codeo-solutions/licenserail`, `@codeo-solutions/licenserail-embedded`,
   `@codeo-solutions/licenserail-youtrack` (were `@codeo-engineering/...`, which get deprecated after the first release)

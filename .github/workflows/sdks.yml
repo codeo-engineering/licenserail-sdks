@@ -139,6 +139,7 @@ jobs:
         with: { php-version: '8.1', extensions: openssl, mbstring }
       - run: php tests/vectors.php
       - run: php tests/rules.php
+      - run: php tests/wordpress.php
 
   cli:
     runs-on: ubuntu-latest

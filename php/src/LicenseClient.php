@@ -67,7 +67,8 @@ final class License
 
 /**
  * Licensing for PHP apps and WordPress plugins. Licenses are per site by default: the fingerprint is built from the site's
- * host and an install id stored next to the license, so a copied plugin folder on another site doesn't validate.
+ * host and an install id stored with the license, so a copied plugin folder on another site doesn't validate. In WordPress the
+ * license is stored in the site's options (database), never in a folder the web server could serve; elsewhere in storageDir.
  * Needs only the public key; never ship an API key.
  */
 final class LicenseClient
@@ -78,6 +79,8 @@ final class LicenseClient
     private string $product;
     private string $publicKey;
     private string $dir;
+    /** WordPress: option name prefix the license is stored under (no storageDir given); null stores files in $dir. */
+    private ?string $optionPrefix = null;
     private ?string $appVersion;
     private bool $refreshOnStartup;
     private ?array $fingerprint;
@@ -119,8 +122,11 @@ final class LicenseClient
         $this->virtualMachine = $options['virtualMachine'] ?? null;
         $this->detectVirtualMachine = $options['detectVirtualMachine'] ?? false; // server-side: off by default (license-rules.md)
         $this->transport = $options['transport'] ?? null;
-        $default = function_exists('wp_upload_dir') ? wp_upload_dir()['basedir'] . '/licenserail/' . $this->product : sys_get_temp_dir() . '/licenserail/' . $this->product;
-        $this->dir = $options['storageDir'] ?? $default;
+        $this->dir = $options['storageDir'] ?? sys_get_temp_dir() . '/licenserail/' . $this->product;
+        if (!isset($options['storageDir']) && function_exists('get_option') && function_exists('update_option')) {
+            $this->optionPrefix = 'licenserail_' . preg_replace('/[^a-z0-9_-]/', '_', strtolower($this->vendor . '_' . $this->product)) . '_';
+            $this->moveFromUploads();
+        }
         $this->fingerprint = $options['fingerprint'] ?? $this->siteFingerprint($options['siteUrl'] ?? null);
     }
 
@@ -130,12 +136,14 @@ final class LicenseClient
         $url = $siteUrl ?? (function_exists('home_url') ? home_url() : ($_SERVER['HTTP_HOST'] ?? gethostname()));
         $host = strtolower((string) (parse_url(str_contains((string) $url, '://') ? (string) $url : 'https://' . $url, PHP_URL_HOST) ?: $url));
         $host = preg_replace('/^www\./', '', $host);
-        $installFile = $this->dir . '/install.id';
-        $install = is_file($installFile) ? trim((string) file_get_contents($installFile)) : '';
+        $install = $this->read('install.id') ?? '';
         if ($install === '') {
             $install = function_exists('wp_salt') ? hash('sha256', wp_salt('auth') . $host) : bin2hex(random_bytes(16));
-            @mkdir($this->dir, 0700, true);
-            @file_put_contents($installFile, $install);
+            try {
+                $this->write('install.id', $install);
+            } catch (\Throwable) {
+                // not writable: the WordPress install id is derived again next time; elsewhere the license won't survive a restart
+            }
         }
         return [
             'machineId' => Licensing::hashComponent($this->vendor, $this->product, 'machine', $install),
@@ -245,7 +253,7 @@ final class LicenseClient
         }
         $p = Licensing::verifyToken($token, $this->publicKey);
         if ($p !== null && (new License($p))->isTrial()) { // a trial has no seat to free
-            @unlink($this->dir . '/license.lic');
+            $this->remove('license.lic');
             return new ActivationResult(true, 'The license has been removed from this site.');
         }
         $floating = ($p['floating'] ?? false) === true;
@@ -257,7 +265,7 @@ final class LicenseClient
         if (!$ok && !in_array($code, Licensing::REVOKING_CODES, true)) {
             return new ActivationResult(false, $data['message'] ?? 'Server error.', $code);
         }
-        @unlink($this->dir . '/license.lic');
+        $this->remove('license.lic');
         return new ActivationResult(true, 'The license has been removed from this site.');
     }
 
@@ -290,7 +298,7 @@ final class LicenseClient
     {
         $code = $data['code'] ?? null;
         if ($data !== null && (in_array($code, Licensing::REVOKING_CODES, true) || $code === ErrorCodes::LEASE_EXPIRED)) {
-            @unlink($this->dir . '/license.lic');
+            $this->remove('license.lic');
             $this->lastServerMessage = $data['message'] ?? null;
         }
     }
@@ -477,16 +485,68 @@ final class LicenseClient
 
     private function read(string $name): ?string
     {
-        $f = $this->dir . '/' . $name;
-        $v = is_file($f) ? trim((string) file_get_contents($f)) : '';
+        if ($this->optionPrefix !== null) {
+            $v = get_option($this->optionPrefix . str_replace('.', '_', $name), '');
+            $v = is_string($v) ? trim($v) : '';
+        } else {
+            $f = $this->dir . '/' . $name;
+            $v = is_file($f) ? trim((string) file_get_contents($f)) : '';
+        }
         return $v === '' ? null : $v;
     }
 
     private function write(string $name, string $value): void
     {
+        if ($this->optionPrefix !== null) {
+            update_option($this->optionPrefix . str_replace('.', '_', $name), $value, false); // not autoloaded
+            return;
+        }
         if (!is_dir($this->dir)) {
             mkdir($this->dir, 0700, true);
         }
-        file_put_contents($this->dir . '/' . $name, $value);
+        $f = $this->dir . '/' . $name;
+        file_put_contents($f, $value);
+        @chmod($f, 0600);
+    }
+
+    private function remove(string $name): void
+    {
+        if ($this->optionPrefix !== null) {
+            if (function_exists('delete_option')) {
+                delete_option($this->optionPrefix . str_replace('.', '_', $name));
+            } else {
+                update_option($this->optionPrefix . str_replace('.', '_', $name), '', false);
+            }
+            return;
+        }
+        @unlink($this->dir . '/' . $name);
+    }
+
+    /**
+     * SDK 0.1.7 and older stored the license in wp-content/uploads/licenserail/<product>, which web servers often serve to anyone.
+     * Moves those files into options (keeping the install id, so the site stays the same device) and deletes them.
+     */
+    private function moveFromUploads(): void
+    {
+        if (!function_exists('wp_upload_dir')) {
+            return;
+        }
+        $base = (string) (wp_upload_dir()['basedir'] ?? '');
+        $old = $base . '/licenserail/' . $this->product;
+        if ($base === '' || !is_dir($old)) {
+            return;
+        }
+        foreach (['license.lic', 'license.seen', 'install.id'] as $name) {
+            $f = $old . '/' . $name;
+            if (is_file($f)) {
+                $v = trim((string) file_get_contents($f));
+                if ($v !== '' && $this->read($name) === null) {
+                    $this->write($name, $v);
+                }
+                @unlink($f);
+            }
+        }
+        @rmdir($old);
+        @rmdir($base . '/licenserail');
     }
 }
