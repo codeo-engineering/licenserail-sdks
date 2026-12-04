@@ -163,6 +163,9 @@ type client struct {
 	cfg      *config
 	json     bool
 	approval string
+	// idempotency is the caller's --idempotency-key: running the same command again with it can't apply a write twice.
+	idempotency string
+	writes      int
 }
 
 func newID() string {
@@ -175,38 +178,30 @@ func (c *client) do(method, path string, body interface{}) (map[string]interface
 	if c.cfg.Token == "" && !strings.HasPrefix(path, "/api/auth/") {
 		return nil, errors.New("not signed in: run `licenserail login`")
 	}
-	var reader io.Reader
+	var payload []byte
 	if body != nil {
-		b, _ := json.Marshal(body)
-		reader = bytes.NewReader(b)
+		payload, _ = json.Marshal(body)
 	}
 	if !strings.HasPrefix(path, "/api/") {
 		path = "/api/v2" + path
 	}
-	req, err := http.NewRequest(method, strings.TrimRight(c.cfg.APIURL, "/")+path, reader)
-	if err != nil {
-		return nil, err
-	}
-	req.Header.Set("User-Agent", "licenserail-cli/"+version)
-	if body != nil {
-		req.Header.Set("Content-Type", "application/json")
-	}
-	if c.cfg.Token != "" {
-		req.Header.Set("Authorization", "Bearer "+c.cfg.Token)
-	}
-	if !c.cfg.TokenIsKey {
-		req.Header.Set("X-Environment", c.cfg.Environment)
-		if c.cfg.Tenant != "" {
-			req.Header.Set("X-Tenant", c.cfg.Tenant)
+	key := ""
+	if method != http.MethodGet {
+		c.writes++
+		switch {
+		case c.idempotency == "":
+			key = "cli-" + newID()
+		case c.writes == 1:
+			key = c.idempotency
+		default: // a command with several writes: each its own key, derived from the caller's
+			key = fmt.Sprintf("%s-%d", c.idempotency, c.writes)
 		}
 	}
-	if method != http.MethodGet {
-		req.Header.Set("Idempotency-Key", "cli-"+newID())
+	// A write lost to a network error is sent once more with the same key, so it can't be applied twice.
+	res, err := c.send(method, path, payload, key)
+	if err != nil && key != "" {
+		res, err = c.send(method, path, payload, key)
 	}
-	if c.approval != "" {
-		req.Header.Set("Approval-Id", c.approval)
-	}
-	res, err := (&http.Client{Timeout: 60 * time.Second}).Do(req)
 	if err != nil {
 		return nil, err
 	}
@@ -222,6 +217,37 @@ func (c *client) do(method, path string, body interface{}) (map[string]interface
 		return out, &apiError{res.StatusCode, out, res.Header.Get("Retry-After")}
 	}
 	return out, nil
+}
+
+func (c *client) send(method, path string, payload []byte, idempotencyKey string) (*http.Response, error) {
+	var reader io.Reader
+	if payload != nil {
+		reader = bytes.NewReader(payload)
+	}
+	req, err := http.NewRequest(method, strings.TrimRight(c.cfg.APIURL, "/")+path, reader)
+	if err != nil {
+		return nil, err
+	}
+	req.Header.Set("User-Agent", "licenserail-cli/"+version)
+	if payload != nil {
+		req.Header.Set("Content-Type", "application/json")
+	}
+	if c.cfg.Token != "" {
+		req.Header.Set("Authorization", "Bearer "+c.cfg.Token)
+	}
+	if !c.cfg.TokenIsKey {
+		req.Header.Set("X-Environment", c.cfg.Environment)
+		if c.cfg.Tenant != "" {
+			req.Header.Set("X-Tenant", c.cfg.Tenant)
+		}
+	}
+	if idempotencyKey != "" {
+		req.Header.Set("Idempotency-Key", idempotencyKey)
+	}
+	if c.approval != "" {
+		req.Header.Set("Approval-Id", c.approval)
+	}
+	return (&http.Client{Timeout: 60 * time.Second}).Do(req)
 }
 
 // ---------------------------------------------------------------- output
@@ -334,7 +360,8 @@ func usage() {
 <product> is a product id (prod_...) or its code. Repeat a flag to pass several values. Unknown flags are refused.
 In Test, licenses end with the month they were created in, whatever --expires says.
 List commands take --limit N and --starting-after <id>.
-Global: --json (machine output), --yes (skip Live confirmation), --approval <apr_...> (repeat an approved action).
+Global: --json (machine output), --yes (skip Live confirmation), --approval <apr_...> (repeat an approved action),
+  --idempotency-key <your id> (running the same command again with the same key can't apply a write twice).
 Env: LICENSERAIL_API_KEY, LICENSERAIL_ENV, LICENSERAIL_API_URL.
 `)
 }
@@ -355,7 +382,7 @@ func main() {
 		fail(fmt.Errorf("unknown flag --%s (run `licenserail help`)", f))
 	}
 	cfg := loadConfig()
-	c := &client{cfg: cfg, json: a.bools["json"], approval: a.get("approval")}
+	c := &client{cfg: cfg, json: a.bools["json"], approval: a.get("approval"), idempotency: a.get("idempotency-key")}
 	if err := run(c, cmd, a); err != nil {
 		fail(err)
 	}
@@ -364,7 +391,7 @@ func main() {
 // knownFlags lists every flag some command reads. Anything else is refused instead of silently ignored, so a typo or an
 // unsupported option (say `products create --trial-day 7`) fails loudly.
 var knownFlags = map[string]bool{
-	"agent": true, "approval": true, "ban": true, "clear-expiry": true, "client": true, "code": true, "contact": true, "count": true,
+	"agent": true, "approval": true, "idempotency-key": true, "ban": true, "clear-expiry": true, "client": true, "code": true, "contact": true, "count": true,
 	"customer": true, "email": true, "event": true, "expires": true, "feature": true, "floating": true, "h": true, "help": true,
 	"json": true, "key": true, "kind": true, "lease-minutes": true, "license": true, "licensee": true, "limit": true, "live": true,
 	"login-id": true, "meta": true, "name": true, "no-wait": true, "notes": true, "offline-grace-days": true, "pem": true, "phone": true,

@@ -1,6 +1,8 @@
 package main
 
 import (
+	"net/http"
+	"net/http/httptest"
 	"slices"
 	"strings"
 	"testing"
@@ -69,5 +71,26 @@ func TestErrorMessagesFromEveryBodyShape(t *testing.T) {
 		if got := tc.e.Error(); !strings.Contains(got, tc.want) {
 			t.Errorf("got %q, want it to contain %q", got, tc.want)
 		}
+	}
+}
+
+// Agents rerun commands after a timeout: with --idempotency-key the rerun sends the same key, so the server replays the write.
+func TestIdempotencyKeyIsReusedAcrossRuns(t *testing.T) {
+	var keys []string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		keys = append(keys, r.Header.Get("Idempotency-Key"))
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"id":"cus_1","name":"Buyer"}`))
+	}))
+	defer srv.Close()
+	for i := 0; i < 2; i++ {
+		cmd, a := command([]string{"customers", "create", "--name", "Buyer", "--idempotency-key", "job-42"})
+		c := &client{cfg: &config{APIURL: srv.URL, Token: "x", TokenIsKey: true}, idempotency: a.get("idempotency-key")}
+		if err := run(c, cmd, a); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if len(keys) != 2 || keys[0] != "job-42" || keys[1] != "job-42" {
+		t.Fatalf("keys sent: %v", keys)
 	}
 }
