@@ -53,13 +53,16 @@ public final class LicenseClient {
         public var detectVirtualMachine = true
         /// Replaces URLSession (tests, custom networking).
         public var transport: Transport?
+        /// true: `check()` doesn't write the test license warning to stderr (otherwise written once per process).
+        public var suppressTestLicenseWarning = false
 
         public init(serverURL: URL, vendor: String, product: String, appVersion: String? = nil, publicKeyPEM: String, storageDirectory: URL? = nil,
                     refreshOnStartup: Bool = false, fingerprint: Fingerprint? = nil, keyId: String? = nil, virtualMachine: Bool? = nil,
-                    detectVirtualMachine: Bool = true, transport: Transport? = nil) {
+                    detectVirtualMachine: Bool = true, transport: Transport? = nil, suppressTestLicenseWarning: Bool = false) {
             self.serverURL = serverURL; self.vendor = vendor; self.product = product; self.appVersion = appVersion; self.publicKeyPEM = publicKeyPEM
             self.storageDirectory = storageDirectory; self.refreshOnStartup = refreshOnStartup; self.fingerprint = fingerprint
             self.keyId = keyId; self.virtualMachine = virtualMachine; self.detectVirtualMachine = detectVirtualMachine; self.transport = transport
+            self.suppressTestLicenseWarning = suppressTestLicenseWarning
         }
     }
 
@@ -68,7 +71,8 @@ public final class LicenseClient {
     private let dir: URL
     private lazy var fp: Fingerprint = options.fingerprint ?? LicenseClient.collectFingerprint(vendor: options.vendor, product: options.product)
     public private(set) var lastServerMessage: String?
-    /// The error code of the last refused refresh or heartbeat (e.g. clock_offset, app_version_not_allowed); nil after a success.
+    /// The error code of the last failed refresh or heartbeat, also the one `check()` makes: "network" when the server couldn't be
+    /// reached, otherwise the server's code (e.g. clock_offset, app_version_not_allowed); nil after a successful refresh.
     public private(set) var lastErrorCode: String?
     /// After license_expired, `check()` asks the server again at most this often; `refresh()` and `activate()` always ask.
     public static let expiredRetry: TimeInterval = 3600
@@ -138,9 +142,14 @@ public final class LicenseClient {
             try? await refresh(anomalies: anomalies)
             r = evaluateLocal()
         }
-        if r.license?.isTest == true { print("[licenserail] Test license: not for production use.") }
+        if r.license?.isTest == true, !options.suppressTestLicenseWarning { _ = LicenseClient.testLicenseWarning }
         return r
     }
+
+    /// The test license warning, written to stderr the first time it is read: once per process (a lazily initialized static).
+    private static let testLicenseWarning: Void = {
+        FileHandle.standardError.write(Data("[licenserail] Test license: not for production use.\n".utf8))
+    }()
 
     public func activate(licenseKey: String, machineName: String? = nil) async -> ActivationResult {
         let k = licenseKey.trimmingCharacters(in: .whitespaces)
@@ -205,7 +214,13 @@ public final class LicenseClient {
         body["appVersion"] = options.appVersion
         body["anomalies"] = anomalies
         body["clientTime"] = LicenseClient.clientTime()
-        let (ok, data) = try await post(floating ? "/api/client/v2/floating/heartbeat" : "/api/client/v2/refresh", body)
+        let ok: Bool, data: [String: Any]
+        do {
+            (ok, data) = try await post(floating ? "/api/client/v2/floating/heartbeat" : "/api/client/v2/refresh", body)
+        } catch {
+            lastErrorCode = "network" // check() swallows the error; this tells the app the server couldn't be reached
+            throw error
+        }
         let code = data["code"] as? String ?? ""
         lastErrorCode = ok ? nil : code
         if ok { _ = saveIfValid(data["token"] as? String ?? "") }
@@ -392,6 +407,29 @@ public final class LicenseClient {
     private func delete(_ name: String) { try? FileManager.default.removeItem(at: dir.appendingPathComponent(name)) }
 
     /// macOS: hardware serial (machine), IOPlatformUUID (board), host name. iOS: identifierForVendor (no hardware ids).
+    #if os(macOS)
+    /// The system volume's UUID from `diskutil info /` (stdout only; killed after 5 seconds), as the Go and .NET SDKs read it, so the
+    /// disk component is the same in every SDK. nil when unreadable.
+    static func systemVolumeUUID() -> String? {
+        let p = Process()
+        p.executableURL = URL(fileURLWithPath: "/usr/sbin/diskutil")
+        p.arguments = ["info", "/"]
+        let out = Pipe()
+        p.standardOutput = out
+        p.standardError = FileHandle.nullDevice
+        p.standardInput = FileHandle.nullDevice
+        do { try p.run() } catch { return nil }
+        DispatchQueue.global().asyncAfter(deadline: .now() + 5) { if p.isRunning { p.terminate() } }
+        let data = out.fileHandleForReading.readDataToEndOfFile()
+        p.waitUntilExit()
+        guard let text = String(data: data, encoding: .utf8),
+              let re = try? NSRegularExpression(pattern: "Volume UUID:\\s*([0-9A-F-]+)", options: .caseInsensitive),
+              let m = re.firstMatch(in: text, range: NSRange(text.startIndex..., in: text)),
+              let r = Range(m.range(at: 1), in: text) else { return nil }
+        return String(text[r])
+    }
+    #endif
+
     public static func collectFingerprint(vendor: String, product: String) -> Fingerprint {
         #if os(macOS)
         func ioreg(_ key: String) -> String? {
@@ -400,7 +438,7 @@ public final class LicenseClient {
             return IORegistryEntryCreateCFProperty(service, key as CFString, kCFAllocatorDefault, 0)?.takeRetainedValue() as? String
         }
         return Fingerprint(machineId: Licensing.hashComponent(vendor: vendor, product: product, part: "machine", raw: ioreg(kIOPlatformSerialNumberKey)),
-                           diskId: Licensing.unavailable,
+                           diskId: Licensing.hashComponent(vendor: vendor, product: product, part: "disk", raw: systemVolumeUUID()),
                            hostName: Licensing.hashComponent(vendor: vendor, product: product, part: "host", raw: ProcessInfo.processInfo.hostName),
                            boardId: Licensing.hashComponent(vendor: vendor, product: product, part: "board", raw: ioreg(kIOPlatformUUIDKey)), os: "macos")
         #elseif canImport(UIKit)

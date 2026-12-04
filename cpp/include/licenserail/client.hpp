@@ -38,6 +38,8 @@ struct Options {
     std::optional<bool> virtual_machine;
     /// false: no detection and no virtualMachine field (the server treats it as not checked).
     bool detect_virtual_machine = true;
+    /// true: check() doesn't print the test-license warning (otherwise once per process, on stderr).
+    bool suppress_test_license_warning = false;
 };
 
 struct ActivationResult {

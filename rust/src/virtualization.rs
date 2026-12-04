@@ -60,13 +60,17 @@ pub fn is_wsl(osrelease: &str) -> bool {
     text.contains("microsoft") || text.contains("wsl")
 }
 
-/// The Linux rule on already-read files: WSL is never virtual; a container file (/.dockerenv, /run/.containerenv), a container
-/// cgroup, a hypervisor name or the hypervisor CPU flag is.
+/// The Linux rule on already-read files: a container file (/.dockerenv, /run/.containerenv) or a container cgroup is virtual,
+/// checked first, so a container on a WSL2 host (Docker Desktop) counts; otherwise WSL is never virtual; a hypervisor name or
+/// the hypervisor CPU flag is.
 pub fn linux_is_virtual(osrelease: &str, container_file: bool, cgroup: &str, sys_vendor: &str, product_name: &str, cpuinfo: &str) -> bool {
+    if container_file || cgroup_is_container(cgroup) {
+        return true;
+    }
     if is_wsl(osrelease) {
         return false;
     }
-    container_file || cgroup_is_container(cgroup) || is_vm_vendor(sys_vendor, product_name) || cpuinfo_has_hypervisor(cpuinfo)
+    is_vm_vendor(sys_vendor, product_name) || cpuinfo_has_hypervisor(cpuinfo)
 }
 
 /// macOS `sysctl -n kern.hv_vmm_present`: "1" inside a virtual machine.

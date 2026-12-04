@@ -70,12 +70,13 @@ export interface LinuxProbe {
 }
 
 /**
- * The Linux rule: false under WSL; otherwise true when the DMI vendor or product names a hypervisor, the CPU has the
- * `hypervisor` flag, or the process runs in a container.
+ * The Linux rule: true when the process runs in a container, also on a WSL kernel (a Docker Desktop container runs on one);
+ * otherwise false under WSL, and true when the DMI vendor or product names a hypervisor or the CPU has the `hypervisor` flag.
  */
 export function linuxIsVirtual(p: LinuxProbe): boolean {
+  if (p.containerFile || cgroupIsContainer(p.cgroup)) return true
   if (isWsl(p.osrelease)) return false
-  return isVirtualHardware(p.sysVendor, p.productName) || cpuInfoHasHypervisor(p.cpuinfo) || !!p.containerFile || cgroupIsContainer(p.cgroup)
+  return isVirtualHardware(p.sysVendor, p.productName) || cpuInfoHasHypervisor(p.cpuinfo)
 }
 
 function read(path: string): string | null {

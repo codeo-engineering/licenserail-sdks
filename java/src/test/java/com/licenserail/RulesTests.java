@@ -99,8 +99,19 @@ public final class RulesTests {
         String wsl = "5.15.153.1-microsoft-standard-WSL2\n";
         check(VirtualMachines.isWsl(wsl) && VirtualMachines.isWsl("4.4.0-19041-Microsoft"), "wsl osrelease");
         check(!VirtualMachines.fromLinux("Microsoft Corporation", "Virtual Machine", cpuVm, false, "0::/", wsl), "wsl2: not virtual (hypervisor flag)");
-        check(!VirtualMachines.fromLinux(null, null, cpuVm, true, "12:memory:/docker/1", wsl), "wsl2: not virtual (docker)");
+        check(VirtualMachines.fromLinux(null, null, cpuVm, true, "12:memory:/docker/1", wsl), "container on a wsl2 host (Docker Desktop): virtual");
+        check(VirtualMachines.fromLinux(null, null, cpuVm, false, "0::/docker/abc", wsl), "container on wsl2 by cgroup: virtual");
         check(VirtualMachines.fromLinux(null, null, cpuVm, false, null, "6.5.0-generic"), "hypervisor flag outside wsl");
+
+        // Linux fingerprint parts that were empty: the root filesystem UUID (as Go/.NET) and the host name fallbacks.
+        String mountinfo = "22 1 8:2 / / rw,relatime shared:1 - ext4 /dev/sda2 rw\n23 22 0:5 / /dev rw - devtmpfs udev rw\n";
+        String[] asked = new String[1];
+        check("1b2c3d4e-0000-4000-8000-00000000abcd".equals(Fingerprints.rootDeviceUuid(mountinfo, dev -> { asked[0] = dev; return "1b2c3d4e-0000-4000-8000-00000000abcd\n"; }))
+            && "/dev/sda2".equals(asked[0]), "linux disk id: blkid UUID of the device mounted at /");
+        check(Fingerprints.rootDeviceUuid(mountinfo, dev -> null) == null && Fingerprints.rootDeviceUuid(null, dev -> "x") == null
+            && Fingerprints.rootDeviceUuid("23 22 0:5 / /dev rw - devtmpfs udev rw\n", dev -> "x") == null, "linux disk id: nothing when unreadable");
+        check("box".equals(Fingerprints.hostNameFallback("box\n", "env")) && "env".equals(Fingerprints.hostNameFallback(null, " env "))
+            && "env".equals(Fingerprints.hostNameFallback("  \n", "env")) && Fingerprints.hostNameFallback(null, null) == null, "host name fallbacks");
         check(VirtualMachines.fromLinux("Microsoft Corporation", "Virtual Machine", cpuHost, false, "0::/", "6.5.0-azure"), "linux hyper-v guest");
     }
 
@@ -273,6 +284,7 @@ public final class RulesTests {
             String body = new String(ex.getRequestBody().readAllBytes(), StandardCharsets.UTF_8);
             synchronized (calls) { calls.add(new Call(ex.getRequestURI().getPath(), Json.object(body))); }
             Object[] r = replies.isEmpty() ? new Object[] { 500, "{\"code\":\"error\",\"message\":\"no reply queued\"}" } : replies.poll();
+            if ((Integer) r[0] < 0) { ex.close(); return; } // the connection drops without an answer: a network failure
             byte[] out = ((String) r[1]).getBytes(StandardCharsets.UTF_8);
             ex.getResponseHeaders().add("Content-Type", "application/json");
             if (r.length > 2) ex.getResponseHeaders().add("Retry-After", (String) r[2]);
@@ -502,6 +514,41 @@ public final class RulesTests {
             e.clock = java.time.Clock.offset(java.time.Clock.systemUTC(), Duration.ofMinutes(183));
             reply(200, Map.of("token", sign(payload(Map.of()))));
             check(e.check().isValid(), "license_expired: valid again after a renewal");
+
+            // lastErrorCode: "network" after a check() whose refresh couldn't reach the server (the result is unchanged), null after
+            // a successful refresh.
+            Path storage7 = Files.createTempDirectory("licenserail-rules");
+            LicenseClient net = new LicenseClient(LicenseOptions.builder().serverUrl(url).vendor("ten_x").product("app").publicKeyPem(pem)
+                .refreshOnStartup(true).detectVirtualMachine(false).storageDir(storage7).fingerprint(() -> DEVICE).build());
+            reply(200, Map.of("token", sign(payload(Map.of()))));
+            net.activate("LR-TEST");
+            reply(-1, "");
+            check(net.check().isValid() && ErrorCodes.NETWORK.equals(net.lastErrorCode()), "check() offline: still valid, lastErrorCode network");
+            reply(200, Map.of("token", sign(payload(Map.of()))));
+            check(net.check().isValid() && net.lastErrorCode() == null, "a successful refresh clears lastErrorCode");
+
+            // The test-license warning: System.err, once per process, off with suppressTestLicenseWarning.
+            Path storage8 = Files.createTempDirectory("licenserail-rules");
+            LicenseOptions.Builder tb = LicenseOptions.builder().serverUrl(url).vendor("ten_x").product("app").publicKeyPem(pem)
+                .detectVirtualMachine(false).storageDir(storage8).fingerprint(() -> DEVICE);
+            LicenseClient quiet = new LicenseClient(tb.suppressTestLicenseWarning(true).build());
+            LicenseClient loud = new LicenseClient(tb.suppressTestLicenseWarning(false).build());
+            reply(200, Map.of("token", sign(payload(Map.of("test", true)))));
+            quiet.activate("LR-TEST");
+            java.io.PrintStream err = System.err;
+            java.io.ByteArrayOutputStream captured = new java.io.ByteArrayOutputStream();
+            LicenseClient.TEST_LICENSE_WARNED.set(false);
+            System.setErr(new java.io.PrintStream(captured, true, "UTF-8"));
+            try {
+                quiet.check();
+                check(captured.size() == 0, "suppressTestLicenseWarning: no warning");
+                loud.check();
+                loud.check();
+            } finally {
+                System.setErr(err);
+            }
+            String warned = captured.toString("UTF-8");
+            check(warned.equals("[licenserail] Test license: not for production use." + System.lineSeparator()), "test license: warned once on stderr");
 
             // Virtual machine detection never starts in the constructor, nor from the warm-up when detection is off or the answer is set.
             check(!VirtualMachines.started(), "no probe started by constructors or by clients with detection off / a fixed answer");

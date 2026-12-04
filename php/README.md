@@ -36,14 +36,16 @@ $canExport = $client->license()?->hasFeature('export');
   what the offline check enforces (the end of grace; null when the license keeps working).
 - **Virtual machine detection is off by default** in this server-side SDK: almost every web host is a virtual machine or a
   container, so a product that refuses virtual machines would refuse nearly every site. `'detectVirtualMachine' => true` turns it
-  on: on Linux the server is checked (DMI hypervisor names, the cpuinfo hypervisor flag, container markers; WSL is not virtual) and
+  on: on Linux the server is checked (DMI hypervisor names, the cpuinfo hypervisor flag, container markers; WSL is not virtual, a container on a WSL2 host is) and
   `virtualMachine` is sent with activations, checkouts and trials (`$client->virtualMachine()`). `'virtualMachine' => true|false`
   sends a value of your own. Detection never runs in the constructor: the first activation, checkout or trial runs it (a few file
   reads, no shell command, so there is no warm-up method: nothing would run in the background in PHP). Every call sends the
   server's clock as `clientTime`. `check()` refreshes online at once when the offline check gives `AppVersionNotAllowed`.
 - Server refusals come back as `errorCode` (constants in `ErrorCodes`, e.g. `device_banned`, `license_locked`, `clock_offset`,
   `app_version_not_allowed`, `location_not_allowed`, `seat_cooling_down`, `deactivation_limit_reached`, `virtual_machine_not_allowed`,
-  `ip_blocked`); they keep the local license. `$client->lastErrorCode` holds the last refused refresh. `message` is the server's
+  `ip_blocked`); they keep the local license. `$client->lastErrorCode` holds the last refused refresh (`network`
+  when the server couldn't be reached, null after a successful refresh). `check()` writes a test-license warning with `error_log`
+  once per process; `'suppressTestLicenseWarning' => true` turns it off. `message` is the server's
   text, or `ErrorCodes::messageOr($code, null)` (the same English fallback in every LicenseRail SDK) when it sent none. On a 429
   `retryAfterSeconds` holds the server's Retry-After.
 - `'transport' => fn(string $url, string $json, int $timeout): ?array` replaces the HTTP call (`[status, body]` or

@@ -31,7 +31,7 @@ boolean canExport = client.license() != null && client.license().hasFeature("exp
   and `isOverage()` tell the app what to show. `license().licenseExpiresAt()` is the license's own expiry for display (null =
   perpetual); `expiresAt()` is what the offline check enforces (the end of grace; null when the license keeps working).
 - Virtual machines and containers are detected (best effort, no admin rights; hypervisor names only, not cloud vendors; WSL is not
-  virtual; once per process on a background thread, never at startup or in the constructor: started the first time an activation,
+  virtual, but a container on a WSL2 host such as Docker Desktop is; once per process on a background thread, never at startup or in the constructor: started the first time an activation,
   checkout or trial needs it, which then waits at most about 5 s without blocking other calls, or earlier by
   `client.warmUpVirtualMachineDetection()`, which returns at once; PowerShell killed after 5 s) and sent as `virtualMachine` with activations, checkouts and trials (`client.virtualMachine()`);
   `.virtualMachine(true|false)` overrides it, `.detectVirtualMachine(false)` turns it off. `VirtualMachines.tryDetect()` returns
@@ -41,7 +41,9 @@ boolean canExport = client.license() != null && client.license().hasFeature("exp
   0.1.3 `LicenseOptions` constructor (10 parameters) still works; prefer `LicenseOptions.builder()`.
 - Server refusals come back as `errorCode` (constants in `ErrorCodes`, e.g. `device_banned`, `license_locked`, `clock_offset`,
   `app_version_not_allowed`, `location_not_allowed`, `seat_cooling_down`, `deactivation_limit_reached`, `virtual_machine_not_allowed`,
-  `ip_blocked`); they keep the local license. `lastErrorCode()` holds the last refused refresh. `message()` is the server's text,
+  `ip_blocked`); they keep the local license. `lastErrorCode()` holds the last refused refresh (`network` when
+  the server couldn't be reached, null after a successful refresh). `check()` writes a test-license warning to `System.err` once
+  per process; `.suppressTestLicenseWarning(true)` turns it off. `message()` is the server's text,
   or `ErrorCodes.message(code)` (the same English fallback in every LicenseRail SDK) when it sent none. On a 429
   `retryAfterSeconds()` holds the server's Retry-After (null otherwise). Record patterns that deconstruct `ActivationResult` or
   `UseResult` need the new last component; the old constructors still work.

@@ -97,7 +97,8 @@ bool has_hypervisor_flag(const std::string& cpuinfo);
 bool is_container(bool marker_file, const std::string& cgroup);
 /// /proc/sys/kernel/osrelease contains "microsoft" or "WSL": Windows' own Linux, never reported as virtual.
 bool is_wsl(const std::string& osrelease);
-/// Linux: false under WSL; otherwise a hypervisor name in DMI, the hypervisor CPU flag, or a container.
+/// Linux: a container first (also on a WSL2 host, e.g. Docker Desktop); otherwise false under WSL, else a hypervisor name in DMI or
+/// the hypervisor CPU flag.
 bool from_linux(const std::string& sys_vendor, const std::string& product_name, const std::string& cpuinfo, bool marker_file, const std::string& cgroup,
                 const std::string& osrelease = "");
 /// `sysctl -n kern.hv_vmm_present`: 1 inside a virtual machine.
@@ -108,5 +109,9 @@ std::string sha256_hex(const std::string& data);
 std::string hmac_sha256_hex_upper(const std::string& key_material, const std::string& data);
 
 bool is_revoking_code(const std::string& code);
+
+/// Linux: the source device of the root mount in /proc/self/mountinfo (mount point "/", the field two after "-"), as the Go and
+/// .NET SDKs read it; empty when there is none. Its filesystem UUID (blkid) is the disk id.
+std::string root_device(const std::string& mountinfo);
 
 }  // namespace licenserail

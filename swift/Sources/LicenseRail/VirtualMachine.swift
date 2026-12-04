@@ -125,12 +125,13 @@ public enum VirtualMachine {
         return r.contains("microsoft") || r.contains("wsl")
     }
 
-    /// Linux: false under WSL; otherwise a hypervisor name in DMI, the hypervisor CPU flag, or a container.
+    /// Linux: a container is virtual, also on WSL (a Docker container on a Docker Desktop host runs on the WSL2 kernel); otherwise
+    /// false under WSL, and a hypervisor name in DMI or the hypervisor CPU flag is virtual.
     public static func fromLinux(sysVendor: String?, productName: String?, cpuinfo: String?, containerMarker: Bool, cgroup: String?,
                                  osRelease: String? = nil) -> Bool {
+        if isContainer(markerFile: containerMarker, cgroup: cgroup) { return true }
         if isWSL(osRelease) { return false }
         return isVirtualHardware(manufacturer: sysVendor, model: productName) || hasHypervisorFlag(cpuinfo)
-            || isContainer(markerFile: containerMarker, cgroup: cgroup)
     }
 
     /// `sysctl -n kern.hv_vmm_present` output: 1 inside a virtual machine.

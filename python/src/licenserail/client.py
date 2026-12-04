@@ -25,6 +25,7 @@ from .virtualization import CREATE_NO_WINDOW, detect_virtual_machine, start_dete
 
 #: How long check() waits after a license_expired answer before asking the server again (refresh() and activate() always ask).
 EXPIRED_RETRY = timedelta(hours=1)
+_warned_test = False  # the test-license warning is shown once per process
 
 MESSAGES = {
     "Valid": "The license is valid.",
@@ -243,7 +244,7 @@ class LicenseClient:
                  app_version: Optional[str] = None, refresh_on_startup: bool = False, timeout: float = 10.0,
                  fingerprint: Optional[Callable[[], Fingerprint]] = None, now: Optional[Callable[[], datetime]] = None,
                  machine_name: Optional[str] = None, key_id: Optional[str] = None, virtual_machine: Optional[bool] = None,
-                 detect_virtual_machine: bool = True):
+                 detect_virtual_machine: bool = True, suppress_test_license_warning: bool = False):
         if not server_url or not product or not public_key_pem:
             raise ValueError("server_url, vendor, product and public_key_pem are required")
         #: The organization ID from the dashboard (ten_...; part of every device identity).
@@ -265,12 +266,15 @@ class LicenseClient:
         self._vm_override = virtual_machine
         self._detect_vm = detect_virtual_machine
         self.last_server_message: Optional[str] = None
+        #: Why the last refresh (also the one check() makes) failed: the server's code, or "network" when the server couldn't be
+        #: reached; None after a successful refresh.
+        self.last_error_code: Optional[str] = None
+        self._suppress_test_warning = suppress_test_license_warning
         #: The token the server last refused with license_expired: kept, but Expired until a fresh token replaces it; and when
         #: that answer came (self._now()).
         self._expired_token: Optional[str] = None
         self._expired_at: Optional[datetime] = None
         self._heartbeat: Optional[threading.Timer] = None
-        self._warned_test = False
 
     # ---------------------------------------------------------------- state
 
@@ -317,8 +321,9 @@ class LicenseClient:
             status = "Expired"
         if status in ("Valid", "Expired", "OfflineTooLong") and (last_seen is None or now > last_seen):
             self._write("license.seen", encode_run_history(now, self.vendor, self.product, self.fingerprint))
-        if payload and payload.get("test") and not self._warned_test:
-            self._warned_test = True
+        global _warned_test
+        if payload and payload.get("test") and not self._suppress_test_warning and not _warned_test:
+            _warned_test = True  # once per process
             warnings.warn("licenserail: test license, not for production use")
         return CheckResult(status, License(payload) if payload else None)
 
@@ -335,7 +340,7 @@ class LicenseClient:
             try:
                 self.refresh(anomalies)
             except OSError:
-                pass
+                self.last_error_code = "network"  # offline: the local result stands until offlineUntil
             result = self.evaluate_local()
         return result
 
@@ -466,6 +471,7 @@ class LicenseClient:
         ok, data = self._post("/api/client/v2/floating/heartbeat" if floating else "/api/client/v2/refresh",
                               {"token": token, "fingerprint": self.fingerprint.to_json(), "appVersion": self.app_version, "anomalies": anomalies,
                                "clientTime": self._client_time()})
+        self.last_error_code = None if ok else (data.get("code") or "network")  # no code: not the license server's answer
         if ok:
             self._save_if_valid(data.get("token", ""))
         else:

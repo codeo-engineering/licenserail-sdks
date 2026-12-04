@@ -50,12 +50,16 @@ bool canExport = client.Current.License?.HasFeature("export") == true;
   detection without admin rights, with the same narrow rules in every LicenseRail SDK: hypervisor names (VMware, VirtualBox,
   QEMU, KVM, Xen, Parallels, ..., and a Microsoft "Virtual Machine") in Win32_ComputerSystem or Linux DMI, the Linux
   `hypervisor` CPU flag, containers, macOS `kern.hv_vmm_present`. Cloud vendor names, Hyper-V/VBS hosts and WSL are not
-  virtual. The probe runs once per process on a thread-pool thread, without a console window, and is killed after 5 seconds
+  virtual, but a container is, also on a WSL kernel (Docker Desktop). The probe runs once per process on a thread-pool thread, without a console window, and is killed after 5 seconds
   (then `virtualMachine` is not sent). It never runs at app start or in the constructor: it starts the first time an activation,
   floating checkout or trial needs it (those wait for it, at most about 5 seconds), or earlier when the app calls
   `WarmUpVirtualMachineDetection()` (returns at once). Sent with activations, floating checkouts and trials; override with
   `VirtualMachine = true/false`, or `DetectVirtualMachine = false` to not send it.
 - Every request carries the device clock (`clientTime`); the server answers `clock_offset` when it is far off.
+- `LastErrorCode`: why the last refresh failed, also the one `CheckAsync()` makes (the server's code, or `network` when the
+  server couldn't be reached); null after a successful refresh. The check result itself is unchanged.
+- A test license writes "[licenserail] Test license: not for production use." to stderr once per process;
+  `SuppressTestLicenseWarning = true` turns it off.
 - Offline checks apply the token's `matching` (`default`, `strict`, `loose`) and `maxAppVersion`
   (`LicenseStatus.AppVersionNotAllowed` when `AppVersion` is newer; versions compare like the server,
   `test-vectors/versions.json`). `License` also shows `IsExpired` (expired, but its strategy

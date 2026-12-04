@@ -110,8 +110,11 @@ fn detection_linux_and_wsl() {
     assert!(!is_wsl(""));
     let wsl_cpu = "flags\t\t: fpu vme hypervisor\n";
     let generic = "6.8.0-45-generic";
-    // WSL2 sets the hypervisor flag (and Docker in WSL a container marker), but it is not reported as virtual
-    assert!(!linux_is_virtual("5.15.153.1-microsoft-standard-WSL2", true, "0::/docker/1", "", "", wsl_cpu));
+    // WSL2 sets the hypervisor flag, but it is not reported as virtual; a container on a WSL2 host (Docker Desktop) is
+    let wsl = "5.15.153.1-microsoft-standard-WSL2";
+    assert!(!linux_is_virtual(wsl, false, "0::/", "Microsoft Corporation", "Virtual Machine", wsl_cpu));
+    assert!(linux_is_virtual(wsl, true, "0::/", "", "", wsl_cpu));
+    assert!(linux_is_virtual(wsl, false, "0::/docker/1", "", "", wsl_cpu));
     assert!(linux_is_virtual(generic, false, "0::/init.scope", "QEMU", "Standard PC", ""));
     assert!(linux_is_virtual(generic, false, "0::/", "", "", wsl_cpu));
     assert!(linux_is_virtual(generic, true, "0::/", "", "", ""));
@@ -174,7 +177,11 @@ struct MockServer {
 
 impl MockServer {
     fn start() -> MockServer {
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        MockServer::start_on("127.0.0.1:0")
+    }
+
+    fn start_on(addr: &str) -> MockServer {
+        let listener = TcpListener::bind(addr).unwrap();
         let url = format!("http://{}", listener.local_addr().unwrap());
         let responses: Responses = Arc::default();
         let requests: Requests = Arc::default();
@@ -617,6 +624,32 @@ fn license_expired_keeps_the_license_and_a_renewal_is_picked_up() {
     assert_eq!(d.consume(1).error_code.as_deref(), Some("license_expired"));
     assert!(d.license().is_some(), "consume: license_expired keeps the license");
     assert_eq!(d.evaluate_local().status, Status::Expired);
+}
+
+#[test]
+fn check_reports_network_and_a_success_clears_it() {
+    let now = Utc::now();
+    // A port nobody listens on (bound, then freed): the refresh inside check() can't reach the server.
+    let addr = TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap();
+    let dir = temp_dir("network");
+    let server = MockServer::start();
+    server.respond("/api/client/v2/activate", 200, json!({ "token": sign(&payload_json(now, json!({ "refreshAfter": ts(now - Duration::hours(1)) }))) }));
+    let mut a = client(&server, "network-a", |o| o.storage_dir = Some(dir.clone()));
+    assert!(a.activate("K-1", None).success);
+    let mut c = client(&server, "network", |o| {
+        o.storage_dir = Some(dir.clone());
+        o.server_url = format!("http://{addr}");
+    });
+    assert!(c.check().is_valid(), "the check() result itself is unchanged: the local license stands");
+    assert_eq!(c.last_error_code(), Some("network"));
+    // The server answers again: a refused refresh gives its code, a successful one clears it.
+    let back = MockServer::start_on(&addr.to_string());
+    back.respond("/api/client/v2/refresh", 403, json!({ "code": "clock_offset", "message": "Wrong clock." }));
+    c.refresh(None).unwrap();
+    assert_eq!(c.last_error_code(), Some("clock_offset"));
+    back.respond("/api/client/v2/refresh", 200, json!({ "token": sign(&payload_json(now, json!({}))) }));
+    c.refresh(None).unwrap();
+    assert_eq!(c.last_error_code(), None);
 }
 
 #[test]

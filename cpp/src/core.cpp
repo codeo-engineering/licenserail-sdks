@@ -225,8 +225,9 @@ bool is_wsl(const std::string& osrelease) {
 
 bool from_linux(const std::string& sys_vendor, const std::string& product_name, const std::string& cpuinfo, bool marker_file, const std::string& cgroup,
                 const std::string& osrelease) {
+    if (is_container(marker_file, cgroup)) return true;  // first: a container on a WSL2 host (Docker Desktop) counts
     if (is_wsl(osrelease)) return false;  // Windows' own Linux, not a virtual machine
-    return is_virtual_hardware(sys_vendor, product_name) || has_hypervisor_flag(cpuinfo) || is_container(marker_file, cgroup);
+    return is_virtual_hardware(sys_vendor, product_name) || has_hypervisor_flag(cpuinfo);
 }
 
 bool from_sysctl(const std::string& output) {
@@ -446,6 +447,27 @@ Status evaluate(const std::optional<Payload>& p, const std::string& product, con
     if (p->expires_at_ms && now >= *p->expires_at_ms) return Status::Expired;
     if (now >= p->offline_until_ms) return Status::OfflineTooLong;
     return Status::Valid;
+}
+
+std::string root_device(const std::string& mountinfo) {
+    size_t start = 0;
+    while (start < mountinfo.size()) {
+        size_t end = mountinfo.find('\n', start);
+        if (end == std::string::npos) end = mountinfo.size();
+        std::vector<std::string> f;
+        size_t a = start;
+        while (true) {  // split on single spaces, like the .NET SDK
+            size_t b = mountinfo.find(' ', a);
+            if (b == std::string::npos || b > end) { f.push_back(mountinfo.substr(a, end - a)); break; }
+            f.push_back(mountinfo.substr(a, b - a));
+            a = b + 1;
+        }
+        auto dash = std::find(f.begin(), f.end(), "-");
+        size_t d = static_cast<size_t>(dash - f.begin());
+        if (f.size() > 4 && f[4] == "/" && dash != f.end() && d > 0 && d + 2 < f.size()) return f[d + 2];
+        start = end + 1;
+    }
+    return "";
 }
 
 }  // namespace licenserail

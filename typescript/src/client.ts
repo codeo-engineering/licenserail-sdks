@@ -49,6 +49,8 @@ export interface LicenseClientOptions {
   virtualMachine?: boolean | (() => boolean | null | Promise<boolean | null>)
   /** Detect virtual machines and containers and send the result (default true). false: `virtualMachine` is not sent. */
   detectVirtualMachine?: boolean
+  /** Don't write the "Test license" warning (default false: written once per process with console.warn, to stderr). */
+  suppressTestLicenseWarning?: boolean
 }
 
 export interface ActivationResult {
@@ -161,11 +163,15 @@ export class LicenseClient {
   private readonly dir: string
   private fp: Fingerprint | null = null
   private heartbeat: ReturnType<typeof setInterval> | null = null
-  private warnedTest = false
   /** The token the server last refused with license_expired, and when: kept, but Expired until a fresh token replaces it. */
   private expired: { token: string; at: number } | null = null
   /** The last message from the server (e.g. why a license was removed). */
   lastServerMessage: string | null = null
+  /**
+   * Why the last refresh (also the one check() makes) failed: the server's code, or `network` when the server couldn't be
+   * reached; null after a successful refresh.
+   */
+  lastErrorCode: string | null = null
 
   constructor(options: LicenseClientOptions) {
     if (!options.serverUrl || !options.vendor || !options.product || !options.publicKeyPem)
@@ -246,8 +252,8 @@ export class LicenseClient {
     if (status === 'Valid' && token === this.expired?.token) status = 'Expired'   // the server said license_expired: valid after a renewal
     if ((status === 'Valid' || status === 'Expired' || status === 'OfflineTooLong') && (!lastSeen || now > lastSeen))
       this.write(this.historyPath, encodeRunHistory(now, this.options.vendor, this.options.product, this.fingerprint()))
-    if (payload?.test && !this.warnedTest) {
-      this.warnedTest = true
+    if (payload?.test && !this.options.suppressTestLicenseWarning && !warnedTest) {
+      warnedTest = true
       console.warn('[licenserail] Test license: not for production use.')
     }
     return { status, valid: status === 'Valid', license: payload ? new License(payload) : null }
@@ -263,7 +269,7 @@ export class LicenseClient {
       try {
         await this.refresh(result.status === 'ClockTampered' ? ['clock_rollback'] : result.status === 'Unverified' ? ['history_missing'] : undefined)
       } catch {
-        // offline: the local result stands until offlineUntil
+        this.lastErrorCode = ERROR_CODES.network   // offline: the local result stands until offlineUntil
       }
       result = this.evaluateLocal()
     }
@@ -435,6 +441,7 @@ export class LicenseClient {
     const floating = payload?.floating === true
     const r = await this.post(floating ? '/api/client/v2/floating/heartbeat' : '/api/client/v2/refresh',
       { token, fingerprint: this.fingerprint(), appVersion: this.options.appVersion ?? null, anomalies: anomalies ?? null, clientTime: this.clientTime() })
+    this.lastErrorCode = r.ok ? null : r.error?.code ?? ERROR_CODES.network   // no code: not the license server's answer
     if (r.ok) this.saveIfValid(r.token!)
     else if (removesLicense(r)) {
       this.clear()
@@ -535,6 +542,9 @@ export class LicenseClient {
 /** The one rule (refresh, consume, borrow) for removing the local license: a revoking code or lease_expired. */
 /** After license_expired, check() asks the server again at most this often (until a fresh token arrives). */
 const EXPIRED_RETRY_MS = 60 * 60 * 1000
+
+/** The test-license warning is written once per process. */
+let warnedTest = false
 
 function removesLicense(r: Reply): boolean {
   return !!r.error && (REVOKING_CODES.has(r.error.code) || r.error.code === 'lease_expired')

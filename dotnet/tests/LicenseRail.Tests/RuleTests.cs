@@ -144,7 +144,10 @@ public class RuleTests
         Assert.True(VirtualMachines.IsWsl("4.4.0-19041-Microsoft"));
         Assert.False(VirtualMachines.IsWsl("6.8.0-45-generic"));
         Assert.False(VirtualMachines.IsWsl(null));
-        Assert.False(VirtualMachines.LinuxIsVirtual("5.15.167.4-microsoft-standard-WSL2", "Microsoft Corporation", "Virtual Machine", HypervisorCpu, true, "0::/docker/x"));
+        Assert.False(VirtualMachines.LinuxIsVirtual("5.15.167.4-microsoft-standard-WSL2", "Microsoft Corporation", "Virtual Machine", HypervisorCpu, false, "0::/"));
+        // a container on a WSL2 kernel (Docker Desktop) is a container
+        Assert.True(VirtualMachines.LinuxIsVirtual("5.15.167.4-microsoft-standard-WSL2", null, null, HypervisorCpu, true, null));
+        Assert.True(VirtualMachines.LinuxIsVirtual("5.15.167.4-microsoft-standard-WSL2", null, null, HypervisorCpu, false, "0::/docker/x"));
         Assert.False(VirtualMachines.LinuxIsVirtual("4.4.0-19041-Microsoft", null, null, HypervisorCpu, false, null));
 
         Assert.True(VirtualMachines.LinuxIsVirtual("6.8.0-45-generic", null, null, HypervisorCpu, false, null));
@@ -199,6 +202,8 @@ public class RuleTests
         {
             Requests.Add((request.RequestUri!.AbsolutePath, JsonNode.Parse(await request.Content!.ReadAsStringAsync(ct))!.AsObject()));
             var (status, body) = Replies.Dequeue();
+            if (status == 0)
+                throw new HttpRequestException("No connection."); // status 0: the server can't be reached
             var response = new HttpResponseMessage(status) { Content = new StringContent(body, Encoding.UTF8, "application/json") };
             if (RetryAfter is { } retry)
                 response.Headers.TryAddWithoutValidation("Retry-After", retry);
@@ -665,6 +670,25 @@ public class RuleTests
         h.Reply(Payload(p => p with { IssuedAt = h.Clock.Now, ExpiresAt = T0.AddDays(400), RefreshAfter = T0.AddDays(5), OfflineUntil = T0.AddDays(32) }));
         Assert.True((await h.Client.ActivateAsync("KEY")).Success); // activation is never held back and ends the wait
         Assert.True((await h.Client.CheckAsync()).IsValid);
+    }
+
+    [Fact]
+    public async Task CheckThatCantReachTheServerSaysNetworkUntilARefreshSucceeds()
+    {
+        using var h = new Harness();
+        h.Reply(Payload());
+        await h.Client.ActivateAsync("KEY");
+        h.Clock.Now = T0.AddDays(2); // due
+        h.Reply(0, "");
+        LicenseState offline = await h.Client.CheckAsync();
+        Assert.True(offline.IsValid); // the result itself doesn't change
+        Assert.Equal(ErrorCodes.Network, h.Client.LastErrorCode);
+        h.Reply(HttpStatusCode.Forbidden, "{\"code\":\"clock_offset\",\"message\":\"Wrong time.\"}");
+        await h.Client.CheckAsync();
+        Assert.Equal(ErrorCodes.ClockOffset, h.Client.LastErrorCode);
+        h.Reply(Payload(p => p with { IssuedAt = T0.AddDays(2), RefreshAfter = T0.AddDays(3), OfflineUntil = T0.AddDays(32) }));
+        Assert.True((await h.Client.CheckAsync()).IsValid);
+        Assert.Null(h.Client.LastErrorCode);
     }
 
     // ------------------------------------------------------------------ error codes

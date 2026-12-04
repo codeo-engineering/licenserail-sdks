@@ -62,8 +62,12 @@ static void detection() {
     check(vm::from_linux("", "", guest, false, "", "6.5.0-generic"), "linux hypervisor flag only");
     std::string wsl = "5.15.153.1-microsoft-standard-WSL2\n";
     check(vm::is_wsl(wsl) && vm::is_wsl("4.4.0-19041-Microsoft") && !vm::is_wsl("6.5.0-generic"), "wsl osrelease");
+    check(root_device("22 1 8:2 / / rw,relatime shared:1 - ext4 /dev/sda2 rw\n23 22 0:21 / /proc rw - proc proc rw\n") == "/dev/sda2",
+          "linux root device from mountinfo");
+    check(root_device("23 22 0:21 / /proc rw - proc proc rw\n").empty(), "linux: no root mount, no device");
     check(!vm::from_linux("Microsoft Corporation", "Virtual Machine", guest, false, "0::/", wsl), "wsl2: not virtual (hypervisor flag)");
-    check(!vm::from_linux("", "", guest, true, "12:memory:/docker/1", wsl), "wsl2: not virtual (docker)");
+    check(vm::from_linux("", "", guest, true, "0::/", wsl), "wsl2 host, container file: virtual (Docker Desktop)");
+    check(vm::from_linux("", "", guest, false, "12:memory:/docker/1", wsl), "wsl2 host, container cgroup: virtual");
     check(vm::from_linux("Microsoft Corporation", "Virtual Machine", host, false, "0::/", "6.5.0-azure"), "linux hyper-v guest");
     check(vm::from_sysctl("1\n") && !vm::from_sysctl("0\n") && vm::from_sysctl("kern.hv_vmm_present: 1") && !vm::from_sysctl(""), "sysctl");
 }
@@ -427,6 +431,13 @@ static void client() {
     replies.push_back(expired_reply);
     check(e.consume().error_code == "license_expired" && std::filesystem::exists(dir / "license.lic") && e.evaluate_local().status == Status::Expired,
           "consume: license_expired keeps the license");
+    // A check() that can't reach the server: last_error_code() is "network" and the result is the local one; a success clears it.
+    replies.push_back(token_reply({{"refreshAfter", format_time(ms - 3600000LL)}}));
+    check(e.activate("LR-TEST").success, "network: due token activated");
+    replies.push_back(HttpResponse{});  // status 0: not reached
+    check(e.check().valid() && e.last_error_code() == "network", "network: check() reports it; the result is unchanged");
+    replies.push_back(token_reply(json::object()));
+    check(e.refresh() && e.last_error_code().empty(), "network: a successful refresh clears it");
     std::filesystem::remove_all(dir, ec);
 }
 

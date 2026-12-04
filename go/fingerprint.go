@@ -46,6 +46,14 @@ func readFirst(paths ...string) string {
 	return ""
 }
 
+// volumeSerial is the "XXXX-XXXX" serial "vol" prints for a drive, without the dash and in upper case; "" when unreadable.
+func volumeSerial(drive string) string {
+	if m := regexp.MustCompile(`(?i)([0-9A-F]{4})-([0-9A-F]{4})`).FindStringSubmatch(run("cmd", "/c", "vol", drive)); len(m) == 3 {
+		return strings.ToUpper(m[1] + m[2])
+	}
+	return ""
+}
+
 var placeholder = regexp.MustCompile(`(?i)^[0F]*$`)
 
 // CollectFingerprint hashes this device's identifiers for product (Windows, macOS, Linux).
@@ -56,8 +64,11 @@ func CollectFingerprint(vendor, product string) Fingerprint {
 	case "windows":
 		osName = "windows"
 		machine = find(run("reg", "query", `HKLM\SOFTWARE\Microsoft\Cryptography`, "/v", "MachineGuid", "/reg:64"), `MachineGuid\s+REG_SZ\s+(\S+)`)
-		if m := regexp.MustCompile(`(?i)([0-9A-F]{4})-([0-9A-F]{4})`).FindStringSubmatch(run("cmd", "/c", "vol", "C:")); len(m) == 3 {
-			disk = strings.ToUpper(m[1] + m[2])
+		disk = volumeSerial("C:")
+		// C: first, so the value of registered devices stays the same; the system drive only when C: has no serial (Windows on
+		// another drive and no C: volume).
+		if sys := strings.TrimSpace(os.Getenv("SystemDrive")); disk == "" && sys != "" && !strings.EqualFold(sys, "C:") {
+			disk = volumeSerial(sys)
 		}
 		board = strings.TrimSpace(run("powershell", "-NoProfile", "-Command", "(Get-CimInstance Win32_ComputerSystemProduct).UUID"))
 	case "darwin":

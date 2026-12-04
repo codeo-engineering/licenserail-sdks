@@ -60,7 +60,8 @@ $check(VirtualMachine::isContainer(false, "0::/system.slice/containerd.service\n
 $wsl = "5.15.153.1-microsoft-standard-WSL2\n";
 $check(VirtualMachine::isWsl($wsl) && VirtualMachine::isWsl('4.4.0-19041-Microsoft') && !VirtualMachine::isWsl('6.5.0-generic'), 'wsl osrelease');
 $check(!VirtualMachine::fromLinux('Microsoft Corporation', 'Virtual Machine', $cpuVm, false, '0::/', $wsl), 'wsl2: not virtual (hypervisor flag)');
-$check(!VirtualMachine::fromLinux(null, null, $cpuVm, true, "12:memory:/docker/1", $wsl), 'wsl2: not virtual (docker)');
+$check(VirtualMachine::fromLinux(null, null, $cpuVm, true, "12:memory:/docker/1", $wsl), 'container on a wsl2 host (Docker Desktop): virtual');
+$check(VirtualMachine::fromLinux(null, null, $cpuVm, false, '0::/docker/abc', $wsl), 'container on wsl2 by cgroup: virtual');
 $check(VirtualMachine::fromLinux('Microsoft Corporation', 'Virtual Machine', $cpuHost, false, '0::/', '6.5.0-azure'), 'linux hyper-v guest');
 $d1 = VirtualMachine::detect();
 $check(($d1 === null || is_bool($d1)) && VirtualMachine::detect() === $d1, 'detect runs once and caches');
@@ -148,7 +149,8 @@ $calls = [];
 $replies = [];
 $transport = static function (string $url, string $json, int $timeout) use (&$calls, &$replies): ?array {
     $calls[] = ['url' => $url, 'body' => json_decode($json, true)];
-    return array_shift($replies) ?? [500, '{"code":"error","message":"no reply"}'];
+    $r = array_shift($replies) ?? [500, '{"code":"error","message":"no reply"}'];
+    return $r === 'offline' ? null : $r; // 'offline': the license server can't be reached
 };
 $last = static function () use (&$calls): array { return $calls[count($calls) - 1]; };
 $isClientTime = static fn($v): bool => is_string($v) && preg_match('/^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ$/', $v) === 1
@@ -377,7 +379,37 @@ $replies = [[502, '']];
 $r = $e->activate('KEY-1');
 $check(!$r->success && $r->message === $messages['unknownMessage'], 'empty error body: Server error.');
 
-foreach ([$dir, $dir2, $dir3, $dir4, $dir5, $dir6] as $d) {
+// lastErrorCode: 'network' after a check() whose refresh couldn't reach the server (the result is unchanged), null after a success.
+$dir7 = sys_get_temp_dir() . '/licenserail-rules-' . bin2hex(random_bytes(4));
+$net = new LicenseClient(['serverUrl' => 'https://licensing.test', 'vendor' => 'ten_x', 'product' => 'app', 'publicKeyPem' => $pem,
+    'refreshOnStartup' => true, 'storageDir' => $dir7, 'fingerprint' => $device, 'transport' => $transport]);
+$replies = [[200, json_encode(['token' => $sign($payload([]))])]];
+$net->activate('KEY-1');
+$replies = ['offline'];
+$check($net->check()->isValid() && $net->lastErrorCode === 'network', "check() offline: still valid, lastErrorCode 'network'");
+$replies = [[200, json_encode(['token' => $sign($payload([]))])]];
+$check($net->check()->isValid() && $net->lastErrorCode === null, 'a successful refresh clears lastErrorCode');
+
+// The test-license warning: error_log, once per process, off with suppressTestLicenseWarning.
+$dir8 = sys_get_temp_dir() . '/licenserail-rules-' . bin2hex(random_bytes(4));
+$logFile = $dir8 . '-error.log';
+$previousLog = ini_set('error_log', $logFile);
+$testOptions = ['serverUrl' => 'https://licensing.test', 'vendor' => 'ten_x', 'product' => 'app', 'publicKeyPem' => $pem,
+    'storageDir' => $dir8, 'fingerprint' => $device, 'transport' => $transport];
+$quiet = new LicenseClient($testOptions + ['suppressTestLicenseWarning' => true]);
+$replies = [[200, json_encode(['token' => $sign($payload(['test' => true]))])]];
+$quiet->activate('KEY-1');
+$quiet->check();
+$check(!is_file($logFile) || trim((string) file_get_contents($logFile)) === '', 'suppressTestLicenseWarning: no warning');
+$loud = new LicenseClient($testOptions);
+$loud->check();
+(new LicenseClient($testOptions))->check();
+$logged = is_file($logFile) ? (string) file_get_contents($logFile) : '';
+$check(substr_count($logged, '[licenserail] Test license: not for production use.') === 1, 'test license: error_log once per process');
+ini_set('error_log', $previousLog === false ? '' : $previousLog);
+@unlink($logFile);
+
+foreach ([$dir, $dir2, $dir3, $dir4, $dir5, $dir6, $dir7, $dir8] as $d) {
     array_map('unlink', glob("$d/*") ?: []);
     @rmdir($d);
 }

@@ -30,6 +30,8 @@ public sealed class LicenseClientOptions
     public bool? VirtualMachine { get; init; }
     /// <summary>Detect virtual machines and containers and send the result (default true). false: <c>virtualMachine</c> is not sent.</summary>
     public bool DetectVirtualMachine { get; init; } = true;
+    /// <summary>Don't write the "Test license" warning to stderr (default false: written once per process).</summary>
+    public bool SuppressTestLicenseWarning { get; init; }
 }
 
 public sealed record ActivationResult(bool Success, string? ErrorCode, string Message)
@@ -147,6 +149,13 @@ public sealed class LicenseClient : IDisposable
 
     public LicenseState Current { get; private set; } = new(LicenseStatus.Missing, null);
     public string? LastServerMessage { get; private set; }
+    /// <summary>
+    /// Why the last refresh (also the one <see cref="CheckAsync"/> makes) failed: the server's code, or <see cref="ErrorCodes.Network"/>
+    /// when the server couldn't be reached; null after a successful refresh.
+    /// </summary>
+    public string? LastErrorCode { get; private set; }
+
+    private static int _warnedTest; // the test-license warning is written once per process
 
     /// <summary>
     /// Whether the app runs in a virtual machine or container (best effort): <see cref="LicenseClientOptions.VirtualMachine"/> if set,
@@ -222,10 +231,13 @@ public sealed class LicenseClient : IDisposable
                 _ => null,
             };
             try { await RefreshAsync(anomalies, ct).ConfigureAwait(false); }
-            catch (Exception ex) when (ex is HttpRequestException or TaskCanceledException or JsonException) { }
+            catch (Exception ex) when (ex is HttpRequestException or TaskCanceledException or JsonException)
+            {
+                LastErrorCode = ErrorCodes.Network; // offline: the local result stands until offlineUntil
+            }
             state = EvaluateLocal();
         }
-        if (state.License?.IsTest == true)
+        if (state.License?.IsTest == true && !_options.SuppressTestLicenseWarning && Interlocked.Exchange(ref _warnedTest, 1) == 0)
             Console.Error.WriteLine("[licenserail] Test license: not for production use.");
         return state;
     }
@@ -443,6 +455,7 @@ public sealed class LicenseClient : IDisposable
         bool floating = payload?.Floating == true;
         var (ok, fresh, error) = await PostAsync(floating ? "api/client/v2/floating/heartbeat" : "api/client/v2/refresh",
             new { token, fingerprint = _fingerprint.Value, appVersion = _options.AppVersion, anomalies, clientTime = ClientTime }, ct).ConfigureAwait(false);
+        LastErrorCode = ok ? null : error?.Code ?? ErrorCodes.Network; // no code: not the license server's answer
         if (ok)
             SaveIfValid(fresh!);
         else if (IsRevoking(error))

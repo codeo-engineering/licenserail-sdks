@@ -40,13 +40,16 @@ if client.license and client.license.has_feature("export"):
   `grace_until`, `max_uses` / `uses`, `overage`.
 - Virtual machines and containers are detected (Windows `Win32_ComputerSystem`, Linux DMI / cpuinfo / cgroup, macOS
   `kern.hv_vmm_present`; `detect_virtual_machine()`) and sent as `virtualMachine` with activations, checkouts and trials.
-  Hypervisor names only (cloud vendor names are not on the list), WSL is not virtual, and the probe runs once per process on a
+  Hypervisor names only (cloud vendor names are not on the list), WSL is not virtual (a container is, also on a WSL kernel), and the probe runs once per process on a
   background thread, without a console window and with a 5-second timeout. It never starts when the client is created: it starts
   at the first activation, checkout or trial (which wait for it at most 5 seconds), or earlier when you call
   `client.warm_up_virtual_machine_detection()` (returns at once; call it when the app is about to ask for a key or start a trial).
   When it can't tell, nothing is sent.
   Override with `virtual_machine=True|False`, or pass `detect_virtual_machine=False` to send nothing.
 - Every activate, refresh, heartbeat, trial and borrow sends `clientTime` (UTC); a wrong device clock gives `clock_offset`.
+- `last_error_code`: why the last refresh failed, also the one `check()` makes (the server's code, or `"network"` when the
+  server couldn't be reached); `None` after a successful refresh. The check result itself is unchanged.
+- A test license gives one `warnings.warn` per process; `suppress_test_license_warning=True` turns it off.
 - Error codes are in `ActivationResult.error_code`; `error_message(code)` / `ERROR_MESSAGES` have fallback texts (for example
   `deactivation_limit_reached`, `device_banned`, `license_locked`, `seat_cooling_down`, `virtual_machine_not_allowed`).
 

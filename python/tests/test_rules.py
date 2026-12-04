@@ -72,7 +72,10 @@ class Detection(unittest.TestCase):
         self.assertFalse(is_wsl(None))
         wsl_cpu = "flags\t\t: fpu vme hypervisor\n"
         # WSL2 sets the hypervisor flag (and Docker in WSL a container marker), but it is not reported as virtual
-        self.assertFalse(linux_is_virtual("5.15.153.1-microsoft-standard-WSL2", True, "0::/docker/1", "", "", wsl_cpu))
+        self.assertFalse(linux_is_virtual("5.15.153.1-microsoft-standard-WSL2", False, "0::/", "", "", wsl_cpu))
+        # a container on a WSL2 kernel (Docker Desktop) is a container
+        self.assertTrue(linux_is_virtual("5.15.153.1-microsoft-standard-WSL2", True, "0::/", "", "", wsl_cpu))
+        self.assertTrue(linux_is_virtual("5.15.153.1-microsoft-standard-WSL2", False, "0::/docker/1", "", "", wsl_cpu))
         self.assertTrue(linux_is_virtual("6.8.0-45-generic", False, "0::/init.scope", "QEMU", "Standard PC", ""))
         self.assertTrue(linux_is_virtual("6.8.0-45-generic", False, "0::/", "", "", wsl_cpu))
         self.assertTrue(linux_is_virtual("6.8.0-45-generic", True, "0::/", None, None, None))
@@ -451,6 +454,25 @@ class Requests(unittest.TestCase):
         self.assertTrue(c.deactivate().success)
         self.assertEqual([p for p, _ in self.server.requests],
                          ["/api/client/v2/activate", "/api/client/v2/refresh", "/api/client/v2/deactivate"])
+
+    def test_check_that_cannot_reach_the_server_says_network_until_a_refresh_succeeds(self):
+        self.server.responses["/api/client/v2/activate"] = (200, {"token": sign(payload(refreshAfter="2026-12-01T00:00:00Z"))})
+        c = self.client()
+        c.activate("K-1")
+        post = c._post
+
+        def offline(*a, **kw):
+            raise ConnectionError("no route to host")
+        c._post = offline
+        self.assertTrue(c.check().valid)  # the result itself doesn't change
+        self.assertEqual(c.last_error_code, "network")
+        c._post = post
+        self.server.responses["/api/client/v2/refresh"] = (403, {"code": "clock_offset", "message": "Wrong clock."})
+        c.check()
+        self.assertEqual(c.last_error_code, "clock_offset")
+        self.server.responses["/api/client/v2/refresh"] = (200, {"token": sign(payload())})
+        self.assertTrue(c.check().valid)
+        self.assertIsNone(c.last_error_code)
 
     def test_refresh_body(self):
         self.server.responses["/api/client/v2/activate"] = (200, {"token": sign(payload())})

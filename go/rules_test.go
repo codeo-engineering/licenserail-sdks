@@ -13,6 +13,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"reflect"
 	"strings"
 	"sync"
@@ -86,8 +87,10 @@ func TestDetectionLinuxAndWSL(t *testing.T) {
 		cgroup, sysVendor, productName, cpuinfo string
 		want                                    bool
 	}{
-		// WSL2 sets the hypervisor flag (and Docker in WSL a container marker), but it is not reported as virtual
-		{"wsl2", "5.15.153.1-microsoft-standard-WSL2", true, "0::/docker/1", "", "", wslCPU, false},
+		// WSL2 sets the hypervisor flag, but WSL itself is not reported as virtual; a container on it (Docker Desktop) is
+		{"wsl2", "5.15.153.1-microsoft-standard-WSL2", false, "0::/", "", "", wslCPU, false},
+		{"container on wsl2 (marker file)", "5.15.153.1-microsoft-standard-WSL2", true, "0::/", "", "", wslCPU, true},
+		{"container on wsl2 (cgroup)", "5.15.153.1-microsoft-standard-WSL2", false, "0::/docker/1", "", "", wslCPU, true},
 		{"qemu guest", generic, false, "0::/init.scope", "QEMU", "Standard PC", "", true},
 		{"hypervisor flag", generic, false, "0::/", "", "", wslCPU, true},
 		{"container file", generic, true, "0::/", "", "", "", true},
@@ -813,5 +816,46 @@ func TestLicenseExpiredOnALocallyValidTokenIsReportedAndRetried(t *testing.T) {
 	m.respond("/api/client/v2/use", 403, expired)
 	if r := c.Consume(context.Background(), 1); r.ErrorCode != "license_expired" || c.License() == nil || c.EvaluateLocal().Status != Expired {
 		t.Errorf("consume license_expired keeps the license: %+v", r)
+	}
+}
+
+func TestCheckReportsANetworkFailureInLastErrorCodeAndClearsItOnSuccess(t *testing.T) {
+	m, s, now := newMockServer(t), newSigner(t), testNow
+	m.respond("/api/client/v2/activate", 200, map[string]string{"token": s.sign(t, testPayload(nil))})
+	c := newTestClient(t, m, s, &now, nil)
+	c.Activate(context.Background(), "K-1", "")
+	now = testNow.Add(10 * 24 * time.Hour) // due
+	url := c.opts.ServerURL
+	c.opts.ServerURL = "http://127.0.0.1:1" // nothing listens there
+	if r := c.Check(context.Background()); r.Status != Valid || c.LastErrorCode() != "network" {
+		t.Errorf("unreachable: result unchanged, LastErrorCode network: %+v, %q", r, c.LastErrorCode())
+	}
+	c.opts.ServerURL = url
+	m.respond("/api/client/v2/refresh", 403, map[string]string{"code": "clock_offset", "message": "Clock."})
+	if c.Check(context.Background()); c.LastErrorCode() != "clock_offset" {
+		t.Errorf("refused: the server's code: %q", c.LastErrorCode())
+	}
+	m.respond("/api/client/v2/refresh", 200, map[string]string{"token": s.sign(t, testPayload(func(p *Payload) {
+		p.IssuedAt, p.RefreshAfter, p.OfflineUntil = now, now.Add(24*time.Hour), now.Add(30*24*time.Hour)
+	}))})
+	if r := c.Check(context.Background()); r.Status != Valid || c.LastErrorCode() != "" {
+		t.Errorf("cleared after a successful refresh: %+v, %q", r, c.LastErrorCode())
+	}
+}
+
+func TestTestLicenseWarningCanBeTurnedOff(t *testing.T) {
+	m, s, now := newMockServer(t), newSigner(t), testNow
+	m.respond("/api/client/v2/activate", 200, map[string]string{"token": s.sign(t, testPayload(func(p *Payload) { p.Test = true }))})
+	c := newTestClient(t, m, s, &now, func(o *Options) { o.SuppressTestLicenseWarning = true })
+	c.Activate(context.Background(), "K-1", "")
+	r, w, _ := os.Pipe()
+	stderr := os.Stderr
+	os.Stderr = w
+	c.Check(context.Background())
+	os.Stderr = stderr
+	w.Close()
+	out, _ := io.ReadAll(r)
+	if len(out) != 0 {
+		t.Errorf("no warning when suppressed: %q", out)
 	}
 }

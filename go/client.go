@@ -39,6 +39,8 @@ type Options struct {
 	VirtualMachine *bool
 	// DisableVirtualMachineDetection sends no "virtualMachine" at all unless VirtualMachine is set.
 	DisableVirtualMachineDetection bool
+	// SuppressTestLicenseWarning turns off the warning Check writes to stderr (once per process) for a test license.
+	SuppressTestLicenseWarning bool
 }
 
 // Result of an activation or deactivation.
@@ -134,6 +136,9 @@ type Client struct {
 	// expiredAt is when that answer came (c.now()).
 	expiredToken string
 	expiredAt    time.Time
+	// lastErrorCode is why the last refresh failed: "network" when the server couldn't be reached, else the server's code;
+	// "" after a successful refresh.
+	lastErrorCode string
 	// LastServerMessage explains why a license was removed by the server.
 	LastServerMessage string
 }
@@ -272,10 +277,28 @@ func (c *Client) Check(ctx context.Context) CheckResult {
 		_ = c.Refresh(ctx, anomalies)
 		r = c.EvaluateLocal()
 	}
-	if r.License != nil && r.License.Test {
-		fmt.Fprintln(os.Stderr, "[licenserail] Test license: not for production use.")
+	if r.License != nil && r.License.Test && !c.opts.SuppressTestLicenseWarning {
+		testLicenseWarning.Do(func() { fmt.Fprintln(os.Stderr, "[licenserail] Test license: not for production use.") })
 	}
 	return r
+}
+
+// testLicenseWarning makes the test license warning appear once per process.
+var testLicenseWarning sync.Once
+
+// LastErrorCode says why the last refresh (also the one Check makes) failed: "network" when the license server couldn't be
+// reached, otherwise the server's code (e.g. license_expired, clock_offset). "" after a successful refresh. Check's result
+// itself stays the offline evaluation.
+func (c *Client) LastErrorCode() string {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.lastErrorCode
+}
+
+func (c *Client) setLastErrorCode(code string) {
+	c.mu.Lock()
+	c.lastErrorCode = code
+	c.mu.Unlock()
 }
 
 // Activate activates licenseKey on this device (a floating license is checked out and kept alive with heartbeats).
@@ -483,11 +506,21 @@ func (c *Client) Refresh(ctx context.Context, anomalies []string) error {
 	resp, err := c.post(ctx, path, map[string]interface{}{"token": token, "fingerprint": c.fingerprint(),
 		"appVersion": c.opts.AppVersion, "anomalies": anomalies, "clientTime": c.clientTime()})
 	if err != nil {
+		c.setLastErrorCode("network")
 		return err
 	}
 	if resp.ok {
-		c.saveIfValid(resp.Token)
+		if c.saveIfValid(resp.Token) {
+			c.setLastErrorCode("")
+		} else {
+			c.setLastErrorCode("invalid_token")
+		}
 	} else {
+		code := resp.Code
+		if code == "" {
+			code = "network" // no code: not the license server's answer (a proxy, a captive portal)
+		}
+		c.setLastErrorCode(code)
 		c.forgetIfRevoked(resp, token)
 	}
 	return nil

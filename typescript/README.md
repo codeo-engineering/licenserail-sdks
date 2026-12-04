@@ -35,7 +35,7 @@ const canExport = client.license?.hasFeature('export')
 - `isVirtualMachineAsync()` (and the exported `detectVirtualMachine()`): best-effort VM/container detection without admin
   rights, with the same narrow rules in every LicenseRail SDK: hypervisor names (VMware, VirtualBox, QEMU, KVM, Xen, Parallels,
   ..., and a Microsoft "Virtual Machine") in Win32_ComputerSystem or Linux DMI, the Linux `hypervisor` CPU flag, containers,
-  macOS `kern.hv_vmm_present`. Cloud vendor names, Hyper-V/VBS hosts and WSL are not virtual. The probe never blocks: it runs
+  macOS `kern.hv_vmm_present`. Cloud vendor names, Hyper-V/VBS hosts and WSL are not virtual, but a container is, also on a WSL kernel (Docker Desktop). The probe never blocks: it runs
   once per process as a hidden child process, is killed after 5 seconds (then `virtualMachine` is not sent), and requests await
   the cached answer. Sent with activations, floating checkouts and trials; override with
   `virtualMachine: true | false | () => boolean | Promise<boolean>`, or `detectVirtualMachine: false` to not send it. The
@@ -43,6 +43,10 @@ const canExport = client.license?.hasFeature('export')
   or in the constructor: it starts at the first activate, checkout or trial (which waits for it, at most 5 seconds), or earlier
   in the background when you call `client.warmUpVirtualMachineDetection()` (returns at once; once per process).
 - Every request carries the device clock (`clientTime`); the server answers `clock_offset` when it is far off.
+- `lastErrorCode`: why the last refresh failed, also the one `check()` makes (the server's code, or `network` when the server
+  couldn't be reached); null after a successful refresh. The check result itself is unchanged.
+- A test license writes "[licenserail] Test license: not for production use." with `console.warn` (stderr) once per process;
+  `suppressTestLicenseWarning: true` turns it off.
 - Offline checks apply the token's `matching` (`default`, `strict`, `loose`) and `maxAppVersion` (status
   `AppVersionNotAllowed` when `appVersion` is newer; versions compare like the server, `test-vectors/versions.json`). `license` also shows `isExpired` (expired, but its strategy keeps it
   working), `isInGrace` / `graceUntil`, `borrowedUntil`, `maxUses` / `uses`, `isOverage` and `matching`.

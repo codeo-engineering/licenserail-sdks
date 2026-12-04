@@ -118,8 +118,11 @@ public final class LicenseClient {
 
     private Licensing.Fingerprint fingerprint() { if (fp == null) fp = fingerprintSupplier.get(); return fp; }
     public String lastServerMessage() { return lastServerMessage; }
-    /** The error code of the last refused refresh or heartbeat (e.g. clock_offset, app_version_not_allowed); null after a success. */
+    /** The error code of the last refused refresh or heartbeat (e.g. clock_offset, app_version_not_allowed; "network" when the server couldn't be reached); null after a success. */
     public String lastErrorCode() { return lastErrorCode; }
+
+    /** The test-license warning is written once per process (package-private for the tests). */
+    static final java.util.concurrent.atomic.AtomicBoolean TEST_LICENSE_WARNED = new java.util.concurrent.atomic.AtomicBoolean();
 
     /**
      * Whether the app runs on a virtual machine or in a container (detected once, best effort), as sent with activations, floating
@@ -186,7 +189,9 @@ public final class LicenseClient {
             try { refresh(anomalies); } catch (IOException | InterruptedException e) { /* offline: the local result stands */ }
             r = evaluateLocal();
         }
-        if (r.license() != null && r.license().isTest()) System.err.println("[licenserail] Test license: not for production use.");
+        if (r.license() != null && r.license().isTest() && !options.suppressTestLicenseWarning()
+            && TEST_LICENSE_WARNED.compareAndSet(false, true))
+            System.err.println("[licenserail] Test license: not for production use.");
         return r;
     }
 
@@ -260,7 +265,13 @@ public final class LicenseClient {
         body.put("appVersion", options.appVersion());
         body.put("anomalies", anomalies);
         body.put("clientTime", clientTime());
-        Map<String, Object> r = post(floating ? "/api/client/v2/floating/heartbeat" : "/api/client/v2/refresh", body);
+        Map<String, Object> r;
+        try {
+            r = post(floating ? "/api/client/v2/floating/heartbeat" : "/api/client/v2/refresh", body);
+        } catch (IOException e) {
+            lastErrorCode = ErrorCodes.NETWORK; // the server couldn't be reached; the license stays as it is
+            throw e;
+        }
         lastErrorCode = r.get("error") == null ? null : (String) r.get("code");
         if (r.get("error") == null) saveIfValid(r.get("token"));
         else forgetIfRevoked(r, token);

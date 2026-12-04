@@ -51,8 +51,11 @@ public final class Fingerprints {
         String osName;
         if (os.contains("win")) {
             machine = find(run("reg", "query", "HKLM\\SOFTWARE\\Microsoft\\Cryptography", "/v", "MachineGuid", "/reg:64"), "MachineGuid\\s+REG_SZ\\s+(\\S+)");
-            Matcher m = Pattern.compile("([0-9A-F]{4})-([0-9A-F]{4})", Pattern.CASE_INSENSITIVE).matcher(nz(run("cmd", "/c", "vol", "C:")));
-            disk = m.find() ? (m.group(1) + m.group(2)).toUpperCase(Locale.ROOT) : null;
+            disk = volumeSerial("C:");
+            // Windows on another drive without a C: volume: the system drive. C: stays first, so no existing value changes.
+            String systemDrive = System.getenv("SystemDrive");
+            if (disk == null && systemDrive != null && !systemDrive.trim().isEmpty() && !systemDrive.trim().equalsIgnoreCase("C:"))
+                disk = volumeSerial(systemDrive.trim());
             board = nz(run("powershell", "-NoProfile", "-Command", "(Get-CimInstance Win32_ComputerSystemProduct).UUID")).trim();
             osName = "windows";
         } else if (os.contains("mac")) {
@@ -64,7 +67,7 @@ public final class Fingerprints {
         } else {
             machine = file("/etc/machine-id");
             if (machine == null) machine = file("/var/lib/dbus/machine-id");
-            disk = null;
+            disk = linuxRootFilesystemUuid();
             board = file("/sys/class/dmi/id/product_uuid");
             osName = "linux";
         }
@@ -73,8 +76,51 @@ public final class Fingerprints {
             Licensing.hashComponent(vendor, product, "host", host), Licensing.hashComponent(vendor, product, "board", board), osName);
     }
 
+    /** The serial number of a Windows volume ("vol C:"), as 8 upper-case hex digits; null when it can't be read. */
+    private static String volumeSerial(String drive) {
+        Matcher m = Pattern.compile("([0-9A-F]{4})-([0-9A-F]{4})", Pattern.CASE_INSENSITIVE).matcher(nz(run("cmd", "/c", "vol", drive)));
+        return m.find() ? (m.group(1) + m.group(2)).toUpperCase(Locale.ROOT) : null;
+    }
+
+    /**
+     * Linux: the filesystem UUID of the root mount, the same source as the Go and .NET SDKs (the device of "/" in
+     * /proc/self/mountinfo, then {@code blkid -s UUID -o value <device>}; stdout only, nothing on a non-zero exit).
+     */
+    static String linuxRootFilesystemUuid() {
+        return rootDeviceUuid(file("/proc/self/mountinfo"), dev -> runChecked("blkid", "-s", "UUID", "-o", "value", dev));
+    }
+
+    /** The UUID of the device mounted at "/" in {@code mountinfo}, read with {@code blkid}; null when either has nothing. */
+    static String rootDeviceUuid(String mountinfo, java.util.function.Function<String, String> blkid) {
+        if (mountinfo == null) return null;
+        for (String line : mountinfo.split("\n")) {
+            String[] f = line.trim().split("\\s+");
+            for (int i = 0; i < f.length; i++) {
+                if (f[i].equals("-") && f.length > 4 && f[4].equals("/") && i + 2 < f.length) {
+                    String uuid = blkid.apply(f[i + 2]);
+                    uuid = uuid == null ? null : uuid.trim();
+                    return uuid == null || uuid.isEmpty() ? null : uuid;
+                }
+            }
+        }
+        return null;
+    }
+
+    /** The computer name; on Linux, when InetAddress can't resolve it (no hosts entry), /etc/hostname, then $HOSTNAME. */
     private static String hostName() {
-        try { return InetAddress.getLocalHost().getHostName(); } catch (IOException e) { return null; }
+        String name;
+        try { name = InetAddress.getLocalHost().getHostName(); } catch (IOException | SecurityException e) { name = null; }
+        if (name != null && !name.trim().isEmpty()) return name;
+        return hostNameFallback(file("/etc/hostname"), System.getenv("HOSTNAME"));
+    }
+
+    /** The first line of /etc/hostname, else the HOSTNAME environment variable; null when neither has a name. */
+    static String hostNameFallback(String etcHostname, String envHostname) {
+        if (etcHostname != null) {
+            String first = etcHostname.split("\\R", 2)[0].trim();
+            if (!first.isEmpty()) return first;
+        }
+        return envHostname == null || envHostname.trim().isEmpty() ? null : envHostname.trim();
     }
 
     private static String nz(String s) { return s == null ? "" : s; }

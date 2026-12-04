@@ -3,7 +3,11 @@ use chrono::{DateTime, SecondsFormat, TimeZone, Utc};
 use p256::ecdsa::VerifyingKey;
 use serde_json::{json, Value};
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
+
+/// The test-license warning is printed once per process.
+static TEST_LICENSE_WARNED: AtomicBool = AtomicBool::new(false);
 
 /// Client options. `server_url`, `vendor`, `product` and `public_key_pem` are required.
 ///
@@ -39,6 +43,8 @@ pub struct Options {
     pub virtual_machine: Option<bool>,
     /// false: no detection, and no `virtualMachine` is sent unless `virtual_machine` is set. Default true.
     pub detect_virtual_machine: bool,
+    /// true: `check()` doesn't print the test-license warning (otherwise once per process, on stderr). Default false.
+    pub suppress_test_license_warning: bool,
 }
 
 impl Default for Options {
@@ -57,6 +63,7 @@ impl Default for Options {
             key_id: None,
             virtual_machine: None,
             detect_virtual_machine: true,
+            suppress_test_license_warning: false,
         }
     }
 }
@@ -150,6 +157,8 @@ pub struct LicenseClient {
     expired_token: Option<String>,
     /// When that `license_expired` answer came (in memory only).
     expired_at: Option<DateTime<Utc>>,
+    /// Why the last refresh failed: `network` when the server couldn't be reached, else the server's code; None after a success.
+    last_error_code: Option<String>,
 }
 
 /// After `license_expired`, `check()` asks the server again for the same token at most this often; an explicit `refresh()` or
@@ -189,7 +198,8 @@ impl LicenseClient {
         });
         let agent = ureq::AgentBuilder::new().timeout(opts.timeout).build();
         // The virtual machine probe is not started here (never at app start): see warm_up_virtual_machine_detection.
-        Ok(LicenseClient { fp: opts.fingerprint.clone(), opts, key, dir, agent, last_server_message: None, expired_token: None, expired_at: None })
+        Ok(LicenseClient { fp: opts.fingerprint.clone(), opts, key, dir, agent, last_server_message: None, expired_token: None, expired_at: None,
+            last_error_code: None })
     }
 
     fn fingerprint(&mut self) -> Fingerprint {
@@ -267,10 +277,18 @@ impl LicenseClient {
             let _ = self.refresh(anomalies);
             r = self.evaluate_local();
         }
-        if r.license.as_ref().map_or(false, |l| l.is_test()) {
+        if r.license.as_ref().map_or(false, |l| l.is_test()) && !self.opts.suppress_test_license_warning
+            && !TEST_LICENSE_WARNED.swap(true, Ordering::Relaxed)
+        {
             eprintln!("[licenserail] Test license: not for production use.");
         }
         r
+    }
+
+    /// Why the last refresh (also the one inside `check()`) failed: `network` when the license server couldn't be reached,
+    /// otherwise the server's code (e.g. `clock_offset`); None after a successful refresh.
+    pub fn last_error_code(&self) -> Option<&str> {
+        self.last_error_code.as_deref()
     }
 
     pub fn activate(&mut self, license_key: &str, machine_name: Option<&str>) -> ActivationResult {
@@ -432,10 +450,18 @@ impl LicenseClient {
         let path = if floating { "/api/client/v2/floating/heartbeat" } else { "/api/client/v2/refresh" };
         let body = json!({ "token": token, "fingerprint": self.fingerprint(), "appVersion": self.opts.app_version, "anomalies": anomalies,
             "clientTime": client_time() });
-        let (success, v) = self.post(path, &body)?;
+        let (success, v) = match self.post(path, &body) {
+            Ok(answer) => answer,
+            Err(e) => {
+                self.last_error_code = Some("network".to_string());
+                return Err(e);
+            }
+        };
         if success {
+            self.last_error_code = None;
             self.save_if_valid(v["token"].as_str().unwrap_or(""));
         } else {
+            self.last_error_code = Some(v["code"].as_str().filter(|c| !c.is_empty()).unwrap_or("network").to_string());
             self.forget_if_revoked(&v, &token);
         }
         Ok(())

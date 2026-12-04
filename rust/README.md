@@ -23,7 +23,11 @@ let can_export = client.license().map_or(false, |l| l.has_feature("export"));
 ```
 
 - `check()` on every start: offline verification; online refresh when the token is due, or when only the server can clear the
-  state (expired, suspended, offline too long, clock problems).
+  state (expired, suspended, offline too long, clock problems). `last_error_code()` says why the last refresh (also the one
+  inside `check()`) failed: `network` when the server couldn't be reached, otherwise the server's code; None after a success.
+  The `check()` result itself is the local one either way.
+- A test license prints `[licenserail] Test license: not for production use.` on stderr, once per process; set
+  `suppress_test_license_warning: true` to turn it off.
 - `activate(key)` on the license screen; floating licenses are checked out and kept alive automatically where the platform allows.
 - `deactivate()` frees the seat (needs internet).
 - Build `Options` with `..Options::default()` (or `..Default::default()`) after the fields you set: new options are added in
@@ -51,11 +55,14 @@ let can_export = client.license().map_or(false, |l| l.has_feature("export"));
 - Virtual machines and containers are detected (Windows `Win32_ComputerSystem`, Linux DMI / cpuinfo / cgroup, macOS
   `kern.hv_vmm_present`; `detect_virtual_machine()`) and sent as `virtualMachine` with activations, checkouts and trials.
   Override with `virtual_machine: Some(true|false)`, or set `detect_virtual_machine: false` to send nothing. Hypervisor names
-  only (cloud vendor names are not on the list), WSL is not virtual, and the probe runs once per process without a console
+  only (cloud vendor names are not on the list), WSL is not virtual (a container on a WSL2 host, such as Docker Desktop, is),
+  and the probe runs once per process without a console
   window and with a 5-second timeout (the process is killed), on a background thread. It never starts when the client is
   created: it starts at the first activation, checkout or trial (which wait for it at most until that timeout), or earlier
   when you call `client.warm_up_virtual_machine_detection()` (returns at once; call it when the app is about to ask for a key
   or start a trial). When it can't tell, nothing is sent.
+- Device fingerprint, as in the other SDKs: the Linux disk id is the root filesystem's UUID (`blkid`); on Windows the disk id
+  is the serial of `C:`, or of `%SystemDrive%` when `C:` has none.
 - Activate, refresh, heartbeat, trial and borrow send `clientTime` (UTC); a wrong device clock gives `clock_offset`.
 - Error codes are in `error_code`; `error_message(code, None)` / `ERROR_MESSAGES` have fallback texts (for example
   `deactivation_limit_reached`, `device_banned`, `license_locked`, `seat_cooling_down`, `virtual_machine_not_allowed`).

@@ -137,10 +137,14 @@ public final class VirtualMachines {
         return fromLinux(sysVendor, productName, cpuinfo, containerMarker, cgroup, null);
     }
 
-    /** Linux: false under WSL; otherwise a hypervisor name in DMI, the hypervisor CPU flag, or a container. */
+    /**
+     * Linux: a container (also a Docker container on a WSL2 host, e.g. Docker Desktop); otherwise false under WSL; otherwise a
+     * hypervisor name in DMI or the hypervisor CPU flag.
+     */
     public static boolean fromLinux(String sysVendor, String productName, String cpuinfo, boolean containerMarker, String cgroup, String osrelease) {
+        if (isContainer(containerMarker, cgroup)) return true;
         if (isWsl(osrelease)) return false;
-        return isVirtualHardware(sysVendor, productName) || hasHypervisorFlag(cpuinfo) || isContainer(containerMarker, cgroup);
+        return isVirtualHardware(sysVendor, productName) || hasHypervisorFlag(cpuinfo);
     }
 
     /** {@code sysctl -n kern.hv_vmm_present}: 1 inside a virtual machine. */

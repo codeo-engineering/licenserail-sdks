@@ -78,13 +78,14 @@ public static partial class VirtualMachines
         osrelease is not null && (osrelease.Contains("microsoft", StringComparison.OrdinalIgnoreCase) || osrelease.Contains("WSL", StringComparison.OrdinalIgnoreCase));
 
     /// <summary>
-    /// The Linux rule: false under WSL; otherwise true when the DMI vendor or product names a hypervisor, the CPU has the
-    /// <c>hypervisor</c> flag, or the process runs in a container (<paramref name="containerFile"/>: /.dockerenv or
-    /// /run/.containerenv exists; or /proc/1/cgroup names docker, kubepods, containerd or lxc).
+    /// The Linux rule: true when the process runs in a container (<paramref name="containerFile"/>: /.dockerenv or
+    /// /run/.containerenv exists; or /proc/1/cgroup names docker, kubepods, containerd or lxc), also on a WSL kernel (a Docker
+    /// Desktop container runs on one); otherwise false under WSL, and true when the DMI vendor or product names a hypervisor or
+    /// the CPU has the <c>hypervisor</c> flag.
     /// </summary>
     public static bool LinuxIsVirtual(string? osrelease, string? sysVendor, string? productName, string? cpuinfo, bool containerFile, string? cgroup) =>
-        !IsWsl(osrelease)
-        && (IsVirtualHardware(sysVendor, productName) || CpuInfoHasHypervisor(cpuinfo) || containerFile || CgroupIsContainer(cgroup));
+        containerFile || CgroupIsContainer(cgroup)
+        || (!IsWsl(osrelease) && (IsVirtualHardware(sysVendor, productName) || CpuInfoHasHypervisor(cpuinfo)));
 
     /// <summary>Whether /proc/cpuinfo lists the "hypervisor" CPU flag.</summary>
     public static bool CpuInfoHasHypervisor(string? cpuinfo) =>

@@ -78,8 +78,10 @@ final class RulesTests: XCTestCase {
         XCTAssertFalse(VirtualMachine.isWSL("6.5.0-generic"))
         XCTAssertFalse(VirtualMachine.fromLinux(sysVendor: "Microsoft Corporation", productName: "Virtual Machine", cpuinfo: guest, containerMarker: false,
                                                 cgroup: "0::/", osRelease: wsl), "WSL2 is not virtual")
-        XCTAssertFalse(VirtualMachine.fromLinux(sysVendor: nil, productName: nil, cpuinfo: guest, containerMarker: true, cgroup: "12:memory:/docker/1",
-                                                osRelease: wsl), "WSL2 with docker is not virtual")
+        XCTAssertTrue(VirtualMachine.fromLinux(sysVendor: nil, productName: nil, cpuinfo: guest, containerMarker: true, cgroup: "0::/",
+                                               osRelease: wsl), "a container on WSL2 (Docker Desktop): marker file")
+        XCTAssertTrue(VirtualMachine.fromLinux(sysVendor: nil, productName: nil, cpuinfo: guest, containerMarker: false, cgroup: "12:memory:/docker/1",
+                                               osRelease: wsl), "a container on WSL2 (Docker Desktop): cgroup")
         XCTAssertTrue(VirtualMachine.fromLinux(sysVendor: "Microsoft Corporation", productName: "Virtual Machine", cpuinfo: host, containerMarker: false,
                                                cgroup: "0::/", osRelease: "6.5.0-azure"), "Linux Hyper-V guest")
         XCTAssertEqual(VirtualMachine.detect(), VirtualMachine.detect(), "detected once per process")
@@ -171,6 +173,8 @@ final class RulesTests: XCTestCase {
         var replies: [(Int, [String: Any])] = []
         var last: [String: Any] { calls.last!.body }
         var lastPath: String { calls.last!.url.path }
+        /// true: the transport fails as if the server couldn't be reached.
+        var offline = false
     }
 
     private func isClientTime(_ v: Any?) -> Bool {
@@ -183,6 +187,7 @@ final class RulesTests: XCTestCase {
                                          publicKeyPEM: signer.publicKey.pemRepresentation, storageDirectory: dir, refreshOnStartup: refreshOnStartup,
                                          fingerprint: device, keyId: "key_1", virtualMachine: virtualMachine, detectVirtualMachine: detect,
                                          transport: { url, body in
+                                             if server.offline { throw URLError(.notConnectedToInternet) }
                                              server.calls.append((url, try JSONSerialization.jsonObject(with: body) as! [String: Any]))
                                              let r = server.replies.isEmpty ? (500, ["code": "error"] as [String: Any]) : server.replies.removeFirst()
                                              return (r.0, try JSONSerialization.data(withJSONObject: r.1))
@@ -462,6 +467,35 @@ final class RulesTests: XCTestCase {
         server.replies.append((200, ["token": try sign([:])]))
         r = await c.check()
         XCTAssertTrue(r.isValid)
+    }
+
+    /// A check() whose refresh can't reach the server keeps its result and sets lastErrorCode to "network"; a successful refresh
+    /// clears it. The test license warning can be turned off.
+    func testCheckReportsANetworkFailureAndClearsItOnSuccess() async throws {
+        let server = Server()
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("licenserail-rules-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let c = try client(server, dir: dir, virtualMachine: true, detect: false, refreshOnStartup: true)
+        server.replies.append((200, ["token": try sign([:])]))
+        _ = await c.activate(licenseKey: "LR-TEST")
+        server.offline = true
+        var r = await c.check()
+        XCTAssertEqual(r.status, .valid, "the result stays the offline evaluation")
+        XCTAssertEqual(c.lastErrorCode, "network")
+        server.offline = false
+        server.replies.append((403, ["code": "clock_offset", "message": "Clock."]))
+        r = await c.check()
+        XCTAssertEqual(c.lastErrorCode, "clock_offset")
+        server.replies.append((200, ["token": try sign([:])]))
+        r = await c.check()
+        XCTAssertTrue(r.isValid)
+        XCTAssertNil(c.lastErrorCode, "cleared after a successful refresh")
+
+        let options = LicenseClient.Options(serverURL: URL(string: "https://licensing.test")!, vendor: "ten_x", product: "app",
+                                            publicKeyPEM: signer.publicKey.pemRepresentation, suppressTestLicenseWarning: true)
+        XCTAssertTrue(options.suppressTestLicenseWarning)
+        XCTAssertFalse(LicenseClient.Options(serverURL: URL(string: "https://licensing.test")!, vendor: "ten_x", product: "app",
+                                             publicKeyPEM: signer.publicKey.pemRepresentation).suppressTestLicenseWarning, "warns by default")
     }
 
     /// The portable SHA-256/HMAC (platforms without CryptoKit or swift-crypto) agrees with the crypto library.

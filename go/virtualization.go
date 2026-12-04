@@ -73,13 +73,17 @@ func IsWSL(osrelease string) bool {
 	return strings.Contains(text, "microsoft") || strings.Contains(text, "wsl")
 }
 
-// LinuxIsVirtual is the Linux rule on already-read files: WSL is never virtual; a container file (/.dockerenv,
-// /run/.containerenv), a container cgroup, a hypervisor name or the hypervisor CPU flag is.
+// LinuxIsVirtual is the Linux rule on already-read files: a container file (/.dockerenv, /run/.containerenv) or a container
+// cgroup is virtual, also on WSL (a Docker container on a Docker Desktop host runs on the WSL2 kernel); otherwise WSL itself is
+// not virtual, and a hypervisor name or the hypervisor CPU flag is.
 func LinuxIsVirtual(osrelease string, containerFile bool, cgroup, sysVendor, productName, cpuinfo string) bool {
+	if containerFile || CgroupIsContainer(cgroup) {
+		return true
+	}
 	if IsWSL(osrelease) {
 		return false
 	}
-	return containerFile || CgroupIsContainer(cgroup) || IsVMVendor(sysVendor, productName) || CPUInfoHasHypervisor(cpuinfo)
+	return IsVMVendor(sysVendor, productName) || CPUInfoHasHypervisor(cpuinfo)
 }
 
 // SysctlIsVM reads macOS "sysctl -n kern.hv_vmm_present": "1" inside a virtual machine.

@@ -87,14 +87,20 @@ final class VirtualMachine
         return str_contains($r, 'microsoft') || str_contains($r, 'wsl');
     }
 
-    /** Linux: false under WSL; otherwise a hypervisor name in DMI, the hypervisor CPU flag, or a container. */
+    /**
+     * Linux: a container (also a Docker container on a WSL2 host, e.g. Docker Desktop); otherwise false under WSL; otherwise a
+     * hypervisor name in DMI or the hypervisor CPU flag.
+     */
     public static function fromLinux(?string $sysVendor, ?string $productName, ?string $cpuinfo, bool $markerFile, ?string $cgroup,
         ?string $osrelease = null): bool
     {
+        if (self::isContainer($markerFile, $cgroup)) {
+            return true;
+        }
         if (self::isWsl($osrelease)) {
             return false;
         }
-        return self::isVirtualHardware($sysVendor, $productName) || self::hasHypervisorFlag($cpuinfo) || self::isContainer($markerFile, $cgroup);
+        return self::isVirtualHardware($sysVendor, $productName) || self::hasHypervisorFlag($cpuinfo);
     }
 
     private static function file(string $path): ?string

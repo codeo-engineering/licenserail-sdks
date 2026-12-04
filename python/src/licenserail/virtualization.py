@@ -69,10 +69,13 @@ def parse_windows_system(output: Optional[str]) -> tuple[str, str]:
 
 def linux_is_virtual(osrelease: Optional[str], container_file: bool, cgroup: Optional[str], sys_vendor: Optional[str],
                      product_name: Optional[str], cpuinfo: Optional[str]) -> bool:
-    """The Linux rule on already-read files: WSL is never virtual; a container, a hypervisor name or the hypervisor flag is."""
+    """The Linux rule on already-read files: a container is virtual, also on a WSL kernel (a Docker Desktop container runs on
+    one); otherwise WSL is never virtual, and a hypervisor name or the hypervisor flag is."""
+    if container_file or cgroup_is_container(cgroup):
+        return True
     if is_wsl(osrelease):
         return False
-    return container_file or cgroup_is_container(cgroup) or is_vm_vendor(sys_vendor, product_name) or cpuinfo_has_hypervisor(cpuinfo)
+    return is_vm_vendor(sys_vendor, product_name) or cpuinfo_has_hypervisor(cpuinfo)
 
 
 def _run(cmd: list[str]) -> Optional[str]:

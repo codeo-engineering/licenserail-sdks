@@ -34,7 +34,7 @@ let canExport = client.license?.hasFeature("export") == true
   (Apple builds don't link it). Platforms with neither (Windows, Android) compile but fail closed: `LicenseClient.init` throws
   `LicenseRailError.signingUnavailable`, since signatures can't be checked there.
 - Virtual machines (macOS `kern.hv_vmm_present`; on iOS the simulator; on Linux hypervisor names in DMI, the cpuinfo hypervisor
-  flag and containers, WSL is not virtual) are detected once per process, without child processes, and sent as `virtualMachine` with activations,
+  flag and containers; WSL itself is not virtual, a container on it is) are detected once per process, without child processes, and sent as `virtualMachine` with activations,
   checkouts and trials (`client.virtualMachine`); `virtualMachine: true|false` overrides it, `detectVirtualMachine: false` turns it off.
   Detection never runs at app start or in `init`: the first activation, checkout or trial starts it off the caller's thread and
   waits at most 5 seconds; `client.warmUpVirtualMachineDetection()` starts it earlier in the background (e.g. when the license
@@ -44,7 +44,11 @@ let canExport = client.license?.hasFeature("export") == true
 - New in this version: `LicenseStatus.appVersionNotAllowed`; an exhaustive `switch` over `LicenseStatus` needs a case for it.
 - Server refusals come back as `errorCode` (`device_banned`, `license_locked`, `clock_offset`, `app_version_not_allowed`,
   `location_not_allowed`, `seat_cooling_down`, `deactivation_limit_reached`, `virtual_machine_not_allowed`, `ip_blocked`...); they keep
-  the local license. `lastErrorCode` holds the last refused refresh. `transport:` replaces URLSession.
+  the local license. `lastErrorCode` holds why the last refresh failed, also the one `check()` makes: `network` when the server
+  couldn't be reached, else the server's code; nil after a successful refresh. `transport:` replaces URLSession.
+- A test license makes `check()` write a warning to stderr, once per process; `suppressTestLicenseWarning: true` turns it off.
+- macOS fingerprint: the disk component is the system volume's UUID (`diskutil info /`), as in the Go and .NET SDKs; it was
+  empty before (an empty component never counted toward a match, so registered Macs keep matching).
 - On `license_not_found`, `license_revoked`, `activation_revoked`, `wrong_machine` and `invalid_token` the
   local license is removed; other errors (network, `402`) keep it.
 - `license_expired` keeps the local license: the server doesn't deactivate the device, it only refuses the refresh. The status

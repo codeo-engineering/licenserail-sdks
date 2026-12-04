@@ -96,8 +96,14 @@ final class LicenseClient
     public ?string $lastServerMessage = null;
     /** Retry-After (seconds) of the last refused request; null when it had none. */
     private ?int $retryAfter = null;
-    /** The error code of the last refused refresh or heartbeat (e.g. clock_offset, app_version_not_allowed); null after a success. */
+    /**
+     * The error code of the last refused refresh or heartbeat (e.g. clock_offset, app_version_not_allowed; 'network' when the server
+     * couldn't be reached); null after a success.
+     */
     public ?string $lastErrorCode = null;
+    private bool $suppressTestLicenseWarning;
+    /** The test-license warning goes to error_log once per process. */
+    private static bool $testLicenseWarned = false;
     /** The token the server last refused with license_expired: kept, but Expired until a fresh token replaces it. */
     private ?string $expiredToken = null;
     /**
@@ -116,7 +122,7 @@ final class LicenseClient
      * no virtualMachine field. transport: fn(string $url, string $json, int $timeout): ?array [status, body] or [status, body, headers], null when
      * the server couldn't be reached (default: wp_remote_post or PHP streams).
      *
-     * @param array{serverUrl:string,vendor:string,product:string,publicKeyPem:string,storageDir?:string,appVersion?:string,refreshOnStartup?:bool,fingerprint?:array,siteUrl?:string,timeout?:int,keyId?:string,virtualMachine?:bool,detectVirtualMachine?:bool,transport?:callable} $options
+     * @param array{serverUrl:string,vendor:string,product:string,publicKeyPem:string,storageDir?:string,appVersion?:string,refreshOnStartup?:bool,fingerprint?:array,siteUrl?:string,timeout?:int,keyId?:string,virtualMachine?:bool,detectVirtualMachine?:bool,transport?:callable,suppressTestLicenseWarning?:bool} $options
      */
     public function __construct(array $options)
     {
@@ -136,6 +142,7 @@ final class LicenseClient
         $this->virtualMachine = $options['virtualMachine'] ?? null;
         $this->detectVirtualMachine = $options['detectVirtualMachine'] ?? false; // server-side: off by default (license-rules.md)
         $this->transport = $options['transport'] ?? null;
+        $this->suppressTestLicenseWarning = $options['suppressTestLicenseWarning'] ?? false;
         $this->clock = $options['clock'] ?? static fn(): int => time();
         $this->dir = $options['storageDir'] ?? sys_get_temp_dir() . '/licenserail/' . $this->product;
         if (!isset($options['storageDir']) && function_exists('get_option') && function_exists('update_option')) {
@@ -234,6 +241,10 @@ final class LicenseClient
             $this->refresh($anomalies);
             $r = $this->evaluateLocal();
         }
+        if ($r->license !== null && $r->license->isTest() && !$this->suppressTestLicenseWarning && !self::$testLicenseWarned) {
+            self::$testLicenseWarned = true;
+            error_log('[licenserail] Test license: not for production use.');
+        }
         return $r;
     }
 
@@ -308,7 +319,7 @@ final class LicenseClient
         [$ok, $data] = $this->post($floating ? '/api/client/v2/floating/heartbeat' : '/api/client/v2/refresh',
             ['token' => $token, 'fingerprint' => $this->fingerprint, 'appVersion' => $this->appVersion, 'anomalies' => $anomalies,
                 'clientTime' => self::clientTime()]);
-        $this->lastErrorCode = $ok ? null : ($data['code'] ?? null);
+        $this->lastErrorCode = $ok ? null : ($data['code'] ?? ErrorCodes::NETWORK); // no answer from the license server: 'network'
         if ($ok) {
             $this->saveIfValid($data['token'] ?? '');
         } else {

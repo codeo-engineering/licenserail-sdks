@@ -1,6 +1,7 @@
 #include "licenserail/client.hpp"
 
 #include <array>
+#include <cctype>
 #include <atomic>
 #include <chrono>
 #include <cstdio>
@@ -153,13 +154,49 @@ static std::optional<std::string> read_file(const std::string& path) {
     return s.empty() ? std::nullopt : std::optional<std::string>(s);
 }
 
+#if !defined(_WIN32) && !defined(__APPLE__)
+/// Linux disk id: the filesystem UUID of the root device (blkid, stdout only; nothing on a failure exit), like Go and .NET.
+static std::optional<std::string> linux_root_uuid() {
+    std::ifstream f("/proc/self/mountinfo");
+    if (!f) return std::nullopt;
+    std::string info((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
+    std::string dev = root_device(info);
+    // The device goes through the shell: only plain paths (/dev/sda2, /dev/mapper/vg-root, UUID=...) are passed.
+    if (dev.empty() || !std::regex_match(dev, std::regex("[A-Za-z0-9/._:=+-]+"))) return std::nullopt;
+    FILE* pipe = popen(("blkid -s UUID -o value " + dev + " 2>/dev/null").c_str(), "r");
+    if (!pipe) return std::nullopt;
+    std::string out;
+    std::array<char, 256> buf{};
+    while (fgets(buf.data(), static_cast<int>(buf.size()), pipe)) out += buf.data();
+    if (pclose(pipe) != 0) return std::nullopt;
+    out.erase(out.find_last_not_of(" \t\r\n") + 1);
+    out.erase(0, out.find_first_not_of(" \t\r\n"));
+    return out.empty() ? std::nullopt : std::optional<std::string>(out);
+}
+#endif
+
 Fingerprint collect_fingerprint(const std::string& vendor, const std::string& product) {
     std::optional<std::string> machine, disk, host, board;
     std::string os;
 #ifdef _WIN32
     os = "windows";
     machine = find(run("reg query HKLM\\SOFTWARE\\Microsoft\\Cryptography /v MachineGuid /reg:64"), "MachineGuid\\s+REG_SZ\\s+(\\S+)");
-    if (auto v = find(run("cmd /c vol C:"), "([0-9A-F]{4}-[0-9A-F]{4})")) { std::string s = *v; s.erase(4, 1); disk = s; }
+    auto serial = [](const std::string& drive) -> std::optional<std::string> {
+        auto v = find(run("cmd /c vol " + drive), "([0-9A-F]{4}-[0-9A-F]{4})");
+        if (!v) return std::nullopt;
+        std::string s = *v;
+        s.erase(4, 1);
+        return s;
+    };
+    // C: first, so devices registered with it keep the same value; the system drive only when C: gives no serial.
+    disk = serial("C:");
+    if (!disk) {
+        const char* sd = std::getenv("SystemDrive");
+        std::string system = sd ? sd : "";
+        if (system.size() == 2 && std::isalpha(static_cast<unsigned char>(system[0])) && system[1] == ':' &&
+            std::toupper(static_cast<unsigned char>(system[0])) != 'C')
+            disk = serial(system);
+    }
     board = find(run("powershell -NoProfile -Command \"(Get-CimInstance Win32_ComputerSystemProduct).UUID\""), "([0-9A-F-]{36})");
     if (const char* h = std::getenv("COMPUTERNAME")) host = h;
 #elif defined(__APPLE__)
@@ -175,6 +212,7 @@ Fingerprint collect_fingerprint(const std::string& vendor, const std::string& pr
     if (!machine) machine = read_file("/var/lib/dbus/machine-id");
     board = read_file("/sys/class/dmi/id/product_uuid");
     host = read_file("/etc/hostname");
+    disk = linux_root_uuid();
 #endif
     if (board && std::regex_match(std::regex_replace(*board, std::regex("-"), ""), std::regex("[0Ff]*"))) board.reset();
     return {hash_component(vendor, product, "machine", machine), hash_component(vendor, product, "disk", disk), hash_component(vendor, product, "host", host),
@@ -460,7 +498,9 @@ CheckResult Client::check() {
         refresh(anomalies);
         r = evaluate_local();
     }
-    if (r.license && r.license->test) std::cerr << "[licenserail] Test license: not for production use.\n";
+    static std::atomic<bool> warned{false};  // once per process
+    if (r.license && r.license->test && !options_.suppress_test_license_warning && !warned.exchange(true))
+        std::cerr << "[licenserail] Test license: not for production use.\n";
     return r;
 }
 

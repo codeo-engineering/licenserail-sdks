@@ -109,7 +109,10 @@ test('virtual machine rules: WSL, Linux, Windows hosts and guests', () => {
   assert.equal(isWsl('5.15.167.4-microsoft-standard-WSL2\n'), true)
   assert.equal(isWsl('4.4.0-19041-Microsoft'), true)
   assert.equal(isWsl('6.8.0-45-generic'), false)
-  assert.equal(linuxIsVirtual({ osrelease: '5.15.167.4-microsoft-standard-WSL2', cpuinfo: cpu, containerFile: true, cgroup: '0::/docker/x' }), false)
+  assert.equal(linuxIsVirtual({ osrelease: '5.15.167.4-microsoft-standard-WSL2', cpuinfo: cpu, cgroup: '0::/' }), false)
+  // a container on a WSL2 kernel (Docker Desktop) is a container
+  assert.equal(linuxIsVirtual({ osrelease: '5.15.167.4-microsoft-standard-WSL2', cpuinfo: cpu, containerFile: true }), true)
+  assert.equal(linuxIsVirtual({ osrelease: '5.15.167.4-microsoft-standard-WSL2', cpuinfo: cpu, cgroup: '0::/docker/x' }), true)
   assert.equal(linuxIsVirtual({ osrelease: '4.4.0-19041-Microsoft', cpuinfo: cpu }), false)
   assert.equal(linuxIsVirtual({ osrelease: '6.8.0-45-generic', cpuinfo: cpu }), true)
   assert.equal(linuxIsVirtual({ osrelease: '6.8.0-45-generic', sysVendor: 'QEMU', productName: 'Standard PC' }), true)
@@ -516,6 +519,28 @@ test('after license_expired, check() asks the server at most hourly; refresh() a
   h.reply(payload({ issuedAt: at(49).toISOString(), expiresAt: at(400 * 24).toISOString(), refreshAfter: at(72).toISOString(), offlineUntil: at(32 * 24).toISOString() }))
   assert.equal((await h.client.activate('KEY')).success, true)
   assert.equal((await h.client.check()).valid, true)
+  h.done()
+})
+
+test('a check() that cannot reach the server says network until a refresh succeeds', async () => {
+  let down = false
+  const h = harness()
+  h.reply(payload())
+  await h.client.activate('KEY')
+  h.setNow(at(48))   // due
+  const real = h.client['options'].fetch
+  h.client['options'].fetch = async (...a) => { if (down) throw new TypeError('fetch failed'); return real(...a) }   // a network error
+  down = true
+  const offline = await h.client.check()
+  assert.equal(offline.valid, true)   // the result itself doesn't change
+  assert.equal(h.client.lastErrorCode, 'network')
+  down = false
+  h.replyRaw(403, '{"code":"clock_offset","message":"Wrong time."}')
+  await h.client.check()
+  assert.equal(h.client.lastErrorCode, 'clock_offset')
+  h.reply(payload({ issuedAt: at(48).toISOString(), refreshAfter: at(72).toISOString(), offlineUntil: at(32 * 24).toISOString() }))
+  assert.equal((await h.client.check()).valid, true)
+  assert.equal(h.client.lastErrorCode, null)
   h.done()
 })
 
