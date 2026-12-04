@@ -51,7 +51,8 @@ $canExport = $client->license()?->hasFeature('export');
 - On `license_not_found`, `license_revoked`, `activation_revoked`, `wrong_machine` and `invalid_token` the
   local license is removed; other errors (network, `402`) keep it.
 - `license_expired` keeps the local license: the server doesn't deactivate the site, it only refuses the refresh. The status
-  is `'Expired'` (not valid), and every `check()` refreshes again, so a renewal is picked up without the key.
+  is `'Expired'` (not valid), and `check()` refreshes again at most once an hour (the time is stored as `license.expired`, a
+  hash of the refused token and the time, so page loads don't wait on the server), so a renewal is picked up without the key.
 - Get the public key with `licenserail public-key --pem` or `licenserail init php`.
 
 Developed in [licenserail-sdks](https://github.com/codeo-engineering/licenserail-sdks) (`php/`); this code is copied from there on every release, send changes there. Tests: `composer test`

@@ -304,8 +304,11 @@ $check($v->check()->isValid() && count($calls) === $n + 1 && str_ends_with($last
 // license_expired keeps the license (the server doesn't deactivate the site): Expired, refreshed again on the next check() (a
 // new request: a new client), and a renewal is picked up without the key.
 $dir6 = sys_get_temp_dir() . '/licenserail-rules-' . bin2hex(random_bytes(4));
-$request = static fn(): LicenseClient => new LicenseClient(['serverUrl' => 'https://licensing.test', 'vendor' => 'ten_x', 'product' => 'app',
-    'publicKeyPem' => $pem, 'storageDir' => $dir6, 'fingerprint' => $device, 'transport' => $transport]);
+$clockNow = time();
+$request = static function () use ($pem, $dir6, $device, $transport, &$clockNow): LicenseClient {
+    return new LicenseClient(['serverUrl' => 'https://licensing.test', 'vendor' => 'ten_x', 'product' => 'app', 'publicKeyPem' => $pem,
+        'storageDir' => $dir6, 'fingerprint' => $device, 'transport' => $transport, 'clock' => static function () use (&$clockNow): int { return $clockNow; }]);
+};
 $past = gmdate('c', time() - 3600);
 $expiredReply = [403, '{"code":"license_expired","message":"The license has expired."}'];
 $x = $request();
@@ -316,8 +319,11 @@ $n = count($calls);
 $xr = $request()->check();
 $check(count($calls) === $n + 1 && str_ends_with($last()['url'], '/api/client/v2/refresh'), 'license_expired: an expired token is still refreshed');
 $check($xr->status === 'Expired' && $xr->license !== null && $x->license() !== null, 'license_expired: the license is kept, Expired');
+// Within the hour a new page load doesn't ask again (it would wait on the server every time); after it, the renewal is picked up.
+$check($request()->check()->status === 'Expired' && count($calls) === $n + 1, 'license_expired: no server call within the hour');
+$clockNow += LicenseClient::EXPIRED_RETRY_SECONDS;
 $replies = [[200, json_encode(['token' => $sign($payload([]))])]];
-$check($request()->check()->isValid() && count($calls) === $n + 2, 'license_expired: the renewal is picked up by the next check()');
+$check($request()->check()->isValid() && count($calls) === $n + 2, 'license_expired: the renewal is picked up after the hour');
 // A token still valid offline: the server's license_expired is reported, and every later check() asks again.
 $replies = [[200, json_encode(['token' => $sign($payload(['refreshAfter' => $past]))])], $expiredReply];
 $x = $request();
@@ -325,14 +331,16 @@ $x->refresh();
 $xr = $x->check();
 $check($xr->status === 'Expired' && $x->evaluateLocal()->status === 'Expired' && $x->lastErrorCode === ErrorCodes::LICENSE_EXPIRED
     && $x->lastServerMessage === 'The license has expired.' && $x->license() !== null, 'license_expired on a locally valid token: Expired, kept');
-$replies = [$expiredReply];
 $n = count($calls);
-$check($x->check()->status === 'Expired' && count($calls) === $n + 1, 'license_expired: check() asks again');
+$check($x->check()->status === 'Expired' && count($calls) === $n, 'license_expired: check() waits an hour');
+$check($request()->check()->status === 'Expired' && count($calls) === $n, 'license_expired: a new request waits too');
+$clockNow += LicenseClient::EXPIRED_RETRY_SECONDS;
 $replies = [$expiredReply];
-$check($request()->check()->status === 'Expired' && count($calls) === $n + 2, 'license_expired: a new request asks again');
+$check($request()->check()->status === 'Expired' && count($calls) === $n + 1, 'license_expired: asks again after the hour');
 $replies = [$expiredReply];
 $check($x->consume()->errorCode === ErrorCodes::LICENSE_EXPIRED && $x->license() !== null && $x->evaluateLocal()->status === 'Expired',
     'consume: license_expired keeps the license');
+$clockNow += LicenseClient::EXPIRED_RETRY_SECONDS;
 $replies = [[200, json_encode(['token' => $sign($payload([]))])]];
 $check($x->check()->isValid(), 'license_expired: valid again after a renewal');
 

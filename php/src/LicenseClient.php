@@ -100,6 +100,14 @@ final class LicenseClient
     public ?string $lastErrorCode = null;
     /** The token the server last refused with license_expired: kept, but Expired until a fresh token replaces it. */
     private ?string $expiredToken = null;
+    /**
+     * After a license_expired answer the automatic check() asks the server again at most once an hour. Every page load is a new
+     * PHP process, so the time is stored next to the license ("license.expired": a hash of the refused token and the time), like
+     * other WordPress licensing clients cache license checks; without it an expired site asked the server on every page load.
+     */
+    public const EXPIRED_RETRY_SECONDS = 3600;
+    /** @var callable(): int Unix time; replaceable in tests. */
+    private $clock;
 
     /**
      * keyId: the environment's public signing key id (startTrial). virtualMachine: sent instead of detecting it. detectVirtualMachine:
@@ -128,6 +136,7 @@ final class LicenseClient
         $this->virtualMachine = $options['virtualMachine'] ?? null;
         $this->detectVirtualMachine = $options['detectVirtualMachine'] ?? false; // server-side: off by default (license-rules.md)
         $this->transport = $options['transport'] ?? null;
+        $this->clock = $options['clock'] ?? static fn(): int => time();
         $this->dir = $options['storageDir'] ?? sys_get_temp_dir() . '/licenserail/' . $this->product;
         if (!isset($options['storageDir']) && function_exists('get_option') && function_exists('update_option')) {
             $this->optionPrefix = 'licenserail_' . preg_replace('/[^a-z0-9_-]/', '_', strtolower($this->vendor . '_' . $this->product)) . '_';
@@ -195,6 +204,9 @@ final class LicenseClient
         $last = $this->decodeHistory($this->read('license.seen'));
         $now = new \DateTimeImmutable('now', new \DateTimeZone('UTC'));
         $status = Licensing::evaluate($p, $this->product, $this->fingerprint, $now, $last, $this->appVersion);
+        if ($this->expiredToken === null && $this->expiredRefusal($token) !== null) {
+            $this->expiredToken = $token; // refused in an earlier request
+        }
         if ($status === 'Valid' && $token === $this->expiredToken) { // the server said license_expired: valid only after a renewal
             $status = 'Expired';
         }
@@ -215,6 +227,8 @@ final class LicenseClient
                 $this->startTrial();
                 $r = $this->evaluateLocal();
             }
+        } elseif ($r->status === 'Expired' && $this->askedRecently()) {
+            // The server said license_expired less than an hour ago: don't make this page load wait for the same answer.
         } elseif ($due || in_array($r->status, ['Expired', 'Suspended', 'OfflineTooLong', 'ClockTampered', 'Unverified', 'AppVersionNotAllowed'], true)) {
             $anomalies = $r->status === 'ClockTampered' ? ['clock_rollback'] : ($r->status === 'Unverified' ? ['history_missing'] : null);
             $this->refresh($anomalies);
@@ -316,7 +330,23 @@ final class LicenseClient
         } elseif ($code === ErrorCodes::LICENSE_EXPIRED) {
             $this->expiredToken = $token;
             $this->lastServerMessage = $data['message'] ?? null;
+            $this->write('license.expired', json_encode(['token' => hash('sha256', $token), 'at' => ($this->clock)()]));
         }
+    }
+
+    /** When the stored token was refused with license_expired (unix time), or null. A new token makes the record irrelevant. */
+    private function expiredRefusal(string $token): ?int
+    {
+        $raw = $this->read('license.expired');
+        $record = $raw === null ? null : json_decode($raw, true);
+        return is_array($record) && ($record['token'] ?? null) === hash('sha256', $token) && is_int($record['at'] ?? null) ? $record['at'] : null;
+    }
+
+    private function askedRecently(): bool
+    {
+        $token = $this->read('license.lic');
+        $at = $token === null ? null : $this->expiredRefusal($token);
+        return $at !== null && ($this->clock)() - $at < self::EXPIRED_RETRY_SECONDS;
     }
 
     /**
