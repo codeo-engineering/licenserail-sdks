@@ -4,6 +4,12 @@ One version per working day with changes. All packages share the version; only t
 others stay on their last published version. The day's last commit carries the tag `vX.Y.Z` (Go: `go/vX.Y.Z`, CLI: `cli/vX.Y.Z`
 when they are released).
 
+## 0.1.8 — 2026-12-04
+
+Published: none yet.
+
+- Swift and PHP: `startTrial` takes a device name like `activate` does (`startTrial(machineName:)`, `startTrial(?string $machineName)`); the computer's name stays the default
+
 ## 0.1.7 — 2026-12-03
 
 Published: none yet.
