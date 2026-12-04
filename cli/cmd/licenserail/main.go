@@ -16,6 +16,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -85,7 +86,7 @@ type args struct {
 	bools  map[string]bool
 }
 
-var boolFlags = map[string]bool{"json": true, "yes": true, "live": true, "restricted": true, "floating": true, "pem": true, "agent": true, "clear-expiry": true}
+var boolFlags = map[string]bool{"json": true, "help": true, "version": true, "yes": true, "live": true, "restricted": true, "floating": true, "pem": true, "agent": true, "clear-expiry": true}
 
 func parse(raw []string) args {
 	a := args{flags: map[string][]string{}, bools: map[string]bool{}}
@@ -310,20 +311,33 @@ Env: LICENSERAIL_API_KEY, LICENSERAIL_ENV, LICENSERAIL_API_URL.
 }
 
 func main() {
-	if len(os.Args) < 2 || os.Args[1] == "help" || os.Args[1] == "--help" || os.Args[1] == "-h" {
-		usage()
-		return
-	}
-	if os.Args[1] == "version" || os.Args[1] == "--version" {
+	// Global flags may come before or after the command (`licenserail --json products list` = `licenserail products list --json`).
+	cmd, a := command(os.Args[1:])
+	if a.bools["version"] || cmd == "version" {
 		fmt.Println(version)
 		return
 	}
+	// --help anywhere shows the help and never runs the command (`login --help` used to start a real sign-in).
+	if cmd == "" || cmd == "help" || a.bools["help"] || a.bools["h"] || slices.Contains(a.pos, "-h") {
+		usage()
+		return
+	}
 	cfg := loadConfig()
-	a := parse(os.Args[2:])
 	c := &client{cfg: cfg, json: a.bools["json"], approval: a.get("approval")}
-	if err := run(c, os.Args[1], a); err != nil {
+	if err := run(c, cmd, a); err != nil {
 		fail(err)
 	}
+}
+
+// command splits the arguments into the command (the first word that isn't a flag) and the rest.
+func command(raw []string) (string, args) {
+	a := parse(raw)
+	if len(a.pos) == 0 {
+		return "", a
+	}
+	cmd := a.pos[0]
+	a.pos = a.pos[1:]
+	return cmd, a
 }
 
 // meta turns --meta k=v pairs into an object (numbers and booleans are kept as such).

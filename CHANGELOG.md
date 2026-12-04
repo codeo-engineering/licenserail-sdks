@@ -13,6 +13,8 @@ Published: none yet.
   `@codeo-solutions/licenserail-youtrack` (were `@codeo-engineering/...`, which get deprecated after the first release)
 - `tools/npm-placeholders`: placeholder packages that hold the unscoped names `licenserail`, `licenserail-embedded` and
   `licenserail-youtrack` (unpublished on 2026-11-26 and free for anyone to take); each only throws an error naming the scoped package
+- CLI: global flags work before the command too (`licenserail --json products list`, as the docs show, failed with "unknown
+  command"); `--help` anywhere shows the help (`login --help` started a real sign-in)
 
 ## 0.1.7 — 2026-12-03
 
