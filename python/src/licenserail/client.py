@@ -1,6 +1,7 @@
 """The licensing client for a vendor's app (no secrets: only the environment's public key)."""
 from __future__ import annotations
 
+import hashlib
 import http.client
 import json
 import os
@@ -186,6 +187,10 @@ def _run(cmd: list[str]) -> Optional[str]:
         return None
 
 
+def _token_hash(token: str) -> str:
+    return hashlib.sha256(token.encode("utf-8")).hexdigest()
+
+
 def _read(path: str) -> Optional[str]:
     try:
         v = Path(path).read_text().strip()
@@ -316,6 +321,10 @@ class LicenseClient:
         payload = verify_token(token, self._key)
         last_seen = decode_run_history(self._read("license.seen"), self.vendor, self.product, self.fingerprint)
         now = self._now()
+        if self._expired_token is None:
+            at = self._stored_expired_answer(token)
+            if at is not None:  # refused as expired before this process started
+                self._expired_token, self._expired_at = token, at
         status = evaluate(payload, self.product, self.fingerprint, now, last_seen, self.app_version)
         if status == "Valid" and token == self._expired_token:  # the server said license_expired: valid only after a renewal
             status = "Expired"
@@ -446,6 +455,7 @@ class LicenseClient:
         payload = verify_token(token, self._key) or {}
         if payload.get("trial") is True:  # a keyless trial has no seat to free
             self._delete("license.lic")
+            self._delete("license.expired")
             return ActivationResult(True, "The license has been removed from this device.")
         floating = payload.get("floating") is True
         try:
@@ -456,6 +466,7 @@ class LicenseClient:
         if not ok and data.get("code") not in REVOKING_CODES:
             return ActivationResult(False, error_message(data.get("code"), data.get("message")), data.get("code"), _retry_after(data))
         self._delete("license.lic")
+        self._delete("license.expired")
         if not ok and data.get("code") == "wrong_machine":
             return ActivationResult(False, data["message"], "wrong_machine")
         return ActivationResult(True, "The license has been removed from this device.")
@@ -503,10 +514,23 @@ class LicenseClient:
         if data.get("code") in REVOKING_CODES or data.get("code") == "lease_expired":
             self._stop_heartbeat()
             self._delete("license.lic")
+            self._delete("license.expired")
             self.last_server_message = data.get("message")
         elif data.get("code") == "license_expired":
             self._expired_token, self._expired_at = token, self._now()
             self.last_server_message = data.get("message")
+            # Kept next to the license, so a restart doesn't turn the refused token Valid again until refreshAfter (2026-12-04).
+            self._write("license.expired", json.dumps({"token": _token_hash(token), "at": int(self._expired_at.timestamp())}))
+
+    def _stored_expired_answer(self, token: str) -> Optional[datetime]:
+        """When the stored token was refused with license_expired, from license.expired; None for another token."""
+        try:
+            d = json.loads(self._read("license.expired") or "null")
+            if d["token"] != _token_hash(token) or not isinstance(d["at"], int):
+                return None
+            return datetime.fromtimestamp(d["at"], timezone.utc)
+        except (ValueError, TypeError, KeyError, OverflowError, OSError):
+            return None
 
     def _accept(self, ok: bool, data: dict, success: str) -> ActivationResult:
         if not ok:

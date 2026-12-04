@@ -463,6 +463,14 @@ static std::string refusal_message(const json& j, const std::string& code) { ret
 
 static bool is_ok(int status) { return status >= 200 && status < 300; }
 
+/// When `token` was refused with license_expired (ms), from the license.expired record; nullopt for another token or an unreadable record.
+static std::optional<int64_t> stored_expired_refusal(const std::string& raw, const std::string& token) {
+    json j = json::parse(raw, nullptr, false);
+    if (!j.is_object() || !j["token"].is_string() || j["token"].get<std::string>() != sha256_hex(token) || !j["at"].is_number_integer())
+        return std::nullopt;
+    return j["at"].get<int64_t>() * 1000;
+}
+
 CheckResult Client::evaluate_local() {
     std::string token = read("license.lic");
     if (token.empty()) { license_.reset(); return {Status::Missing, std::nullopt}; }
@@ -470,6 +478,12 @@ CheckResult Client::evaluate_local() {
     license_ = verify_token(token, options_.public_key_pem);
     auto last = decode_history(read("license.seen"));
     int64_t now = now_ms();
+    if (expired_token_.empty()) {
+        if (auto at = stored_expired_refusal(read("license.expired"), token)) {  // refused as expired before this process started
+            expired_token_ = token;
+            expired_at_ms_ = *at;
+        }
+    }
     Status s = evaluate(license_, options_.product, *fp_, now, last, options_.app_version);
     if (s == Status::Valid && token == expired_token_) s = Status::Expired;  // the server said license_expired: valid only after a renewal
     if ((s == Status::Valid || s == Status::Expired || s == Status::OfflineTooLong) && (!last || now > *last)) write("license.seen", encode_history(now));
@@ -541,6 +555,7 @@ ActivationResult Client::deactivate() {
     auto p = verify_token(token, options_.public_key_pem);
     if (p && p->is_trial()) {  // a trial has no seat to free
         remove("license.lic");
+        remove("license.expired");
         return {true, "", "The license has been removed from this device."};
     }
     json body = {{"token", token}, {"fingerprint", fp_json(fp())}};
@@ -550,6 +565,7 @@ ActivationResult Client::deactivate() {
     std::string code = text(j, "code");
     if (!is_ok(r.status) && !is_revoking_code(code)) return {false, code, refusal_message(j, code)};
     remove("license.lic");
+    remove("license.expired");
     return {true, "", "The license has been removed from this device."};
 }
 
@@ -574,10 +590,14 @@ bool Client::refresh(const std::vector<std::string>& anomalies) {
 
 void Client::forget_if_revoked(const std::string& code, const std::string& message, const std::string& token) {
     last_server_message_ = message;
-    if (is_revoking_code(code) || code == "lease_expired") remove("license.lic");
-    else if (code == "license_expired") {  // the device stays activated: kept, Expired, refreshed again
+    if (is_revoking_code(code) || code == "lease_expired") {
+        remove("license.lic");
+        remove("license.expired");
+    } else if (code == "license_expired") {  // the device stays activated: kept, Expired, refreshed again
         expired_token_ = token;
         expired_at_ms_ = now_ms();
+        // Kept next to the license, so a restart doesn't turn the refused token Valid again until refreshAfter (2026-12-04).
+        write("license.expired", json{{"token", sha256_hex(token)}, {"at", expired_at_ms_ / 1000}}.dump());
     }
 }
 

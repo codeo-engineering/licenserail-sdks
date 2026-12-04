@@ -162,6 +162,10 @@ public final class LicenseClient {
         Instant lastSeen = decodeHistory(read("license.seen"));
         Instant now = Instant.now();
         Licensing.Status status = Licensing.evaluate(payload, options.product(), fingerprint(), now, lastSeen, options.appVersion());
+        if (expired == null) {
+            Instant at = storedExpiredRefusal(token);
+            if (at != null) expired = new Refused(token, at); // refused as expired before this process started
+        }
         Refused x = expired;
         if (status == Licensing.Status.Valid && x != null && token.equals(x.token())) status = Licensing.Status.Expired; // valid only after a renewal
         if ((status == Licensing.Status.Valid || status == Licensing.Status.Expired || status == Licensing.Status.OfflineTooLong)
@@ -233,6 +237,7 @@ public final class LicenseClient {
         boolean floating = p != null && Boolean.TRUE.equals(p.get("floating"));
         if (p != null && new License(p).isTrial()) { // a trial has no seat to free
             delete("license.lic");
+            delete("license.expired");
             return new ActivationResult(true, null, "The license has been removed from this device.");
         }
         Map<String, Object> body = new LinkedHashMap<>();
@@ -243,6 +248,7 @@ public final class LicenseClient {
             String code = (String) r.get("code");
             if (r.get("error") != null && !Licensing.REVOKING_CODES.contains(code)) return refused(r);
             delete("license.lic");
+            delete("license.expired");
             return "wrong_machine".equals(code) ? refused(r)
                 : new ActivationResult(true, null, "The license has been removed from this device.");
         } catch (IOException | InterruptedException e) {
@@ -285,11 +291,32 @@ public final class LicenseClient {
     private void forgetIfRevoked(Map<String, Object> r, String token) {
         if (Licensing.REVOKING_CODES.contains(r.get("code")) || ErrorCodes.LEASE_EXPIRED.equals(r.get("code"))) {
             delete("license.lic");
+            delete("license.expired");
             lastServerMessage = String.valueOf(r.get("message"));
         } else if (ErrorCodes.LICENSE_EXPIRED.equals(r.get("code"))) {
             expired = new Refused(token, clock.instant());
             lastServerMessage = String.valueOf(r.get("message"));
+            // Kept next to the license, so a restart doesn't turn the refused token Valid again until refreshAfter (2026-12-04).
+            Map<String, Object> record = new LinkedHashMap<>();
+            record.put("token", tokenHash(token));
+            record.put("at", expired.at().getEpochSecond());
+            write("license.expired", Json.write(record));
         }
+    }
+
+    /** When the stored token was refused with license_expired, from license.expired; null for another token or an unreadable record. */
+    private Instant storedExpiredRefusal(String token) {
+        try {
+            String raw = read("license.expired");
+            if (raw == null) return null;
+            Map<String, Object> d = Json.object(raw);
+            return tokenHash(token).equals(d.get("token")) ? Instant.ofEpochSecond(((Number) d.get("at")).longValue()) : null;
+        } catch (RuntimeException e) { return null; }
+    }
+
+    private static String tokenHash(String token) {
+        try { return Licensing.hex(MessageDigest.getInstance("SHA-256").digest(token.getBytes(StandardCharsets.UTF_8)), false); }
+        catch (java.security.NoSuchAlgorithmException e) { throw new IllegalStateException(e); }
     }
 
     /**

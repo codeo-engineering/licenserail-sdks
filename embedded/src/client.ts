@@ -1,9 +1,11 @@
+import { hex, utf8Encode } from './encoding.js'
 import { evaluate, summarize, type LicenseStatus, type LicenseSummary } from './evaluate.js'
 import { fingerprintMatches } from './fingerprint.js'
 import {
   activateRequest, borrowRequest, consumeRequest, deactivateRequest, readResponse, readUseResponse, refreshDueAt, refreshRequest, trialRequest,
   type ErrorResponse, type HttpRequestDescription, type TrialHost,
 } from './protocol.js'
+import { sha256 } from './sha256.js'
 import { verifyTokenAsync, type Fingerprint, type LicensePayload } from './token.js'
 
 // A ready client for hosts that can await HTTP calls (browser extensions, web apps, workers, Electron renderers).
@@ -95,6 +97,8 @@ const EXPIRED_RETRY_MS = 60 * 60 * 1000
 /** The one rule (refresh, consume, borrow) for removing the local license: a revoking code or lease_expired. */
 const removesLicense = (code: string, revoking: boolean) => revoking || code === 'lease_expired'
 
+const tokenHash = (token: string) => hex(sha256(utf8Encode(token)))
+
 export function createLicenseClient(o: ClientOptions) {
   const send = o.transport ?? fetchTransport(o.timeoutMs ?? 10_000)
   const now = () => (o.now ? o.now() : new Date())
@@ -107,8 +111,29 @@ export function createLicenseClient(o: ClientOptions) {
    * license_expired keeps the license (the device stays activated on the server) but marks the token that was sent Expired, so
    * the app is told and the next refresh asks again; a renewal is picked up by that refresh without entering the key.
    */
-  const keepIfExpired = (r: ErrorResponse, sent?: string) => {
-    if (sent && r.code === 'license_expired') expired = { token: sent, at: now().getTime() }
+  const keepIfExpired = async (r: ErrorResponse, sent?: string) => {
+    if (!sent || r.code !== 'license_expired') return
+    expired = { token: sent, at: now().getTime() }
+    // Kept next to the token, so a restart doesn't turn the refused token Valid again until refreshAfter (2026-12-04).
+    await o.storage.set(key('expired'), JSON.stringify({ token: tokenHash(sent), at: Math.floor(expired.at / 1000) }))
+  }
+
+  /** When the stored token was refused with license_expired (ms), from the `expired` entry; null for another token. */
+  async function storedExpiredAnswer(token: string): Promise<number | null> {
+    try {
+      const raw = await o.storage.get(key('expired'))
+      if (!raw) return null
+      const d = JSON.parse(raw)
+      return d?.token === tokenHash(token) && Number.isInteger(d.at) ? d.at * 1000 : null
+    } catch {
+      return null
+    }
+  }
+
+  /** Removes the local license (and the license_expired record that belongs to it). */
+  async function clearLicense() {
+    await o.storage.remove(key('token'))
+    await o.storage.remove(key('expired'))
   }
 
   async function load(): Promise<{ token: string | null; lastSeen: Date | null }> {
@@ -121,6 +146,10 @@ export function createLicenseClient(o: ClientOptions) {
     const { token, lastSeen } = await load()
     if (!token) return { status: 'Missing', payload: null, summary: null }
     const payload = await verifyTokenAsync(token, o.publicKeyPem)
+    if (!expired) {
+      const at = await storedExpiredAnswer(token)
+      if (at !== null) expired = { token, at }   // refused as expired before this process started
+    }
     let status = evaluate(payload, o.product, o.fingerprint, now(), lastSeen, o.appVersion)
     if (status === 'Valid' && token === expired?.token) status = 'Expired'   // the server said license_expired: valid after a renewal
     if (status === 'Valid') await o.storage.set(key('lastSeen'), String(now().getTime()))
@@ -147,8 +176,8 @@ export function createLicenseClient(o: ClientOptions) {
       return { ok: true, state: await state() }
     }
     if (!r.ok) {
-      if (removesLicense(r.code, r.revokesLocalLicense)) await o.storage.remove(key('token'))
-      keepIfExpired(r, sent)
+      if (removesLicense(r.code, r.revokesLocalLicense)) await clearLicense()
+      await keepIfExpired(r, sent)
       return { ...failure(r), state: await state() }
     }
     return { ok: true, state: await state() }
@@ -158,13 +187,13 @@ export function createLicenseClient(o: ClientOptions) {
     const { token } = await load()
     const current = await state()
     if (!token || !current.payload || current.payload.trial === true) {
-      await o.storage.remove(key('token'))
+      await clearLicense()
       return { ok: true, state: await state() }
     }
     const res = await send(deactivateRequest({ ...target, token, floating: current.payload.floating === true }))
     const r = readResponse(res.status, res.body, res.retryAfter)
     if (r.ok || r.revokesLocalLicense) {
-      await o.storage.remove(key('token'))
+      await clearLicense()
       return { ok: true, state: await state() }
     }
     return { ...failure(r), state: current }
@@ -256,8 +285,8 @@ export function createLicenseClient(o: ClientOptions) {
       const res = await send(consumeRequest({ ...target, token, count }))
       const r = readUseResponse(res.status, res.body, res.retryAfter)
       if (r.ok) return r
-      if (removesLicense(r.code, r.revokesLocalLicense)) await o.storage.remove(key('token'))
-      keepIfExpired(r, token)
+      if (removesLicense(r.code, r.revokesLocalLicense)) await clearLicense()
+      await keepIfExpired(r, token)
       return failure(r)
     },
 

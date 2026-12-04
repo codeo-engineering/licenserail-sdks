@@ -627,6 +627,33 @@ fn license_expired_keeps_the_license_and_a_renewal_is_picked_up() {
 }
 
 #[test]
+fn license_expired_survives_a_restart() {
+    // The refused token is still locally valid: a restart used to turn it Valid again until refreshAfter.
+    let now = Utc::now();
+    let expired = json!({ "code": "license_expired", "message": "The license has expired." });
+    let server = MockServer::start();
+    server.respond("/api/client/v2/activate", 200, json!({ "token": sign(&payload_json(now, json!({ "refreshAfter": ts(now - Duration::hours(1)) }))) }));
+    let dir = temp_dir("license-expired-restart");
+    let mut c = client(&server, "unused", |o| o.storage_dir = Some(dir.clone()));
+    assert!(c.activate("K-1", None).success);
+    server.respond("/api/client/v2/refresh", 403, expired.clone());
+    assert_eq!(c.check().status, Status::Expired);
+    let before = server.count();
+    let mut restarted = client(&server, "unused", |o| o.storage_dir = Some(dir.clone()));
+    assert_eq!(restarted.evaluate_local().status, Status::Expired);
+    assert_eq!(restarted.check().status, Status::Expired);
+    assert_eq!(server.count(), before, "within the hour: no request from the new process either");
+    restarted.backdate_expired_refusal(Duration::minutes(61));
+    assert_eq!(restarted.check().status, Status::Expired);
+    assert_eq!(server.count(), before + 1, "asked again");
+    server.respond("/api/client/v2/refresh", 200, json!({ "token": sign(&payload_json(now, json!({}))) }));
+    restarted.backdate_expired_refusal(Duration::minutes(61));
+    assert!(restarted.check().is_valid(), "renewed: the fresh token ends it");
+    let mut again = client(&server, "unused", |o| o.storage_dir = Some(dir.clone()));
+    assert!(again.evaluate_local().is_valid());
+}
+
+#[test]
 fn check_reports_network_and_a_success_clears_it() {
     let now = Utc::now();
     // A port nobody listens on (bound, then freed): the refresh inside check() can't reach the server.

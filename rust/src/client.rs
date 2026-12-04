@@ -155,7 +155,7 @@ pub struct LicenseClient {
     pub last_server_message: Option<String>,
     /// The token the server last refused with `license_expired`: kept, but `Expired` until a fresh token replaces it.
     expired_token: Option<String>,
-    /// When that `license_expired` answer came (in memory only).
+    /// When that `license_expired` answer came (also kept in `license.expired`, so a restart remembers it).
     expired_at: Option<DateTime<Utc>>,
     /// Why the last refresh failed: `network` when the server couldn't be reached, else the server's code; None after a success.
     last_error_code: Option<String>,
@@ -241,6 +241,13 @@ impl LicenseClient {
         let fp = self.fingerprint();
         let last = self.read("license.seen").and_then(|v| self.decode_history(&v, &fp));
         let now = Utc::now();
+        if self.expired_token.is_none() {
+            if let Some(at) = self.stored_expired_refusal(&token) {
+                // refused as expired before this process started
+                self.expired_token = Some(token.clone());
+                self.expired_at = Some(at);
+            }
+        }
         let app = Some(self.opts.app_version.as_str()).filter(|v| !v.is_empty());
         let mut status = evaluate_app(payload.as_ref(), &self.opts.product, &fp, now, last, app);
         if status == Status::Valid && self.expired_token.as_deref() == Some(token.as_str()) {
@@ -417,6 +424,7 @@ impl LicenseClient {
         if payload.as_ref().map_or(false, |p| p.trial == Some(true)) {
             // A keyless trial has no seat to free.
             self.remove("license.lic");
+            self.remove("license.expired");
             return ok("The license has been removed from this device.");
         }
         let floating = payload.map_or(false, |p| p.is_floating());
@@ -430,6 +438,7 @@ impl LicenseClient {
                     return fail(&code, &error_message(&code, v["message"].as_str()));
                 }
                 self.remove("license.lic");
+                self.remove("license.expired");
                 if !success && code == "wrong_machine" {
                     return fail(&code, v["message"].as_str().unwrap_or(""));
                 }
@@ -498,12 +507,25 @@ impl LicenseClient {
         let code = v["code"].as_str().unwrap_or("");
         if REVOKING_CODES.contains(&code) || code == "lease_expired" {
             self.remove("license.lic");
+            self.remove("license.expired");
             self.last_server_message = v["message"].as_str().map(str::to_string);
         } else if code == "license_expired" {
+            let at = Utc::now();
             self.expired_token = Some(token.to_string());
-            self.expired_at = Some(Utc::now());
+            self.expired_at = Some(at);
             self.last_server_message = Some(error_message(code, v["message"].as_str()));
+            // Kept next to the license, so a restart doesn't turn the refused token Valid again until refreshAfter (2026-12-04).
+            self.write("license.expired", &json!({ "token": token_hash(token), "at": at.timestamp() }).to_string());
         }
+    }
+
+    /// When the stored token was refused with `license_expired`, from `license.expired`; None for another token or an unreadable record.
+    fn stored_expired_refusal(&self, token: &str) -> Option<DateTime<Utc>> {
+        let v: Value = serde_json::from_str(&self.read("license.expired")?).ok()?;
+        if v["token"].as_str()? != token_hash(token) {
+            return None;
+        }
+        Utc.timestamp_opt(v["at"].as_i64()?, 0).single()
     }
 
     /// The stored token is the one the server refused with `license_expired` less than `EXPIRED_RETRY` ago.
@@ -573,6 +595,12 @@ impl LicenseClient {
     fn remove(&self, name: &str) {
         let _ = std::fs::remove_file(self.dir.join(name));
     }
+}
+
+/// Lowercase hex SHA-256 of a token: `license.expired` names the refused token without storing it twice.
+fn token_hash(token: &str) -> String {
+    use sha2::{Digest, Sha256};
+    hex::encode(Sha256::digest(token.as_bytes()))
 }
 
 /// Current UTC time, ISO 8601 with milliseconds ("2026-12-01T12:00:00.000Z"), sent as `clientTime`.

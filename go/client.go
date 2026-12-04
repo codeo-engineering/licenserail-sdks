@@ -4,6 +4,8 @@ import (
 	"bytes"
 	"context"
 	"crypto/ecdsa"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -242,6 +244,11 @@ func (c *Client) EvaluateLocal() CheckResult {
 	now := c.now()
 	s := EvaluateApp(p, c.opts.Product, c.fingerprint(), now, last, c.opts.AppVersion)
 	c.mu.Lock()
+	if c.expiredToken == "" {
+		if at, ok := c.storedExpiredAnswer(token); ok { // refused as expired before this process started
+			c.expiredToken, c.expiredAt = token, at
+		}
+	}
 	refusedAsExpired := token == c.expiredToken
 	c.mu.Unlock()
 	if s == Valid && refusedAsExpired { // the server said license_expired: valid only after a renewal
@@ -452,6 +459,7 @@ func (c *Client) recentlyRefusedAsExpired() bool {
 func (c *Client) forgetIfRevoked(resp serverResponse, token string) {
 	if RevokingCodes[resp.Code] || resp.Code == "lease_expired" {
 		c.remove("license.lic")
+		c.remove("license.expired")
 		c.LastServerMessage = resp.Message
 	} else if resp.Code == "license_expired" {
 		now := c.now()
@@ -459,7 +467,28 @@ func (c *Client) forgetIfRevoked(resp serverResponse, token string) {
 		c.expiredToken, c.expiredAt = token, now
 		c.mu.Unlock()
 		c.LastServerMessage = resp.Message
+		// Kept next to the license, so a restart doesn't turn the refused token Valid again until refreshAfter (2026-12-04).
+		b, _ := json.Marshal(map[string]interface{}{"token": tokenHash(token), "at": now.Unix()})
+		c.write("license.expired", string(b))
 	}
+}
+
+// storedExpiredAnswer returns when the stored token was refused with license_expired, from license.expired; false for another
+// token or an unreadable record.
+func (c *Client) storedExpiredAnswer(token string) (time.Time, bool) {
+	var d struct {
+		Token string `json:"token"`
+		At    *int64 `json:"at"`
+	}
+	if json.Unmarshal([]byte(c.read("license.expired")), &d) != nil || d.At == nil || d.Token != tokenHash(token) {
+		return time.Time{}, false
+	}
+	return time.Unix(*d.At, 0), true
+}
+
+func tokenHash(token string) string {
+	h := sha256.Sum256([]byte(token))
+	return hex.EncodeToString(h[:])
 }
 
 // Deactivate removes the license from this device and frees its seat (floating: releases the lease).
@@ -472,6 +501,7 @@ func (c *Client) Deactivate(ctx context.Context) Result {
 	path := "/api/client/v2/deactivate"
 	if p := VerifyToken(token, c.key); p != nil && p.Trial {
 		c.remove("license.lic") // a keyless trial has no seat to free
+		c.remove("license.expired")
 		return Result{Success: true, Message: "The license has been removed from this device."}
 	} else if p != nil && p.Floating {
 		path = "/api/client/v2/floating/release"
@@ -484,6 +514,7 @@ func (c *Client) Deactivate(ctx context.Context) Result {
 		return Result{ErrorCode: resp.Code, Message: ErrorMessage(resp.Code, resp.Message), RetryAfterSeconds: resp.retryAfter}
 	}
 	c.remove("license.lic")
+	c.remove("license.expired")
 	if !resp.ok && resp.Code == "wrong_machine" {
 		return Result{ErrorCode: resp.Code, Message: resp.Message}
 	}

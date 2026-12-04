@@ -819,6 +819,42 @@ func TestLicenseExpiredOnALocallyValidTokenIsReportedAndRetried(t *testing.T) {
 	}
 }
 
+func TestLicenseExpiredSurvivesARestart(t *testing.T) {
+	// The refused token is still locally valid: a restart used to turn it Valid again until refreshAfter.
+	m, s, now := newMockServer(t), newSigner(t), testNow
+	dir := t.TempDir()
+	sameDir := func(o *Options) { o.StorageDir = dir }
+	m.respond("/api/client/v2/activate", 200, map[string]string{"token": s.sign(t, testPayload(nil))})
+	c := newTestClient(t, m, s, &now, sameDir)
+	c.Activate(context.Background(), "K-1", "")
+	now = testNow.Add(10 * 24 * time.Hour)
+	m.respond("/api/client/v2/refresh", 403, map[string]string{"code": "license_expired", "message": "The license has expired."})
+	if r := c.Check(context.Background()); r.Status != Expired {
+		t.Fatalf("reported Expired: %+v", r)
+	}
+	restarted := newTestClient(t, m, s, &now, sameDir) // a new process on the same storage
+	if r := restarted.EvaluateLocal(); r.Status != Expired {
+		t.Errorf("Expired offline after a restart: %+v", r)
+	}
+	if r := restarted.Check(context.Background()); r.Status != Expired || m.count() != 2 {
+		t.Errorf("within the hour no request from the new process either: %+v, %d requests", r, m.count())
+	}
+	now = now.Add(expiredRetry)
+	if r := restarted.Check(context.Background()); r.Status != Expired || m.count() != 3 {
+		t.Errorf("after the hour asked again: %+v, %d requests", r, m.count())
+	}
+	now = now.Add(expiredRetry)
+	m.respond("/api/client/v2/refresh", 200, map[string]string{"token": s.sign(t, testPayload(func(p *Payload) {
+		p.IssuedAt, p.RefreshAfter, p.OfflineUntil = now, now.Add(24*time.Hour), now.Add(30*24*time.Hour)
+	}))})
+	if r := restarted.Check(context.Background()); r.Status != Valid {
+		t.Errorf("renewed: the fresh token ends it: %+v", r)
+	}
+	if r := newTestClient(t, m, s, &now, sameDir).EvaluateLocal(); r.Status != Valid {
+		t.Errorf("valid after another restart: %+v", r)
+	}
+}
+
 func TestCheckReportsANetworkFailureInLastErrorCodeAndClearsItOnSuccess(t *testing.T) {
 	m, s, now := newMockServer(t), newSigner(t), testNow
 	m.respond("/api/client/v2/activate", 200, map[string]string{"token": s.sign(t, testPayload(nil))})

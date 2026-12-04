@@ -1,4 +1,4 @@
-import type { KeyObject } from 'node:crypto'
+import { createHash, type KeyObject } from 'node:crypto'
 import { mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { homedir, hostname, platform } from 'node:os'
 import { join } from 'node:path'
@@ -189,6 +189,7 @@ export class LicenseClient {
   private identified(): boolean { return fingerprintMatches(this.fingerprint(), this.fingerprint()) }
   private get tokenPath() { return join(this.dir, 'license.lic') }
   private get historyPath() { return join(this.dir, 'license.seen') }
+  private get expiredPath() { return join(this.dir, 'license.expired') }
 
   /**
    * What requests carry as `virtualMachine`: null (not sent) when detection is off (and no answer is set) or couldn't tell. The
@@ -248,6 +249,10 @@ export class LicenseClient {
     const payload = verifyToken(token, this.key)
     const lastSeen = decodeRunHistory(this.read(this.historyPath), this.options.vendor, this.options.product, this.fingerprint())
     const now = this.now()
+    if (!this.expired) {
+      const at = this.storedExpiredAnswer(token)
+      if (at !== null) this.expired = { token, at }   // refused as expired before this process started
+    }
     let status = evaluate(payload, this.options.product, this.fingerprint(), now, lastSeen, this.options.appVersion)
     if (status === 'Valid' && token === this.expired?.token) status = 'Expired'   // the server said license_expired: valid after a renewal
     if ((status === 'Valid' || status === 'Expired' || status === 'OfflineTooLong') && (!lastSeen || now > lastSeen))
@@ -460,6 +465,20 @@ export class LicenseClient {
     if (r.error?.code !== ERROR_CODES.licenseExpired) return
     this.expired = { token, at: this.now().getTime() }
     this.lastServerMessage = r.error.message
+    // Kept next to the license, so a restart doesn't turn the refused token Valid again until refreshAfter (2026-12-04).
+    this.write(this.expiredPath, JSON.stringify({ token: tokenHash(token), at: Math.floor(this.expired.at / 1000) }))
+  }
+
+  /** When the stored token was refused with license_expired (ms), from license.expired; null for another token. */
+  private storedExpiredAnswer(token: string): number | null {
+    try {
+      const raw = this.read(this.expiredPath)
+      if (!raw) return null
+      const d = JSON.parse(raw)
+      return d?.token === tokenHash(token) && Number.isInteger(d.at) ? d.at * 1000 : null
+    } catch {
+      return null
+    }
   }
 
   /**
@@ -526,7 +545,7 @@ export class LicenseClient {
   }
 
   private clear() {
-    for (const p of [this.tokenPath]) rmSync(p, { force: true })
+    for (const p of [this.tokenPath, this.expiredPath]) rmSync(p, { force: true })
   }
 
   private read(path: string): string | null {
@@ -545,6 +564,8 @@ const EXPIRED_RETRY_MS = 60 * 60 * 1000
 
 /** The test-license warning is written once per process. */
 let warnedTest = false
+
+function tokenHash(token: string): string { return createHash('sha256').update(token, 'utf8').digest('hex') }
 
 function removesLicense(r: Reply): boolean {
   return !!r.error && (REVOKING_CODES.has(r.error.code) || r.error.code === 'lease_expired')

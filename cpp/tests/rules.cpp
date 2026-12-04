@@ -438,6 +438,27 @@ static void client() {
     check(e.check().valid() && e.last_error_code() == "network", "network: check() reports it; the result is unchanged");
     replies.push_back(token_reply(json::object()));
     check(e.refresh() && e.last_error_code().empty(), "network: a successful refresh clears it");
+    // license_expired survives a restart: the refused token is still locally valid, and a new process used to report it Valid
+    // again until refreshAfter.
+    std::filesystem::remove_all(dir, ec);
+    {
+        Client first(off);
+        replies.push_back(token_reply({{"refreshAfter", format_time(ms - 3600000LL)}}));
+        first.activate("LR-TEST");
+        replies.push_back(expired_reply);
+        check(first.check().status == Status::Expired, "restart: license_expired -> Expired");
+    }
+    Client restarted(off);
+    n = calls.size();
+    check(restarted.evaluate_local().status == Status::Expired, "restart: the new process is Expired offline");
+    check(restarted.check().status == Status::Expired && calls.size() == n, "restart: no request within the hour from the new process");
+    restarted.backdate_expired_refusal(Client::kExpiredRetryMs + 60000);
+    replies.push_back(expired_reply);
+    check(restarted.check().status == Status::Expired && calls.size() == n + 1, "restart: asked again after the hour");
+    restarted.backdate_expired_refusal(Client::kExpiredRetryMs + 60000);
+    replies.push_back(token_reply(json::object()));
+    check(restarted.check().valid(), "restart: a renewal token ends it");
+    check(Client(off).evaluate_local().valid(), "restart: a later process is Valid with the renewed token");
     std::filesystem::remove_all(dir, ec);
 }
 

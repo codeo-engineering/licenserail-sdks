@@ -469,6 +469,36 @@ final class RulesTests: XCTestCase {
         XCTAssertTrue(r.isValid)
     }
 
+    /// The refused token is still valid offline: a restart used to turn it valid again until refreshAfter.
+    func testLicenseExpiredSurvivesARestart() async throws {
+        let server = Server()
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("licenserail-rules-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let c = try client(server, dir: dir, virtualMachine: nil, detect: false)
+        let expired: (Int, [String: Any]) = (403, ["code": "license_expired", "message": "The license has expired."])
+        server.replies.append((200, ["token": try sign(["refreshAfter": iso(Date() - 3600)])]))
+        _ = await c.activate(licenseKey: "LR-TEST")
+        server.replies.append(expired)
+        var r = await c.check()
+        XCTAssertEqual(r.status, .expired)
+        let restarted = try client(server, dir: dir, virtualMachine: nil, detect: false)
+        let n = server.calls.count
+        XCTAssertEqual(restarted.evaluateLocal().status, .expired)
+        r = await restarted.check()
+        XCTAssertEqual(r.status, .expired)
+        XCTAssertEqual(server.calls.count, n, "within the hour: no request from the new process either")
+        restarted.clock = { Date() + 61 * 60 }
+        server.replies.append(expired)
+        r = await restarted.check()
+        XCTAssertEqual(r.status, .expired)
+        XCTAssertEqual(server.calls.count, n + 1, "asked again after the hour")
+        restarted.clock = { Date() + 122 * 60 }
+        server.replies.append((200, ["token": try sign([:])]))
+        r = await restarted.check()
+        XCTAssertTrue(r.isValid, "renewed: the fresh token ends it")
+        XCTAssertTrue(try client(server, dir: dir, virtualMachine: nil, detect: false).evaluateLocal().isValid)
+    }
+
     /// A check() whose refresh can't reach the server keeps its result and sets lastErrorCode to "network"; a successful refresh
     /// clears it. The test license warning can be turned off.
     func testCheckReportsANetworkFailureAndClearsItOnSuccess() async throws {

@@ -119,6 +119,7 @@ public final class LicenseClient {
         let p = Licensing.verify(token: token, key: key)
         let last = decodeHistory(read("license.seen"))
         let now = Date()
+        if expired == nil, let at = storedExpiredRefusal(token) { expired = (token, at) } // refused as expired before this process started
         var s = Licensing.evaluate(p, product: options.product, machine: fp, now: now, lastSeen: last, appVersion: options.appVersion)
         if s == .valid, token == expired?.token { s = .expired } // the server said license_expired: valid only after a renewal
         if [.valid, .expired, .offlineTooLong].contains(s), last.map({ now > $0 }) ?? true { write("license.seen", encodeHistory(now)) }
@@ -185,6 +186,7 @@ public final class LicenseClient {
         let p = Licensing.verify(token: token, key: key)
         if p?.isTrial == true {  // a trial has no seat to free
             delete("license.lic")
+            delete("license.expired")
             return ActivationResult(success: true, errorCode: nil, message: "The license has been removed from this device.")
         }
         let floating = p?.isFloating == true
@@ -195,6 +197,7 @@ public final class LicenseClient {
                 return ActivationResult(success: false, errorCode: code, message: Licensing.errorMessage(code: data["code"] as? String, serverMessage: data["message"] as? String))
             }
             delete("license.lic")
+            delete("license.expired")
             return ActivationResult(success: true, errorCode: nil, message: "The license has been removed from this device.")
         } catch {
             return ActivationResult(success: false, errorCode: "network", message: "Removing the license needs an internet connection.")
@@ -234,11 +237,29 @@ public final class LicenseClient {
         let code = data["code"] as? String ?? ""
         if Licensing.revokingCodes.contains(code) || code == "lease_expired" {
             delete("license.lic")
+            delete("license.expired")
             lastServerMessage = data["message"] as? String
         } else if code == "license_expired" {
-            expired = (token, clock())
+            let at = clock()
+            expired = (token, at)
             lastServerMessage = data["message"] as? String
+            // Kept next to the license, so a restart doesn't turn the refused token Valid again until refreshAfter (2026-12-04).
+            let record: [String: Any] = ["token": Self.tokenHash(token), "at": Int64(at.timeIntervalSince1970.rounded(.down))]
+            if let json = try? JSONSerialization.data(withJSONObject: record) { write("license.expired", String(decoding: json, as: UTF8.self)) }
         }
+    }
+
+    /// When the stored token was refused with license_expired, from `license.expired`; nil for another token or an unreadable record.
+    private func storedExpiredRefusal(_ token: String) -> Date? {
+        guard let raw = read("license.expired"),
+              let d = (try? JSONSerialization.jsonObject(with: Data(raw.utf8))) as? [String: Any],
+              d["token"] as? String == Self.tokenHash(token),
+              let at = (d["at"] as? Int).map(Double.init) ?? d["at"] as? Double else { return nil }
+        return Date(timeIntervalSince1970: at)
+    }
+
+    private static func tokenHash(_ token: String) -> String {
+        Signing.sha256(Data(token.utf8)).map { String(format: "%02x", $0) }.joined()
     }
 
     /// Starts (or gets back) this device's keyless trial (needs `keyId` in the options). The trial token is stored and checked like a

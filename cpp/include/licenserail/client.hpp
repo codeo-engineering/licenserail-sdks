@@ -159,7 +159,7 @@ private:
     std::string last_error_code_;
     /// The token the server last refused with license_expired: kept, but Expired until a fresh token replaces it.
     std::string expired_token_;
-    /// When that license_expired answer came (in memory only).
+    /// When that license_expired answer came (also kept in license.expired, so a restart remembers it).
     int64_t expired_at_ms_ = 0;
     std::optional<bool> virtual_machine_;
     bool virtual_machine_checked_ = false;

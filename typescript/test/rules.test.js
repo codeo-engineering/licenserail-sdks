@@ -522,6 +522,29 @@ test('after license_expired, check() asks the server at most hourly; refresh() a
   h.done()
 })
 
+test('license_expired survives a restart', async () => {
+  // The refused token is still locally valid: a restart used to turn it Valid again until refreshAfter.
+  const h = harness()
+  h.reply(payload())
+  await h.client.activate('KEY')
+  h.setNow(at(48))
+  h.replyRaw(403, licenseExpired)
+  assert.equal((await h.client.check()).status, 'Expired')
+  h.replyRaw(403, licenseExpired)
+  h.reply(payload({ issuedAt: at(48).toISOString(), refreshAfter: at(72).toISOString(), offlineUntil: at(32 * 24).toISOString() }))
+  const restarted = new LicenseClient(h.client['options'])   // a new process on the same storage
+  assert.equal(restarted.evaluateLocal().status, 'Expired')
+  assert.equal((await restarted.check()).status, 'Expired')
+  assert.equal(h.sent.length, 2)   // within the hour: no request from the new process either
+  h.setNow(at(49))
+  assert.equal((await restarted.check()).status, 'Expired')   // asked again
+  assert.equal(h.sent.length, 3)
+  h.setNow(at(50))
+  assert.equal((await restarted.check()).valid, true)   // renewed: the fresh token ends it
+  assert.equal(new LicenseClient(h.client['options']).evaluateLocal().valid, true)
+  h.done()
+})
+
 test('a check() that cannot reach the server says network until a refresh succeeds', async () => {
   let down = false
   const h = harness()

@@ -418,6 +418,26 @@ class Requests(unittest.TestCase):
         self.assertIsNotNone(c.license)
         self.assertEqual(c.evaluate_local().status, "Expired")
 
+    def test_license_expired_survives_a_restart(self):
+        # The refused token is still locally valid: a restart used to turn it Valid again until refreshAfter.
+        self.server.responses["/api/client/v2/activate"] = (200, {"token": sign(payload())})
+        self.client().activate("K-1")
+        self.clock[0] = NOW + timedelta(days=10)
+        self.server.responses["/api/client/v2/refresh"] = self.EXPIRED
+        self.assertEqual(self.client().check().status, "Expired")
+        restarted = self.client()  # a new process on the same storage
+        self.assertEqual(restarted.evaluate_local().status, "Expired")
+        self.assertEqual(restarted.check().status, "Expired")
+        self.assertEqual(len(self.server.requests), 2)  # within the hour: no request from the new process either
+        self.clock[0] += EXPIRED_RETRY
+        self.assertEqual(restarted.check().status, "Expired")  # asked again
+        self.assertEqual(len(self.server.requests), 3)
+        self.clock[0] += EXPIRED_RETRY
+        self.server.responses["/api/client/v2/refresh"] = (200, {"token": sign(payload(
+            issuedAt="2026-12-11T14:00:00Z", refreshAfter="2026-12-12T12:00:00Z", offlineUntil="2027-01-10T12:00:00Z"))})
+        self.assertTrue(restarted.check().valid)  # renewed: the fresh token ends it
+        self.assertTrue(self.client().evaluate_local().valid)
+
     def test_return_borrow_refuses_node_locked_and_trial(self):
         self.server.responses["/api/client/v2/activate"] = (200, {"token": sign(payload())})
         self.server.responses["/api/client/v2/trial"] = (200, {"token": sign(payload(kind="trial", trial=True, licenseKey=""))})

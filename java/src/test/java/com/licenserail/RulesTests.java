@@ -515,6 +515,28 @@ public final class RulesTests {
             reply(200, Map.of("token", sign(payload(Map.of()))));
             check(e.check().isValid(), "license_expired: valid again after a renewal");
 
+            // license_expired survives a restart: the refused token is still locally valid, and a new process used to report it
+            // Valid again until refreshAfter.
+            Path storage6 = Files.createTempDirectory("licenserail-rules");
+            LicenseOptions o6 = LicenseOptions.builder().serverUrl(url).vendor("ten_x").product("app").publicKeyPem(pem)
+                .detectVirtualMachine(false).storageDir(storage6).fingerprint(() -> DEVICE).build();
+            LicenseClient first = new LicenseClient(o6);
+            reply(200, Map.of("token", sign(payload(Map.of("refreshAfter", past)))));
+            first.activate("LR-TEST");
+            reply(403, Map.of("code", "license_expired", "message", "The license has expired."));
+            check(first.check().status() == Licensing.Status.Expired, "restart: license_expired → Expired");
+            LicenseClient restarted = new LicenseClient(o6);
+            n = calls.size();
+            check(restarted.evaluateLocal().status() == Licensing.Status.Expired, "restart: the new process is Expired offline");
+            check(restarted.check().status() == Licensing.Status.Expired && calls.size() == n, "restart: no request within the hour from the new process");
+            restarted.clock = java.time.Clock.offset(java.time.Clock.systemUTC(), Duration.ofMinutes(61));
+            reply(403, Map.of("code", "license_expired", "message", "The license has expired."));
+            check(restarted.check().status() == Licensing.Status.Expired && calls.size() == n + 1, "restart: asked again after the hour");
+            restarted.clock = java.time.Clock.offset(java.time.Clock.systemUTC(), Duration.ofMinutes(122));
+            reply(200, Map.of("token", sign(payload(Map.of()))));
+            check(restarted.check().isValid(), "restart: a renewal token ends it");
+            check(new LicenseClient(o6).evaluateLocal().isValid(), "restart: a later process is Valid with the renewed token");
+
             // lastErrorCode: "network" after a check() whose refresh couldn't reach the server (the result is unchanged), null after
             // a successful refresh.
             Path storage7 = Files.createTempDirectory("licenserail-rules");
