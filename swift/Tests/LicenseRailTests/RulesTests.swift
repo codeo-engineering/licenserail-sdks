@@ -343,7 +343,7 @@ final class RulesTests: XCTestCase {
         server.replies.append((403, ["code": "license_suspended", "message": "Suspended."]))
         try await k.refresh()
         XCTAssertEqual(server.lastPath, "/api/client/v2/refresh")
-        XCTAssertNil(k.license, "the suspension is picked up")
+        XCTAssertNotNil(k.license, "the suspension is picked up and the license is kept")
         server.replies.append((200, ["token": try sign(["kind": "trial"])]))
         _ = await k.activate(licenseKey: "LR-TRIAL")
         server.replies.append((200, [:]))
