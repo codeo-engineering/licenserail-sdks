@@ -6,6 +6,7 @@ import {
   decodeRunHistory,
   encodeRunHistory,
   ERROR_CODES,
+  errorMessage,
   evaluate,
   fingerprintMatches,
   importPublicKey,
@@ -54,6 +55,8 @@ export interface ActivationResult {
   success: boolean
   errorCode?: string
   message: string
+  /** On rate_limited (429): the seconds the server asked to wait (its Retry-After header). */
+  retryAfterSeconds?: number
 }
 
 /** Result of consume(): the license's use counter after the use, or why it was refused. */
@@ -63,6 +66,8 @@ export interface UseResult {
   maxUses?: number
   errorCode?: string
   message: string
+  /** On rate_limited (429): the seconds the server asked to wait (its Retry-After header). */
+  retryAfterSeconds?: number
 }
 
 export interface CheckResult {
@@ -133,7 +138,17 @@ const messages: Record<LicenseStatus, string> = {
   AppVersionNotAllowed: 'This version of the app is newer than the license covers. Contact your software vendor to upgrade.',
 }
 
-type Reply = { ok: boolean; status: number; token?: string; json?: Record<string, unknown>; error?: { code: string; message: string } }
+type Reply = {
+  ok: boolean; status: number; token?: string; json?: Record<string, unknown>; error?: { code: string; message: string }; retryAfterSeconds?: number
+}
+
+/** A refused request as a result: the server's code and message (or the fallback text), and Retry-After when it was sent. */
+function refused(r: Reply): ActivationResult & UseResult {
+  return {
+    success: false, errorCode: r.error?.code, message: r.error?.message ?? `Server error (${r.status}).`,
+    ...(r.retryAfterSeconds !== undefined ? { retryAfterSeconds: r.retryAfterSeconds } : {}),
+  }
+}
 
 /**
  * The licensing client for a vendor's app: offline verification on every start, online refresh when due, activation,
@@ -268,7 +283,7 @@ export class LicenseClient {
     let r = await this.post('/api/client/v2/activate', body).catch(() => null)
     if (r && !r.ok && r.error?.code === 'bad_request' && /floating/i.test(r.error.message)) r = await this.post('/api/client/v2/floating/checkout', body).catch(() => null)
     if (!r) return offline()
-    if (!r.ok) return { success: false, errorCode: r.error?.code, message: r.error?.message ?? `Server error (${r.status}).` }
+    if (!r.ok) return refused(r)
     if (!this.saveIfValid(r.token!)) return { success: false, errorCode: 'invalid_token', message: 'The server returned an invalid license.' }
     const result = this.evaluateLocal()
     if (result.license?.isFloating) this.startHeartbeat()
@@ -280,7 +295,7 @@ export class LicenseClient {
     if (!this.identified()) return notIdentified
     const r = await this.post('/api/client/v2/floating/checkout', await this.activationBody(licenseKey)).catch(() => null)
     if (!r) return offline()
-    if (!r.ok) return { success: false, errorCode: r.error?.code, message: r.error?.message ?? `Server error (${r.status}).` }
+    if (!r.ok) return refused(r)
     this.saveIfValid(r.token!)
     this.startHeartbeat()
     return { success: true, message: 'Floating license checked out.' }
@@ -300,7 +315,7 @@ export class LicenseClient {
       virtualMachine, clientTime: this.clientTime(),
     }).catch(() => null)
     if (!r) return offline()
-    if (!r.ok) return { success: false, errorCode: r.error?.code, message: r.error?.message ?? `Server error (${r.status}).` }
+    if (!r.ok) return refused(r)
     if (!this.saveIfValid(r.token!)) return { success: false, errorCode: 'invalid_token', message: 'The server returned an invalid license.' }
     const result = this.evaluateLocal()
     return result.valid ? { success: true, message: 'The trial has started.' } : { success: false, errorCode: result.status, message: messages[result.status] }
@@ -330,7 +345,7 @@ export class LicenseClient {
         this.clear()
         this.lastServerMessage = r.error!.message
       }
-      return { success: false, errorCode: r.error?.code, message: r.error?.message ?? `Server error (${r.status}).` }
+      return refused(r)
     }
     if (!this.saveIfValid(r.token!)) return { success: false, errorCode: 'invalid_token', message: 'The server returned an invalid license.' }
     const result = this.evaluateLocal()
@@ -358,7 +373,7 @@ export class LicenseClient {
         this.clear()
         this.lastServerMessage = r.error!.message
       }
-      return { success: false, errorCode: r.error?.code, message: r.error?.message ?? `Server error (${r.status}).` }
+      return refused(r)
     }
     const uses = typeof r.json?.uses === 'number' ? r.json.uses : undefined
     const maxUses = typeof r.json?.maxUses === 'number' ? r.json.maxUses : undefined
@@ -398,7 +413,7 @@ export class LicenseClient {
     const r = await this.post(floating ? '/api/client/v2/floating/release' : '/api/client/v2/deactivate', { token, fingerprint: this.fingerprint() }).catch(() => null)
     if (!r) return offline('Removing the license needs an internet connection.')
     if (!r.ok && !(r.error && REVOKING_CODES.has(r.error.code)))
-      return { success: false, errorCode: r.error?.code, message: r.error?.message ?? `Server error (${r.status}).` }
+      return refused(r)
     this.clear()
     return r.ok || r.error?.code !== 'wrong_machine'
       ? { success: true, message: 'The license has been removed from this device.' }
@@ -451,7 +466,14 @@ export class LicenseClient {
       })
       const text = await res.text()
       const json = text ? JSON.parse(text) : {}
-      return res.ok ? { ok: true, status: res.status, token: json.token, json } : { ok: false, status: res.status, error: json.code ? json : undefined }
+      if (res.ok) return { ok: true, status: res.status, token: json.token, json }
+      const retryAfter = /^\s*\d+\s*$/.test(res.headers?.get?.('retry-after') ?? '') ? parseInt(res.headers.get('retry-after')!, 10) : undefined
+      return {
+        ok: false, status: res.status,
+        // A refusal without a message gets the fallback text for its code.
+        error: typeof json.code === 'string' && json.code ? { code: json.code, message: errorMessage(json.code, typeof json.message === 'string' ? json.message : null) } : undefined,
+        ...(retryAfter !== undefined ? { retryAfterSeconds: retryAfter } : {}),
+      }
     } finally {
       clearTimeout(timer)
     }

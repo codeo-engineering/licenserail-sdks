@@ -133,7 +133,8 @@ test('a due refresh is scheduled once from any handler and keeps the license on 
   const after = ctx()
   endpoint('status', 'GET').handle(after)
   assert.equal(after.response.body.valid, true)
-  assert.equal(after.response.body.lastError.code, 'network_error')
+  assert.equal(after.response.body.lastError.code, 'network')
+  assert.equal(after.response.body.lastError.message, 'Could not connect to the license server.')
 })
 
 test('license rules: maxAppVersion refuses a newer app, expired and grace licenses keep working and are shown', () => {
@@ -312,4 +313,24 @@ test('versions (shared vectors) in the bundled core: .NET whitespace trimming, U
   const v = JSON.parse(readFileSync(join(root, '..', 'test-vectors', 'versions.json'), 'utf8'))
   for (const c of v.isVersion) assert.equal(core.isVersion(c.version), c.valid, `isVersion ${JSON.stringify(c.version)}`)
   for (const c of v.compare) assert.equal(Math.sign(core.compareVersions(c.a, c.b)), c.sign, `compare ${c.a} ${c.b}`)
+})
+
+test('error codes (shared vectors) in the bundled core: every server code has the shared fallback message', () => {
+  const core = requireApp('./licenserail-core.js')
+  const v = JSON.parse(readFileSync(join(root, '..', 'test-vectors', 'error-messages.json'), 'utf8'))
+  assert.deepEqual({ ...core.ERROR_MESSAGES }, { ...v.serverCodes, ...v.clientCodes })
+  for (const [code, text] of Object.entries(v.serverCodes)) {
+    assert.equal(core.readResponse(403, JSON.stringify({ code })).message, text, code)
+    assert.equal(core.readResponse(403, JSON.stringify({ code, message: 'Server text.' })).message, 'Server text.')
+  }
+  assert.equal(core.errorMessage('something_new'), v.unknownMessage)
+})
+
+test('a refusal without a message shows the fallback text', () => {
+  report.asyncFunctions.licenserailRefresh(ctx())
+  deliver(403, { code: 'host_user_limit_exceeded' })
+  const after = ctx()
+  endpoint('status', 'GET').handle(after)
+  assert.deepEqual(after.response.body.lastError,
+    { code: 'host_user_limit_exceeded', message: 'This installation has more users than the license allows. Contact your software vendor.' })
 })

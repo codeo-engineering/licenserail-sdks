@@ -43,6 +43,7 @@ public final class RulesTests {
         versions();
         versionVectors(dir);
         tokens();
+        errorMessages(dir);
         client();
         android();
 
@@ -222,6 +223,29 @@ public final class RulesTests {
         check(Licensing.evaluate(maintained, "app", DEVICE, now, seen) == Licensing.Status.Valid, "licenseExpiresAt in the past is never enforced");
     }
 
+    /** test-vectors/error-messages.json: every server code has a constant and the same fallback text in every SDK. */
+    @SuppressWarnings("unchecked")
+    private static void errorMessages(Path dir) throws Exception {
+        Map<String, Object> v = Json.object(Files.readString(dir.resolve("error-messages.json")));
+        Map<String, Object> server = (Map<String, Object>) v.get("serverCodes");
+        Map<String, Object> expected = new java.util.TreeMap<>(server);
+        expected.putAll((Map<String, Object>) v.get("clientCodes"));
+        check(new java.util.TreeMap<>(ErrorCodes.messages()).equals(expected), "the message table is exactly test-vectors/error-messages.json");
+        java.util.Set<Object> constants = new java.util.HashSet<>();
+        for (java.lang.reflect.Field f : ErrorCodes.class.getFields())
+            if (f.getType() == String.class && java.lang.reflect.Modifier.isStatic(f.getModifiers())) constants.add(f.get(null));
+        String unknown = (String) v.get("unknownMessage");
+        for (Map.Entry<String, Object> e : server.entrySet()) {
+            String code = e.getKey(), text = (String) e.getValue();
+            check(constants.contains(code), "constant for " + code);
+            check(text.equals(ErrorCodes.message(code)) && text.equals(ErrorCodes.message(code, null)) && text.equals(ErrorCodes.message(code, "")),
+                "fallback message for " + code);
+            check("From the server.".equals(ErrorCodes.message(code, "From the server.")), "server message wins for " + code);
+        }
+        check(ErrorCodes.message("no_such_code") == null && unknown.equals(ErrorCodes.message("no_such_code", null))
+            && unknown.equals(ErrorCodes.message(null, null)), "unknown code: Server error.");
+    }
+
     // ------------------------------------------------------------------ client against a local server
 
     private record Call(String path, Map<String, Object> body) {}
@@ -230,6 +254,10 @@ public final class RulesTests {
     private static final Deque<Object[]> replies = new ArrayDeque<>();
 
     private static void reply(int status, Object body) { replies.add(new Object[] { status, body instanceof String ? body : Json.write(body) }); }
+
+    private static void reply(int status, Object body, String retryAfter) {
+        replies.add(new Object[] { status, body instanceof String ? body : Json.write(body), retryAfter });
+    }
 
     private static Call last() { return calls.get(calls.size() - 1); }
 
@@ -247,6 +275,7 @@ public final class RulesTests {
             Object[] r = replies.isEmpty() ? new Object[] { 500, "{\"code\":\"error\",\"message\":\"no reply queued\"}" } : replies.poll();
             byte[] out = ((String) r[1]).getBytes(StandardCharsets.UTF_8);
             ex.getResponseHeaders().add("Content-Type", "application/json");
+            if (r.length > 2) ex.getResponseHeaders().add("Retry-After", (String) r[2]);
             ex.sendResponseHeaders((Integer) r[0], out.length);
             ex.getResponseBody().write(out);
             ex.close();
@@ -371,6 +400,18 @@ public final class RulesTests {
             LicenseClient.ActivationResult banned = d.activate("LR-TEST");
             check(!banned.success() && ErrorCodes.DEVICE_BANNED.equals(banned.errorCode()) && d.license() != null, "device_banned surfaced");
             check(ErrorCodes.message("seat_cooling_down") != null && ErrorCodes.message("license_locked") != null, "default messages");
+            reply(429, Map.of("code", "rate_limited"), "30");
+            LicenseClient.ActivationResult limited = d.activate("LR-TEST");
+            check(!limited.success() && "rate_limited".equals(limited.errorCode()) && ErrorCodes.message("rate_limited").equals(limited.message())
+                && Integer.valueOf(30).equals(limited.retryAfterSeconds()), "429 without a message: fallback text and Retry-After");
+            reply(409, Map.of("code", "license_in_use", "message", "In use on PC-1."));
+            LicenseClient.ActivationResult inUse = d.activate("LR-TEST");
+            check("In use on PC-1.".equals(inUse.message()) && inUse.retryAfterSeconds() == null, "server message wins, no Retry-After");
+            reply(403, Map.of("code", "host_user_limit_exceeded", "message", ""));
+            check(ErrorCodes.message("host_user_limit_exceeded").equals(d.activate("LR-TEST").message()), "empty server message: fallback text");
+            reply(429, Map.of("code", "rate_limited"), "5");
+            LicenseClient.UseResult useLimited = d.consume();
+            check("rate_limited".equals(useLimited.errorCode()) && Integer.valueOf(5).equals(useLimited.retryAfterSeconds()), "consume: Retry-After");
 
             // A keyed license of kind "trial" (no trial flag) is an ordinary license: it refreshes and deactivates on the server.
             Path storage3 = Files.createTempDirectory("licenserail-rules");

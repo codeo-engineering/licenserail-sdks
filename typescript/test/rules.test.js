@@ -5,7 +5,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { test } from 'node:test'
 import {
-  appVersionAllowed, cgroupIsContainer, compareVersions, cpuInfoHasHypervisor, detectVirtualMachine, ERROR_CODES, evaluate, fingerprintMatches,
+  appVersionAllowed, cgroupIsContainer, compareVersions, cpuInfoHasHypervisor, detectVirtualMachine, ERROR_CODES, ERROR_MESSAGES, errorMessage, evaluate, fingerprintMatches,
   isVersion, isVirtualHardware, isVirtualMachine, isWsl, License, LicenseClient, linuxIsVirtual, parseWindowsComputerSystem, sysctlSaysVirtual,
 } from '../dist/index.js'
 
@@ -143,6 +143,21 @@ test('error codes include the license rule codes', () => {
     assert.ok(Object.values(ERROR_CODES).includes(code), code)
 })
 
+test('error codes: every server code is known and has the shared fallback message (shared vectors)', () => {
+  const v = load('error-messages.json')
+  assert.equal(Object.keys(v.serverCodes).length, 32)
+  const all = { ...v.serverCodes, ...v.clientCodes }
+  assert.deepEqual(Object.values(ERROR_CODES).sort(), Object.keys(all).sort())
+  assert.deepEqual({ ...ERROR_MESSAGES }, all)
+  for (const [code, text] of Object.entries(all)) {
+    assert.equal(errorMessage(code), text, code)
+    assert.equal(errorMessage(code, 'From the server.'), 'From the server.', code)   // the server's message wins
+  }
+  assert.equal(errorMessage('something_new'), v.unknownMessage)
+  assert.equal(errorMessage(undefined), v.unknownMessage)
+  assert.equal(errorMessage('toString'), v.unknownMessage)
+})
+
 // ------------------------------------------------------------------ requests
 
 function harness(options = {}) {
@@ -153,7 +168,7 @@ function harness(options = {}) {
   const fetch = async (url, init) => {
     sent.push({ path: new URL(url).pathname, body: JSON.parse(init.body) })
     const r = replies.shift()
-    return { ok: r.status >= 200 && r.status < 300, status: r.status, text: async () => r.body }
+    return { ok: r.status >= 200 && r.status < 300, status: r.status, text: async () => r.body, headers: new Headers(r.headers ?? {}) }
   }
   const client = new LicenseClient({
     serverUrl: 'https://api.example', vendor: 'ten_x', product: 'app', publicKeyPem: pem, storageDir: dir, appVersion: '2.0.0',
@@ -162,7 +177,7 @@ function harness(options = {}) {
   return {
     client, sent, dir,
     reply: (p) => replies.push({ status: 200, body: JSON.stringify({ token: token(p) }) }),
-    replyRaw: (status, body) => replies.push({ status, body }),
+    replyRaw: (status, body, headers) => replies.push({ status, body, headers }),
     setNow: (d) => { now = d },
     done: () => rmSync(dir, { recursive: true, force: true }),
   }
@@ -438,4 +453,29 @@ test('an app newer than the license is refused offline; new error codes reach th
   assert.equal(clock.client.evaluateLocal().valid, true)
   assert.equal(clock.client.lastServerMessage, "This computer's date or time is wrong.")
   clock.done()
+})
+
+test('a refusal without a message gets the fallback text; Retry-After becomes retryAfterSeconds', async () => {
+  const v = load('error-messages.json')
+  const h = harness()
+  for (const [code, text] of Object.entries(v.serverCodes)) {
+    h.replyRaw(403, JSON.stringify({ code }))
+    const r = await h.client.activate('KEY')
+    assert.equal(r.errorCode, code)
+    assert.equal(r.message, text, code)
+  }
+  h.replyRaw(403, JSON.stringify({ code: 'license_in_use', message: 'Server text.' }))
+  assert.equal((await h.client.activate('KEY')).message, 'Server text.')
+  h.replyRaw(403, JSON.stringify({ code: 'something_new' }))
+  assert.equal((await h.client.activate('KEY')).message, v.unknownMessage)
+
+  h.replyRaw(429, JSON.stringify({ code: 'rate_limited', message: 'Slow down.' }), { 'Retry-After': '30' })
+  const limited = await h.client.activate('KEY')
+  assert.equal(limited.errorCode, 'rate_limited')
+  assert.equal(limited.retryAfterSeconds, 30)
+  h.replyRaw(429, JSON.stringify({ code: 'rate_limited' }))
+  const noHeader = await h.client.activate('KEY')
+  assert.equal(noHeader.message, v.serverCodes.rate_limited)
+  assert.equal('retryAfterSeconds' in noHeader, false)
+  h.done()
 })

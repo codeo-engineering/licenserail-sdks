@@ -29,14 +29,21 @@ import javax.crypto.spec.SecretKeySpec;
  * activation, deactivation and floating leases. Needs only the public key; never ship an API key.
  */
 public final class LicenseClient {
-    public record ActivationResult(boolean success, String errorCode, String message) {}
+    /** retryAfterSeconds: the server's Retry-After on a refusal (rate_limited), null when it sent none. */
+    public record ActivationResult(boolean success, String errorCode, String message, Integer retryAfterSeconds) {
+        public ActivationResult(boolean success, String errorCode, String message) { this(success, errorCode, message, null); }
+    }
 
     public record CheckResult(Licensing.Status status, License license) {
         public boolean isValid() { return status == Licensing.Status.Valid; }
     }
 
     /** Result of {@link #consume(int)}: the license's counter after the use (null when the server wasn't reached or refused). */
-    public record UseResult(boolean success, Integer uses, Integer maxUses, String errorCode, String message) {}
+    public record UseResult(boolean success, Integer uses, Integer maxUses, String errorCode, String message, Integer retryAfterSeconds) {
+        public UseResult(boolean success, Integer uses, Integer maxUses, String errorCode, String message) {
+            this(success, uses, maxUses, errorCode, message, null);
+        }
+    }
 
     /** Read-only view of the current license. */
     public record License(Map<String, Object> payload) {
@@ -188,7 +195,7 @@ public final class LicenseClient {
             Map<String, Object> r = post("/api/client/v2/activate", body);
             if (r.get("error") != null && String.valueOf(r.get("message")).toLowerCase().contains("floating"))
                 r = post("/api/client/v2/floating/checkout", body);
-            if (r.get("error") != null) return new ActivationResult(false, (String) r.get("code"), String.valueOf(r.get("message")));
+            if (r.get("error") != null) return refused(r);
             if (!saveIfValid(r.get("token"))) return new ActivationResult(false, "invalid_token", "The server returned an invalid license.");
         } catch (IOException | InterruptedException e) {
             return new ActivationResult(false, "network", "Could not connect to the license server.");
@@ -212,9 +219,9 @@ public final class LicenseClient {
         try {
             Map<String, Object> r = post(floating ? "/api/client/v2/floating/release" : "/api/client/v2/deactivate", body);
             String code = (String) r.get("code");
-            if (r.get("error") != null && !Licensing.REVOKING_CODES.contains(code)) return new ActivationResult(false, code, String.valueOf(r.get("message")));
+            if (r.get("error") != null && !Licensing.REVOKING_CODES.contains(code)) return refused(r);
             delete("license.lic");
-            return "wrong_machine".equals(code) ? new ActivationResult(false, code, String.valueOf(r.get("message")))
+            return "wrong_machine".equals(code) ? refused(r)
                 : new ActivationResult(true, null, "The license has been removed from this device.");
         } catch (IOException | InterruptedException e) {
             return new ActivationResult(false, "network", "Removing the license needs an internet connection.");
@@ -269,7 +276,7 @@ public final class LicenseClient {
         body.put("clientTime", clientTime());
         try {
             Map<String, Object> r = post("/api/client/v2/trial", body);
-            if (r.get("error") != null) return new ActivationResult(false, (String) r.get("code"), String.valueOf(r.get("message")));
+            if (r.get("error") != null) return refused(r);
             if (!saveIfValid(r.get("token"))) return new ActivationResult(false, ErrorCodes.INVALID_TOKEN, "The server returned an invalid license.");
         } catch (IOException | InterruptedException e) {
             return new ActivationResult(false, ErrorCodes.NETWORK, "Could not connect to the license server.");
@@ -302,7 +309,7 @@ public final class LicenseClient {
             Map<String, Object> r = post("/api/client/v2/floating/borrow", body);
             if (r.get("error") != null) {
                 forgetIfRevoked(r);
-                return new ActivationResult(false, (String) r.get("code"), String.valueOf(r.get("message")));
+                return refused(r);
             }
             if (!saveIfValid(r.get("token"))) return new ActivationResult(false, ErrorCodes.INVALID_TOKEN, "The server returned an invalid license.");
         } catch (IOException | InterruptedException e) {
@@ -343,7 +350,7 @@ public final class LicenseClient {
             Map<String, Object> r = post("/api/client/v2/use", body);
             if (r.get("error") != null) {
                 forgetIfRevoked(r);
-                return new UseResult(false, null, null, (String) r.get("code"), String.valueOf(r.get("message")));
+                return new UseResult(false, null, null, (String) r.get("code"), String.valueOf(r.get("message")), retryAfter(r));
             }
             Integer uses = r.get("uses") instanceof Number n ? n.intValue() : null;
             Integer max = r.get("maxUses") instanceof Number m ? m.intValue() : null;
@@ -366,10 +373,14 @@ public final class LicenseClient {
      * POSTs JSON; on an HTTP error the map carries "error": true plus the server's code/message. HttpURLConnection, not java.net.http,
      * which Android doesn't have. Redirects are not followed (as before with HttpClient).
      */
+    /** The map key post() puts a refusal's Retry-After seconds under (never sent or stored). */
+    private static final String RETRY_AFTER = "licenserail.retryAfterSeconds";
+
     private Map<String, Object> post(String path, Map<String, Object> body) throws IOException, InterruptedException {
         HttpURLConnection c = (HttpURLConnection) new URL(options.serverUrl().replaceAll("/+$", "") + path).openConnection();
         int status;
         String text;
+        String retryAfter;
         try {
             int ms = (int) Math.min(Integer.MAX_VALUE, options.timeout().toMillis());
             c.setConnectTimeout(ms);
@@ -382,6 +393,7 @@ public final class LicenseClient {
             c.setFixedLengthStreamingMode(out.length);
             try (OutputStream os = c.getOutputStream()) { os.write(out); }
             status = c.getResponseCode();
+            retryAfter = c.getHeaderField("Retry-After");
             InputStream in = status >= 400 ? c.getErrorStream() : c.getInputStream();
             text = in == null ? "" : readAll(in);
         } finally {
@@ -398,9 +410,21 @@ public final class LicenseClient {
         if (!ok) {
             map.put("error", true);
             if (!(map.get("code") instanceof String)) map.put("code", "error");
-            if (!(map.get("message") instanceof String)) map.put("message", "Server error (" + status + ").");
+            if (!(map.get("message") instanceof String m) || m.isEmpty()) {
+                String fallback = ErrorCodes.message((String) map.get("code"));
+                map.put("message", fallback != null ? fallback : "Server error (" + status + ").");
+            }
+            if (retryAfter != null && retryAfter.trim().matches("\\d{1,9}")) map.put(RETRY_AFTER, Integer.parseInt(retryAfter.trim()));
         }
         return map;
+    }
+
+    private static ActivationResult refused(Map<String, Object> r) {
+        return new ActivationResult(false, (String) r.get("code"), String.valueOf(r.get("message")), retryAfter(r));
+    }
+
+    private static Integer retryAfter(Map<String, Object> r) {
+        return r.get(RETRY_AFTER) instanceof Integer n ? n : null;
     }
 
     /** InputStream.readAllBytes needs Android API 33. */

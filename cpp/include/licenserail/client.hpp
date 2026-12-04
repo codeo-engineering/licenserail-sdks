@@ -4,6 +4,7 @@
 #include <functional>
 #include <memory>
 #include <optional>
+#include <utility>
 #include <string>
 #include <vector>
 
@@ -58,6 +59,12 @@ struct CheckResult {
     std::optional<Payload> license;
     bool valid() const { return status == Status::Valid; }
 };
+
+/// Fallback English texts for error codes, {code, text}: every server code, then the codes the client returns itself ("network",
+/// "no_license"). The same text in every LicenseRail SDK; the server's own message is used when it sends one.
+const std::vector<std::pair<std::string, std::string>>& error_messages();
+/// `server_message` when it isn't empty, otherwise the fallback text for `code` ("Server error." for an unknown code).
+std::string error_message(const std::string& code, const std::string& server_message = {});
 
 /// Hashed device fingerprint (Windows, macOS, Linux).
 Fingerprint collect_fingerprint(const std::string& vendor, const std::string& product);

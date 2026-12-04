@@ -52,12 +52,12 @@ function npmProject(name, dir, needs = []) {
 export const sdks = {
   typescript: { build: async (dir) => npmProject('typescript', dir) },
 
-  embedded: { plainHistory: true, networkCode: 'network_error', build: async (dir) => npmProject('embedded', dir) },
+  embedded: { plainHistory: true, build: async (dir) => npmProject('embedded', dir) },
 
   // Floating licenses are not offered in YouTrack.
   youtrack: {
     // An installation always has an id.
-    plainHistory: true, networkCode: 'network_error', skip: ['floating licenses: check out, heartbeat, release', 'a device that cannot be identified uses no seat'],
+    plainHistory: true, skip: ['floating licenses: check out, heartbeat, release', 'a device that cannot be identified uses no seat'],
     build: async (dir) => npmProject('youtrack', dir, ['embedded']),
   },
 

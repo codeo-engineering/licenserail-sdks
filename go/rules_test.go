@@ -680,3 +680,76 @@ func TestReturnBorrowOnlyReleasesFloating(t *testing.T) {
 		t.Errorf("ReturnBorrow sent %d requests", m.count())
 	}
 }
+
+// ------------------------------------------------------------------ error codes and messages
+
+func TestErrorMessagesMatchTheSharedTable(t *testing.T) {
+	var v struct {
+		UnknownMessage string            `json:"unknownMessage"`
+		ServerCodes    map[string]string `json:"serverCodes"`
+		ClientCodes    map[string]string `json:"clientCodes"`
+	}
+	load(t, "error-messages.json", &v)
+	if len(v.ServerCodes) != 32 {
+		t.Fatalf("server codes in the table: %d", len(v.ServerCodes))
+	}
+	want := map[string]string{}
+	for c, m := range v.ServerCodes {
+		want[c] = m
+	}
+	for _, c := range []string{"network", "no_license"} { // the codes this SDK returns by itself
+		want[c] = v.ClientCodes[c]
+	}
+	if !reflect.DeepEqual(ErrorMessages, want) {
+		for c, m := range want {
+			if ErrorMessages[c] != m {
+				t.Errorf("%s: %q, want %q", c, ErrorMessages[c], m)
+			}
+		}
+		for c := range ErrorMessages {
+			if _, ok := want[c]; !ok {
+				t.Errorf("%s is not in the shared table", c)
+			}
+		}
+	}
+	for c, m := range v.ServerCodes {
+		if got := ErrorMessage(c, ""); got != m {
+			t.Errorf("ErrorMessage(%s) = %q", c, got)
+		}
+	}
+	if ErrorMessage("license_expired", "From the server.") != "From the server." {
+		t.Error("the server's message wins")
+	}
+	if ErrorMessage("something_new", "") != v.UnknownMessage {
+		t.Error("unknown code")
+	}
+}
+
+func TestRefusalFallsBackToTheTableAndCarriesRetryAfter(t *testing.T) {
+	s, now := newSigner(t), testNow
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		w.Header().Set("Retry-After", "42")
+		w.WriteHeader(429)
+		_, _ = w.Write([]byte(`{"code":"rate_limited"}`))
+	}))
+	t.Cleanup(srv.Close)
+	c := newTestClient(t, &mockServer{Server: srv}, s, &now, nil)
+	r := c.Activate(context.Background(), "K-1", "")
+	if r.ErrorCode != "rate_limited" || r.Message != ErrorMessages["rate_limited"] || r.RetryAfterSeconds != 42 {
+		t.Errorf("rate limited: %+v", r)
+	}
+
+	m := newMockServer(t)
+	m.respond("/api/client/v2/activate", 403, map[string]string{"code": "host_user_limit_exceeded"})
+	c = newTestClient(t, m, s, &now, nil)
+	r = c.Activate(context.Background(), "K-1", "")
+	if r.ErrorCode != "host_user_limit_exceeded" || r.Message != ErrorMessages["host_user_limit_exceeded"] || r.RetryAfterSeconds != 0 {
+		t.Errorf("no Retry-After: %+v", r)
+	}
+	for h, want := range map[string]int{"": 0, "7": 7, " 3 ": 3, "-1": 0, "Wed, 21 Oct 2026 07:28:00 GMT": 0} {
+		if got := retryAfterSeconds(h); got != want {
+			t.Errorf("retryAfterSeconds(%q) = %d", h, got)
+		}
+	}
+}

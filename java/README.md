@@ -41,7 +41,10 @@ boolean canExport = client.license() != null && client.license().hasFeature("exp
   0.1.3 `LicenseOptions` constructor (10 parameters) still works; prefer `LicenseOptions.builder()`.
 - Server refusals come back as `errorCode` (constants in `ErrorCodes`, e.g. `device_banned`, `license_locked`, `clock_offset`,
   `app_version_not_allowed`, `location_not_allowed`, `seat_cooling_down`, `deactivation_limit_reached`, `virtual_machine_not_allowed`,
-  `ip_blocked`); they keep the local license. `lastErrorCode()` holds the last refused refresh.
+  `ip_blocked`); they keep the local license. `lastErrorCode()` holds the last refused refresh. `message()` is the server's text,
+  or `ErrorCodes.message(code)` (the same English fallback in every LicenseRail SDK) when it sent none. On a 429
+  `retryAfterSeconds()` holds the server's Retry-After (null otherwise). Record patterns that deconstruct `ActivationResult` or
+  `UseResult` need the new last component; the old constructors still work.
 - On `license_not_found`, `license_suspended`, `license_revoked`, `license_expired`, `activation_revoked`, `wrong_machine` and
   `invalid_token` the local license is removed; other errors (network, `402`) keep it.
 - Get the public key with `licenserail public-key --pem` or `licenserail init java`.

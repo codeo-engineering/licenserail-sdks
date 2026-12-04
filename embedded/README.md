@@ -66,12 +66,17 @@ request, so it never uses up a deactivation.
 | `fingerprintMatches(registered, presented, strategy?)`, `compareVersions(a, b)`, `isVersion(v)` | Device matching (`default`, `strict`, `loose`) and the server's version rules (`test-vectors/versions.json`) |
 | `summarize(payload, hostUsers?)`, `hasFeature(payload, code)` | What to show and which features to unlock |
 | `activateRequest`, `refreshRequest`, `deactivateRequest`, `trialRequest`, `borrowRequest`, `consumeRequest` | `{method, url, headers, body}` to send; `clientTime` defaults to now (`null`, an invalid Date or a string that isn't a date leaves it out) |
-| `readResponse(status, body)` | Token, or an error with `revokesLocalLicense` / `retryLater` |
-| `readUseResponse(status, body)` | The answer to `consumeRequest`: `{ ok: true, uses, maxUses }` or the same error shape |
+| `readResponse(status, body, retryAfter?)` | Token, or an error `{ code, message, revokesLocalLicense, retryLater, retryAfterSeconds? }` (`retryAfter`: the Retry-After header, if the host can read it) |
+| `readUseResponse(status, body, retryAfter?)` | The answer to `consumeRequest`: `{ ok: true, uses, maxUses }` or the same error shape |
+| `ERROR_MESSAGES`, `errorMessage(code, serverMessage?)` | The English fallback text for every server error code, the same in every LicenseRail SDK (`test-vectors/error-messages.json`); used when a response has no message |
 | `refreshDueAt(payload)` | When to refresh (null for trials) |
 
 ## Changes
 
+- 2026-12-04: a failed request, or an answer that isn't the license server's, now has the code `network` (was `network_error`
+  and `http_<status>`), the same as the other LicenseRail SDKs. A response without a message gets the fallback text for its
+  code (`ERROR_MESSAGES`). New: `retryAfterSeconds` on errors when the server sends Retry-After (429); a custom `Transport`
+  can return `retryAfter` (the header's value) for it.
 - 2026-12-01: additions only, existing calls keep working. New: the `AppVersionNotAllowed` status (an added member of
   `LicenseStatus`: a `Record<LicenseStatus, ...>` or an exhaustive `switch` needs an entry for it), `borrowRequest`,
   `consumeRequest`, `readUseResponse`, and `borrow()`, `returnBorrow()` and `consume()` on the client. Changed behaviour:

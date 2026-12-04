@@ -1,3 +1,4 @@
+import { errorMessage, parseRetryAfter } from './errors.js'
 import type { Fingerprint, LicensePayload } from './token.js'
 
 // Request descriptions and response reading for the client API (/api/client/v2). No I/O here: hosts send the requests
@@ -192,7 +193,13 @@ export const REVOKING_CODES: readonly string[] = [
 export type ClientResponse =
   | { ok: true; token: string }
   | { ok: true; token: null }   // 204 (deactivate)
-  | { ok: false; code: string; message: string; revokesLocalLicense: boolean; retryLater: boolean }
+  | ErrorResponse
+
+/**
+ * A refusal or failure. `code` is the server's code, or `network` when there was no answer from the license server; `message`
+ * is the server's message or the fallback text for the code (ERROR_MESSAGES). `retryAfterSeconds`: the Retry-After header (429).
+ */
+export type ErrorResponse = { ok: false; code: string; message: string; revokesLocalLicense: boolean; retryLater: boolean; retryAfterSeconds?: number }
 
 type ResponseBody = { token?: unknown; code?: unknown; message?: unknown; uses?: unknown; maxUses?: unknown } | null
 
@@ -200,36 +207,42 @@ function parseBody(bodyText: string | null | undefined): ResponseBody {
   try { return bodyText ? JSON.parse(bodyText) : null } catch { return null }
 }
 
-/** Reads a client API response. `status` 0 means the request failed before any response (network error, timeout). */
-export function readResponse(status: number, bodyText: string | null | undefined): ClientResponse {
+/**
+ * Reads a client API response. `status` 0 means the request failed before any response (network error, timeout). `retryAfter`
+ * is the response's Retry-After header when the host can read it (sent with 429); it becomes `retryAfterSeconds`.
+ */
+export function readResponse(status: number, bodyText: string | null | undefined, retryAfter?: string | number | null): ClientResponse {
   const body = parseBody(bodyText)
   if (status >= 200 && status < 300) {
     if (status === 204) return { ok: true, token: null }
     // Anything else without a token isn't our server's answer (a captive portal, a proxy): an error, so nothing is removed.
     if (body && typeof body.token === 'string') return { ok: true, token: body.token }
   }
-  return errorResponse(status, body)
+  return errorResponse(status, body, retryAfter)
 }
 
 export type UseResponse =
   | { ok: true; uses: number | null; maxUses: number | null }
-  | { ok: false; code: string; message: string; revokesLocalLicense: boolean; retryLater: boolean }
+  | ErrorResponse
 
 /** Reads the answer to consumeRequest: the license's use counter after the use, or an error (use_limit_reached when used up). */
-export function readUseResponse(status: number, bodyText: string | null | undefined): UseResponse {
+export function readUseResponse(status: number, bodyText: string | null | undefined, retryAfter?: string | number | null): UseResponse {
   const body = parseBody(bodyText)
   if (status >= 200 && status < 300 && body && (typeof body.uses === 'number' || typeof body.maxUses === 'number'))
     return { ok: true, uses: typeof body.uses === 'number' ? body.uses : null, maxUses: typeof body.maxUses === 'number' ? body.maxUses : null }
-  return errorResponse(status, body)
+  return errorResponse(status, body, retryAfter)
 }
 
-function errorResponse(status: number, body: ResponseBody): { ok: false; code: string; message: string; revokesLocalLicense: boolean; retryLater: boolean } {
-  const code = body && typeof body.code === 'string' ? body.code : status === 0 ? 'network_error' : `http_${status}`
-  const message = body && typeof body.message === 'string' ? body.message : status === 0 ? 'The license server could not be reached.' : 'Unexpected response from the license server.'
+function errorResponse(status: number, body: ResponseBody, retryAfter?: string | number | null): ErrorResponse {
+  // No code: the request failed (status 0) or the answer wasn't the license server's (a captive portal, a proxy): `network`.
+  const code = body && typeof body.code === 'string' && body.code ? body.code : 'network'
+  const message = errorMessage(code, body && typeof body.message === 'string' ? body.message : null)
+  const seconds = parseRetryAfter(retryAfter)
   return {
     ok: false, code, message,
     revokesLocalLicense: REVOKING_CODES.indexOf(code) >= 0,
     retryLater: status === 0 || status === 429 || status === 402 || status >= 500,
+    ...(seconds !== undefined ? { retryAfterSeconds: seconds } : {}),
   }
 }
 

@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -45,6 +46,8 @@ type Result struct {
 	Success   bool
 	ErrorCode string
 	Message   string
+	// RetryAfterSeconds is the server's Retry-After on a refusal (rate_limited); 0 when it sent none.
+	RetryAfterSeconds int
 }
 
 // UseResult is the result of Consume: the license's uses so far and its limit.
@@ -54,35 +57,46 @@ type UseResult struct {
 	Message   string
 	Uses      int
 	MaxUses   int
+	// RetryAfterSeconds is the server's Retry-After on a refusal (rate_limited); 0 when it sent none.
+	RetryAfterSeconds int
 }
 
 // ErrorMessages are fallback texts for server error codes (the server's own message is used when it sends one).
 var ErrorMessages = map[string]string{
 	"license_not_found":           "The license key was not found.",
+	"wrong_product":               "This license key is not for this product.",
 	"license_suspended":           "The license has been suspended.",
 	"license_expired":             "The license has expired.",
-	"license_revoked":             "The license has been revoked.",
+	"license_in_use":              "The license is already in use on another device.",
 	"activation_revoked":          "The license was removed from this device.",
 	"wrong_machine":               "The license belongs to another device.",
 	"invalid_token":               "The license file is invalid. Activate it again.",
+	"bad_request":                 "The request was incomplete or invalid.",
+	"license_revoked":             "The license has been revoked.",
 	"seat_limit_reached":          "The license is already in use on its maximum number of devices.",
 	"lease_expired":               "The floating license lease has expired.",
-	"device_not_identified":       "This device can't be identified, so a license can't be activated on it.",
-	"trial_unavailable":           "This software has no trial. Contact your software vendor.",
-	"trial_ended":                 "The trial has ended.",
+	"tenant_suspended":            "This software can't be licensed right now. Contact your software vendor.",
+	"insufficient_balance":        "This software can't be activated right now. Contact your software vendor.",
 	"rate_limited":                "Too many requests. Try again later.",
+	"device_not_identified":       "This device can't be identified, so a license can't be activated on it.",
+	"host_user_limit_exceeded":    "This installation has more users than the license allows. Contact your software vendor.",
+	"trial_unavailable":           "This software has no trial. Contact your software vendor.",
+	"trial_host_unverified":       "This installation couldn't be confirmed, so a trial can't start. Contact your software vendor.",
+	"ip_blocked":                  "Requests from this network are blocked.",
 	"deactivation_limit_reached":  "This license can't be removed from more devices. Contact your software vendor.",
 	"device_banned":               "This device is not allowed to use the license.",
 	"license_locked":              "The license is locked after too many activation attempts. Contact your software vendor.",
-	"clock_offset":                "This computer's date or time is wrong. Correct it and try again.",
+	"clock_offset":                "This device's date or time is wrong. Correct it and try again.",
 	"app_version_not_allowed":     "This license doesn't cover this version of the app.",
 	"location_not_allowed":        "The license can't be used from this location or network.",
+	"portal_disabled":             "The customer portal is turned off. Contact your software vendor.",
 	"borrow_not_allowed":          "This license can't be borrowed for offline use.",
-	"seat_cooling_down":           "A seat was released recently; try again in a few minutes.",
+	"seat_cooling_down":           "A seat was released recently. Try again in a few minutes.",
 	"use_limit_reached":           "All uses of this license are used up.",
 	"virtual_machine_not_allowed": "The license can't be used on a virtual machine.",
-	"ip_blocked":                  "Requests from this network are blocked.",
+	"trial_ended":                 "The trial has ended.",
 	"network":                     "Could not connect to the license server.",
+	"no_license":                  "There is no license on this device.",
 }
 
 // ErrorMessage returns serverMessage, or the fallback text for code.
@@ -258,7 +272,7 @@ func (c *Client) Activate(ctx context.Context, licenseKey, machineName string) R
 		return Result{ErrorCode: "bad_request", Message: "Enter the license key."}
 	}
 	if fp := c.fingerprint(); !fp.Matches(fp) { // would only use up a seat
-		return Result{ErrorCode: "device_not_identified", Message: "This device can't be identified, so a license can't be activated on it."}
+		return Result{ErrorCode: "device_not_identified", Message: ErrorMessages["device_not_identified"]}
 	}
 	body := map[string]interface{}{"licenseKey": licenseKey, "product": c.opts.Product, "fingerprint": c.fingerprint(),
 		"machineName": c.machineName(machineName), "appVersion": c.opts.AppVersion}
@@ -268,7 +282,7 @@ func (c *Client) Activate(ctx context.Context, licenseKey, machineName string) R
 		resp, err = c.post(ctx, "/api/client/v2/floating/checkout", body)
 	}
 	if err != nil {
-		return Result{ErrorCode: "network", Message: "Could not connect to the license server."}
+		return Result{ErrorCode: "network", Message: ErrorMessages["network"]}
 	}
 	return c.accept(resp, "The license has been activated.")
 }
@@ -296,7 +310,7 @@ func (c *Client) StartTrial(ctx context.Context, machineName string) Result {
 func (c *Client) Borrow(ctx context.Context, hours int) Result {
 	token := c.read("license.lic")
 	if token == "" {
-		return Result{ErrorCode: "no_license", Message: "No license is activated on this device."}
+		return Result{ErrorCode: "no_license", Message: ErrorMessages["no_license"]}
 	}
 	p := VerifyToken(token, c.key)
 	if p != nil && p.Trial { // a keyless trial isn't an activation: the server would refuse its token with a revoking code
@@ -315,7 +329,7 @@ func (c *Client) Borrow(ctx context.Context, hours int) Result {
 	}
 	if !resp.ok {
 		c.forgetIfRevoked(resp)
-		return Result{ErrorCode: resp.Code, Message: ErrorMessage(resp.Code, resp.Message)}
+		return Result{ErrorCode: resp.Code, Message: ErrorMessage(resp.Code, resp.Message), RetryAfterSeconds: resp.retryAfter}
 	}
 	if !c.saveIfValid(resp.Token) {
 		return Result{ErrorCode: "invalid_token", Message: "The server returned an invalid license."}
@@ -340,7 +354,7 @@ func (c *Client) ReturnBorrow(ctx context.Context) Result {
 func (c *Client) Consume(ctx context.Context, count int) UseResult {
 	token := c.read("license.lic")
 	if token == "" {
-		return UseResult{ErrorCode: "no_license", Message: "No license is activated on this device."}
+		return UseResult{ErrorCode: "no_license", Message: ErrorMessages["no_license"]}
 	}
 	if p := VerifyToken(token, c.key); p != nil && p.Trial { // never sent: the server would refuse it with a revoking code
 		return UseResult{ErrorCode: "bad_request", Message: "A trial has no uses to record."}
@@ -354,7 +368,7 @@ func (c *Client) Consume(ctx context.Context, count int) UseResult {
 	}
 	if !resp.ok {
 		c.forgetIfRevoked(resp)
-		return UseResult{ErrorCode: resp.Code, Message: ErrorMessage(resp.Code, resp.Message)}
+		return UseResult{ErrorCode: resp.Code, Message: ErrorMessage(resp.Code, resp.Message), RetryAfterSeconds: resp.retryAfter}
 	}
 	r := UseResult{Success: true, Message: "The use has been recorded."}
 	if resp.Uses != nil {
@@ -368,7 +382,7 @@ func (c *Client) Consume(ctx context.Context, count int) UseResult {
 
 func (c *Client) accept(resp serverResponse, success string) Result {
 	if !resp.ok {
-		return Result{ErrorCode: resp.Code, Message: ErrorMessage(resp.Code, resp.Message)}
+		return Result{ErrorCode: resp.Code, Message: ErrorMessage(resp.Code, resp.Message), RetryAfterSeconds: resp.retryAfter}
 	}
 	if !c.saveIfValid(resp.Token) {
 		return Result{ErrorCode: "invalid_token", Message: "The server returned an invalid license."}
@@ -410,7 +424,7 @@ func (c *Client) Deactivate(ctx context.Context) Result {
 		return Result{ErrorCode: "network", Message: "Removing the license needs an internet connection."}
 	}
 	if !resp.ok && !RevokingCodes[resp.Code] {
-		return Result{ErrorCode: resp.Code, Message: ErrorMessage(resp.Code, resp.Message)}
+		return Result{ErrorCode: resp.Code, Message: ErrorMessage(resp.Code, resp.Message), RetryAfterSeconds: resp.retryAfter}
 	}
 	c.remove("license.lic")
 	if !resp.ok && resp.Code == "wrong_machine" {
@@ -483,12 +497,13 @@ func (c *Client) stopHeartbeat() {
 }
 
 type serverResponse struct {
-	ok      bool
-	Token   string `json:"token"`
-	Code    string `json:"code"`
-	Message string `json:"message"`
-	Uses    *int   `json:"uses"`
-	MaxUses *int   `json:"maxUses"`
+	ok         bool
+	retryAfter int
+	Token      string `json:"token"`
+	Code       string `json:"code"`
+	Message    string `json:"message"`
+	Uses       *int   `json:"uses"`
+	MaxUses    *int   `json:"maxUses"`
 }
 
 func (c *Client) post(ctx context.Context, path string, body interface{}) (serverResponse, error) {
@@ -511,6 +526,9 @@ func (c *Client) post(ctx context.Context, path string, body interface{}) (serve
 		}
 	}
 	r.ok = res.StatusCode < 400
+	if !r.ok {
+		r.retryAfter = retryAfterSeconds(res.Header.Get("Retry-After"))
+	}
 	if !r.ok && r.Message == "" {
 		if m, ok := ErrorMessages[r.Code]; ok {
 			r.Message = m
@@ -545,3 +563,12 @@ func (c *Client) write(name, value string) {
 }
 
 func (c *Client) remove(name string) { _ = os.Remove(filepath.Join(c.dir, name)) }
+
+// retryAfterSeconds reads a Retry-After header given in seconds (the form the server sends); 0 when absent or not a number.
+func retryAfterSeconds(h string) int {
+	n, err := strconv.Atoi(strings.TrimSpace(h))
+	if err != nil || n < 0 {
+		return 0
+	}
+	return n
+}

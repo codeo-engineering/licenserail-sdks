@@ -192,12 +192,18 @@ public class RuleTests
     {
         public readonly List<(string Path, JsonObject Body)> Requests = [];
         public readonly Queue<(HttpStatusCode Status, string Body)> Replies = new();
+        /// <summary>A Retry-After header for the next reply only.</summary>
+        public string? RetryAfter;
 
         protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken ct)
         {
             Requests.Add((request.RequestUri!.AbsolutePath, JsonNode.Parse(await request.Content!.ReadAsStringAsync(ct))!.AsObject()));
             var (status, body) = Replies.Dequeue();
-            return new HttpResponseMessage(status) { Content = new StringContent(body, Encoding.UTF8, "application/json") };
+            var response = new HttpResponseMessage(status) { Content = new StringContent(body, Encoding.UTF8, "application/json") };
+            if (RetryAfter is { } retry)
+                response.Headers.TryAddWithoutValidation("Retry-After", retry);
+            RetryAfter = null;
+            return response;
         }
     }
 
@@ -586,5 +592,57 @@ public class RuleTests
         await h.Client.RefreshAsync();
         Assert.True(h.Client.EvaluateLocal().IsValid);
         Assert.Equal("This computer's date or time is wrong.", h.Client.LastServerMessage);
+    }
+
+    // ------------------------------------------------------------------ error codes
+
+    [Fact]
+    public void ErrorMessagesMatchTheSharedTable()
+    {
+        JsonNode v = Load("error-messages.json");
+        var expected = v["serverCodes"]!.AsObject().Concat(v["clientCodes"]!.AsObject())
+            .ToDictionary(e => e.Key, e => e.Value!.GetValue<string>());
+        Assert.Equal(expected.OrderBy(e => e.Key), ErrorCodes.Messages.OrderBy(e => e.Key));
+
+        var constants = typeof(ErrorCodes).GetFields().Where(f => f.IsLiteral).Select(f => (string)f.GetRawConstantValue()!).ToHashSet();
+        foreach (var (code, text) in expected)
+        {
+            Assert.Contains(code, constants);
+            Assert.Equal(text, ErrorCodes.Message(code));
+            Assert.Equal(text, ErrorCodes.Message(code, ""));
+            Assert.Equal("From the server.", ErrorCodes.Message(code, "From the server."));
+        }
+        Assert.Equal(v["unknownMessage"]!.GetValue<string>(), ErrorCodes.Message("no_such_code"));
+        Assert.Equal(v["unknownMessage"]!.GetValue<string>(), ErrorCodes.Message(null));
+    }
+
+    [Fact]
+    public async Task RefusalWithoutMessageGetsTheFallbackText()
+    {
+        using var h = new Harness();
+        h.Reply(HttpStatusCode.Forbidden, "{\"code\":\"host_user_limit_exceeded\"}");
+        ActivationResult r = await h.Client.ActivateAsync("KEY");
+        Assert.Equal(ErrorCodes.HostUserLimitExceeded, r.ErrorCode);
+        Assert.Equal(ErrorCodes.Messages[ErrorCodes.HostUserLimitExceeded], r.Message);
+        Assert.Null(r.RetryAfterSeconds);
+    }
+
+    [Fact]
+    public async Task RateLimitedCarriesRetryAfter()
+    {
+        using var h = new Harness();
+        h.Server.RetryAfter = "42";
+        h.Reply(HttpStatusCode.TooManyRequests, "{\"code\":\"rate_limited\",\"message\":\"Too many requests. Try again in a minute.\"}");
+        ActivationResult r = await h.Client.ActivateAsync("KEY");
+        Assert.Equal(ErrorCodes.RateLimited, r.ErrorCode);
+        Assert.Equal("Too many requests. Try again in a minute.", r.Message);
+        Assert.Equal(42, r.RetryAfterSeconds);
+
+        h.Server.RetryAfter = "7";
+        h.Reply(HttpStatusCode.TooManyRequests, "");
+        ActivationResult empty = await h.Client.StartTrialAsync();
+        Assert.Equal(ErrorCodes.RateLimited, empty.ErrorCode);
+        Assert.Equal(ErrorCodes.Messages[ErrorCodes.RateLimited], empty.Message);
+        Assert.Equal(7, empty.RetryAfterSeconds);
     }
 }

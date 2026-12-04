@@ -404,6 +404,24 @@ final class RulesTests: XCTestCase {
     }
 
     /// The portable SHA-256/HMAC (platforms without CryptoKit or swift-crypto) agrees with the crypto library.
+    /// Every server code and client code has exactly the shared English text (test-vectors/error-messages.json), and nothing else.
+    func testErrorMessagesMatchTheSharedTable() throws {
+        let url = URL(fileURLWithPath: #filePath).deletingLastPathComponent().appendingPathComponent("../../../test-vectors/error-messages.json").standardized
+        let v = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(contentsOf: url)) as? [String: Any])
+        let server = try XCTUnwrap(v["serverCodes"] as? [String: String])
+        let client = try XCTUnwrap(v["clientCodes"] as? [String: String])
+        XCTAssertEqual(server.count, 32)
+        let expected = server.merging(client) { a, _ in a }
+        XCTAssertEqual(Licensing.errorMessages, expected)
+        for (code, text) in expected {
+            XCTAssertEqual(Licensing.errorMessage(code: code), text, code)
+            XCTAssertEqual(Licensing.errorMessage(code: code, serverMessage: ""), text, code)
+        }
+        XCTAssertEqual(Licensing.errorMessage(code: "license_expired", serverMessage: "From the server."), "From the server.")
+        XCTAssertEqual(Licensing.errorMessage(code: "something_new"), v["unknownMessage"] as? String)
+        XCTAssertEqual(Licensing.errorMessage(code: nil), "Server error.")
+    }
+
     func testPortableSHA256() {
         let abc = PortableSHA256.hash(Array("abc".utf8)).map { String(format: "%02x", $0) }.joined()
         XCTAssertEqual(abc, "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad")

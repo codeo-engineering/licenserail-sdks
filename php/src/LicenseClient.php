@@ -6,7 +6,9 @@ namespace LicenseRail;
 
 final class ActivationResult
 {
-    public function __construct(public readonly bool $success, public readonly string $message, public readonly ?string $errorCode = null) {}
+    /** $retryAfterSeconds: the server's Retry-After on a refusal (rate_limited), null when it sent none. */
+    public function __construct(public readonly bool $success, public readonly string $message, public readonly ?string $errorCode = null,
+        public readonly ?int $retryAfterSeconds = null) {}
 }
 
 final class CheckResult
@@ -23,7 +25,7 @@ final class CheckResult
 final class UseResult
 {
     public function __construct(public readonly bool $success, public readonly string $message, public readonly ?int $uses = null,
-        public readonly ?int $maxUses = null, public readonly ?string $errorCode = null) {}
+        public readonly ?int $maxUses = null, public readonly ?string $errorCode = null, public readonly ?int $retryAfterSeconds = null) {}
 }
 
 final class License
@@ -92,6 +94,8 @@ final class LicenseClient
     /** @var null|callable(string,string,int):?array{0:int,1:string} */
     private $transport;
     public ?string $lastServerMessage = null;
+    /** Retry-After (seconds) of the last refused request; null when it had none. */
+    private ?int $retryAfter = null;
     /** The error code of the last refused refresh or heartbeat (e.g. clock_offset, app_version_not_allowed); null after a success. */
     public ?string $lastErrorCode = null;
 
@@ -99,7 +103,7 @@ final class LicenseClient
      * keyId: the environment's public signing key id (startTrial). virtualMachine: sent instead of detecting it. detectVirtualMachine:
      * true detects virtual machines and containers on the server PHP runs on; off by default, because almost every web host is a
      * virtual machine or a container (with it on, a product that refuses virtual machines would refuse nearly every site); off sends
-     * no virtualMachine field. transport: fn(string $url, string $json, int $timeout): ?array [status, body], null when
+     * no virtualMachine field. transport: fn(string $url, string $json, int $timeout): ?array [status, body] or [status, body, headers], null when
      * the server couldn't be reached (default: wp_remote_post or PHP streams).
      *
      * @param array{serverUrl:string,vendor:string,product:string,publicKeyPem:string,storageDir?:string,appVersion?:string,refreshOnStartup?:bool,fingerprint?:array,siteUrl?:string,timeout?:int,keyId?:string,virtualMachine?:bool,detectVirtualMachine?:bool,transport?:callable} $options
@@ -236,7 +240,7 @@ final class LicenseClient
             return new ActivationResult(false, 'Could not connect to the license server.', 'network');
         }
         if (!$ok) {
-            return new ActivationResult(false, $data['message'] ?? 'Server error.', $data['code'] ?? null);
+            return new ActivationResult(false, ErrorCodes::messageOr($data['code'] ?? null, $data['message'] ?? null), $data['code'] ?? null, $this->retryAfter);
         }
         if (!$this->saveIfValid($data['token'] ?? '')) {
             return new ActivationResult(false, 'The server returned an invalid license.', 'invalid_token');
@@ -263,7 +267,7 @@ final class LicenseClient
         }
         $code = $data['code'] ?? null;
         if (!$ok && !in_array($code, Licensing::REVOKING_CODES, true)) {
-            return new ActivationResult(false, $data['message'] ?? 'Server error.', $code);
+            return new ActivationResult(false, ErrorCodes::messageOr($code, $data['message'] ?? null), $code, $this->retryAfter);
         }
         $this->remove('license.lic');
         return new ActivationResult(true, 'The license has been removed from this site.');
@@ -326,7 +330,7 @@ final class LicenseClient
             return new ActivationResult(false, 'Could not connect to the license server.', ErrorCodes::NETWORK);
         }
         if (!$ok) {
-            return new ActivationResult(false, $data['message'] ?? 'Server error.', $data['code'] ?? null);
+            return new ActivationResult(false, ErrorCodes::messageOr($data['code'] ?? null, $data['message'] ?? null), $data['code'] ?? null, $this->retryAfter);
         }
         if (!$this->saveIfValid($data['token'] ?? '')) {
             return new ActivationResult(false, 'The server returned an invalid license.', ErrorCodes::INVALID_TOKEN);
@@ -362,7 +366,7 @@ final class LicenseClient
         }
         if (!$ok) {
             $this->forgetIfRevoked($data);
-            return new ActivationResult(false, $data['message'] ?? 'Server error.', $data['code'] ?? null);
+            return new ActivationResult(false, ErrorCodes::messageOr($data['code'] ?? null, $data['message'] ?? null), $data['code'] ?? null, $this->retryAfter);
         }
         if (!$this->saveIfValid($data['token'] ?? '')) {
             return new ActivationResult(false, 'The server returned an invalid license.', ErrorCodes::INVALID_TOKEN);
@@ -410,7 +414,7 @@ final class LicenseClient
         }
         if (!$ok) {
             $this->forgetIfRevoked($data);
-            return new UseResult(false, $data['message'] ?? 'Server error.', null, null, $data['code'] ?? null);
+            return new UseResult(false, ErrorCodes::messageOr($data['code'] ?? null, $data['message'] ?? null), null, null, $data['code'] ?? null, $this->retryAfter);
         }
         $uses = isset($data['uses']) ? (int) $data['uses'] : null;
         $max = isset($data['maxUses']) ? (int) $data['maxUses'] : null;
@@ -421,12 +425,15 @@ final class LicenseClient
     private function post(string $path, array $body): array
     {
         $json = json_encode($body, JSON_UNESCAPED_SLASHES);
+        $this->retryAfter = null;
+        $retryAfter = null;
         if ($this->transport !== null) {
             $r = ($this->transport)($this->server . $path, $json, $this->timeout);
             if ($r === null) {
                 return [false, null];
             }
             [$status, $text] = $r;
+            $retryAfter = $r[2]['Retry-After'] ?? $r[2]['retry-after'] ?? null;
         } elseif (function_exists('wp_remote_post')) {
             $r = wp_remote_post($this->server . $path, ['headers' => ['Content-Type' => 'application/json'], 'body' => $json, 'timeout' => $this->timeout]);
             if (is_wp_error($r)) {
@@ -434,6 +441,7 @@ final class LicenseClient
             }
             $status = (int) wp_remote_retrieve_response_code($r);
             $text = (string) wp_remote_retrieve_body($r);
+            $retryAfter = wp_remote_retrieve_header($r, 'retry-after');
         } else {
             $ctx = stream_context_create(['http' => ['method' => 'POST', 'header' => "Content-Type: application/json\r\n", 'content' => $json,
                 'timeout' => $this->timeout, 'ignore_errors' => true]]);
@@ -442,8 +450,16 @@ final class LicenseClient
                 return [false, null];
             }
             $status = isset($http_response_header[0]) && preg_match('/\s(\d{3})\s?/', $http_response_header[0], $m) ? (int) $m[1] : 0;
+            foreach ($http_response_header ?? [] as $h) {
+                if (preg_match('/^Retry-After:\s*(.*)$/i', $h, $m)) {
+                    $retryAfter = $m[1];
+                }
+            }
         }
         $ok = $status >= 200 && $status < 300;
+        if (!$ok && is_scalar($retryAfter) && preg_match('/^\s*(\d{1,9})\s*$/', (string) $retryAfter, $m)) {
+            $this->retryAfter = (int) $m[1]; // the seconds form only; an HTTP date is ignored
+        }
         $data = $text === '' ? [] : json_decode($text, true);
         if ($ok && !is_array($data)) {
             // Not our server (a captive portal, a proxy): the same as being offline.

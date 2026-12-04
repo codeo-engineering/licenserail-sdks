@@ -23,6 +23,7 @@ Published: none yet.
   --starting-after`; `test activate` exits 1 when the activation fails; two-step sign-in for scripts (`login --email x --no-wait`,
   then `login --login-id <id> --code <code>`); errors show the message of every body shape (sign-in ProblemDetails, empty 429
   with Retry-After) instead of a bare "HTTP 4xx"; `mcp config --client cursor` prints Cursor's `mcpServers` format
+- All SDKs know all 32 server error codes with the same fallback message (`test-vectors/error-messages.json`, checked by every SDK's rules tests): Go, Python and Rust missed 5 codes, Java and PHP had messages for about 15, none had `host_user_limit_exceeded`, `trial_host_unverified` or `portal_disabled`. New `retryAfterSeconds` on 429 in .NET, Go, Python, Java, PHP, TypeScript and embedded (from `Retry-After`); an empty 429 becomes `rate_limited`. embedded and youtrack report `network` instead of `network_error` / `http_<status>`, like the other SDKs. Swift is not compiled on this machine; CI checks it
 
 ## 0.1.7 — 2026-12-03
 

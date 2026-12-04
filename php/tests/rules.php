@@ -301,7 +301,40 @@ $n = count($calls);
 $check($v->check()->isValid() && count($calls) === $n + 1 && str_ends_with($last()['url'], '/api/client/v2/refresh'),
     'AppVersionNotAllowed: check() refreshes at once and gets the new cap');
 
-foreach ([$dir, $dir2, $dir3, $dir4] as $d) {
+// ------------------------------------------------------------------ error codes and their fallback messages
+$messages = json_decode(file_get_contents(__DIR__ . '/../../test-vectors/error-messages.json'), true);
+$constants = (new ReflectionClass(ErrorCodes::class))->getConstants();
+$expected = $messages['serverCodes'] + $messages['clientCodes'];
+$table = ErrorCodes::MESSAGES;
+ksort($table);
+ksort($expected);
+$check($table === $expected, 'the message table is exactly test-vectors/error-messages.json');
+foreach ($messages['serverCodes'] as $code => $text) {
+    $check(in_array($code, $constants, true), "constant for $code");
+    $check(ErrorCodes::message($code) === $text && ErrorCodes::messageOr($code, null) === $text && ErrorCodes::messageOr($code, '') === $text,
+        "fallback message for $code");
+    $check(ErrorCodes::messageOr($code, 'From the server.') === 'From the server.', "server message wins for $code");
+}
+$check(ErrorCodes::message('no_such_code') === null && ErrorCodes::messageOr('no_such_code', null) === $messages['unknownMessage']
+    && ErrorCodes::messageOr(null, null) === $messages['unknownMessage'], 'unknown code: Server error.');
+
+$dir5 = sys_get_temp_dir() . '/licenserail-rules-' . bin2hex(random_bytes(4));
+$e = new LicenseClient(['serverUrl' => 'https://licensing.test', 'vendor' => 'ten_x', 'product' => 'app', 'publicKeyPem' => $pem,
+    'storageDir' => $dir5, 'fingerprint' => $device, 'transport' => $transport]);
+$replies = [[429, '{"code":"rate_limited"}', ['Retry-After' => '30']]];
+$r = $e->activate('KEY-1');
+$check(!$r->success && $r->errorCode === 'rate_limited' && $r->message === $messages['serverCodes']['rate_limited'] && $r->retryAfterSeconds === 30,
+    '429 without a message: fallback text and Retry-After');
+$replies = [[409, '{"code":"license_in_use","message":"In use on PC-1."}']];
+$r = $e->activate('KEY-1');
+$check($r->errorCode === 'license_in_use' && $r->message === 'In use on PC-1.' && $r->retryAfterSeconds === null, 'server message wins, no Retry-After');
+$replies = [[403, '{"code":"host_user_limit_exceeded"}']];
+$check($e->activate('KEY-1')->message === $messages['serverCodes']['host_user_limit_exceeded'], 'host_user_limit_exceeded fallback');
+$replies = [[502, '']];
+$r = $e->activate('KEY-1');
+$check(!$r->success && $r->message === $messages['unknownMessage'], 'empty error body: Server error.');
+
+foreach ([$dir, $dir2, $dir3, $dir4, $dir5] as $d) {
     array_map('unlink', glob("$d/*") ?: []);
     @rmdir($d);
 }

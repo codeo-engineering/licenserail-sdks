@@ -4,7 +4,7 @@ import { readFileSync } from 'node:fs'
 import { test } from 'node:test'
 import {
   appVersionAllowed, compareVersions, createLicenseClient, evaluate, fingerprintMatches, installationFingerprint, refreshRequest, summarize, trialRequest,
-  activateRequest, borrowRequest, consumeRequest, deactivateRequest, isVersion, readUseResponse,
+  activateRequest, borrowRequest, consumeRequest, deactivateRequest, isVersion, readUseResponse, readResponse, ERROR_MESSAGES, errorMessage,
 } from '../dist/esm/index.js'
 
 // License rules (license-rules.md) where the embedded core evaluates tokens and builds requests.
@@ -234,4 +234,61 @@ test('client: sends its clock and checks maxAppVersion against appVersion', asyn
   assert.equal(sent[1].clientTime, t0.toISOString())
   assert.equal(ok.state.status, 'Valid')
   assert.equal(ok.state.summary.expired, true)
+})
+
+test('error codes: every server code has the shared fallback message (shared vectors)', () => {
+  const v = load('error-messages.json')
+  assert.equal(Object.keys(v.serverCodes).length, 32)
+  assert.deepEqual({ ...ERROR_MESSAGES }, { ...v.serverCodes, ...v.clientCodes })
+  for (const [code, text] of Object.entries(v.serverCodes)) {
+    assert.equal(errorMessage(code), text, code)
+    assert.equal(errorMessage(code, 'From the server.'), 'From the server.', code)   // the server's message wins
+    const r = readResponse(403, JSON.stringify({ code }))                              // no message: the fallback text
+    assert.equal(r.code, code)
+    assert.equal(r.message, text, code)
+    assert.equal(readResponse(403, JSON.stringify({ code, message: 'Server text.' })).message, 'Server text.')
+  }
+  assert.equal(errorMessage('something_new'), v.unknownMessage)
+  assert.equal(errorMessage('toString'), v.unknownMessage)
+  assert.equal(readResponse(403, '{"code":"something_new"}').message, v.unknownMessage)
+})
+
+test('error codes: no answer from the license server is network', () => {
+  const v = load('error-messages.json')
+  for (const [status, body] of [[0, ''], [502, '<html>'], [200, '<html>captive portal</html>'], [500, '{}']]) {
+    const r = readResponse(status, body)
+    assert.equal(r.code, 'network', `${status} ${body}`)
+    assert.equal(r.message, v.clientCodes.network)
+  }
+  assert.equal(readUseResponse(0, '').code, 'network')
+})
+
+test('rate limits: Retry-After becomes retryAfterSeconds', async () => {
+  const limited = '{"code":"rate_limited","message":"Slow down."}'
+  assert.equal(readResponse(429, limited, '30').retryAfterSeconds, 30)
+  assert.equal(readResponse(429, limited, 12).retryAfterSeconds, 12)
+  assert.equal('retryAfterSeconds' in readResponse(429, limited), false)
+  assert.equal('retryAfterSeconds' in readResponse(429, limited, 'Wed, 21 Oct 2026 07:28:00 GMT'), false)
+  assert.equal(readUseResponse(429, limited, '5').retryAfterSeconds, 5)
+
+  const m = new Map()
+  const storage = { get: (k) => m.get(k) ?? null, set: (k, v) => void m.set(k, v), remove: (k) => void m.delete(k) }
+  const client = createLicenseClient({
+    apiUrl: 'x', publicKeyPem: pem, product: 'yt-app', fingerprint: fp, storage, now: () => t0,
+    transport: async () => ({ status: 429, body: limited, retryAfter: '42' }),
+  })
+  const r = await client.activate('KEY')
+  assert.equal(r.ok, false)
+  assert.equal(r.code, 'rate_limited')
+  assert.equal(r.retryAfterSeconds, 42)
+
+  // The built-in fetch transport reads the header.
+  const saved = globalThis.fetch
+  globalThis.fetch = async () => new Response(limited, { status: 429, headers: { 'Retry-After': '7' } })
+  try {
+    const viaFetch = createLicenseClient({ apiUrl: 'https://api.example', publicKeyPem: pem, product: 'yt-app', fingerprint: fp, storage, now: () => t0 })
+    assert.equal((await viaFetch.activate('KEY')).retryAfterSeconds, 7)
+  } finally {
+    globalThis.fetch = saved
+  }
 })

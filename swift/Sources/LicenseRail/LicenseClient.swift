@@ -138,7 +138,7 @@ public final class LicenseClient {
         guard !k.isEmpty else { return ActivationResult(success: false, errorCode: "bad_request", message: "Enter the license key.") }
         // It would only use up a seat.
         guard fp.matches(fp) else {
-            return ActivationResult(success: false, errorCode: "device_not_identified", message: "This device can't be identified, so a license can't be activated on it.")
+            return ActivationResult(success: false, errorCode: "device_not_identified", message: Licensing.errorMessage(code: "device_not_identified"))
         }
         var body: [String: Any] = ["licenseKey": k, "product": options.product, "fingerprint": fpJSON(),
                                    "machineName": machineName ?? ProcessInfo.processInfo.hostName]
@@ -150,12 +150,12 @@ public final class LicenseClient {
             if !ok, data["code"] as? String == "bad_request", (data["message"] as? String ?? "").lowercased().contains("floating") {
                 (ok, data) = try await post("/api/client/v2/floating/checkout", body)
             }
-            guard ok else { return ActivationResult(success: false, errorCode: data["code"] as? String, message: data["message"] as? String ?? "Server error.") }
+            guard ok else { return ActivationResult(success: false, errorCode: data["code"] as? String, message: Licensing.errorMessage(code: data["code"] as? String, serverMessage: data["message"] as? String)) }
             guard saveIfValid(data["token"] as? String ?? "") else {
                 return ActivationResult(success: false, errorCode: "invalid_token", message: "The server returned an invalid license.")
             }
         } catch {
-            return ActivationResult(success: false, errorCode: "network", message: "Could not connect to the license server.")
+            return ActivationResult(success: false, errorCode: "network", message: Licensing.errorMessage(code: "network"))
         }
         let r = evaluateLocal()
         return r.isValid ? ActivationResult(success: true, errorCode: nil, message: "The license has been activated.")
@@ -174,7 +174,7 @@ public final class LicenseClient {
             let (ok, data) = try await post(floating ? "/api/client/v2/floating/release" : "/api/client/v2/deactivate", ["token": token, "fingerprint": fpJSON()])
             let code = data["code"] as? String
             if !ok, !Licensing.revokingCodes.contains(code ?? "") {
-                return ActivationResult(success: false, errorCode: code, message: data["message"] as? String ?? "Server error.")
+                return ActivationResult(success: false, errorCode: code, message: Licensing.errorMessage(code: data["code"] as? String, serverMessage: data["message"] as? String))
             }
             delete("license.lic")
             return ActivationResult(success: true, errorCode: nil, message: "The license has been removed from this device.")
@@ -229,12 +229,12 @@ public final class LicenseClient {
         body["virtualMachine"] = await virtualMachineField()
         do {
             let (ok, data) = try await post("/api/client/v2/trial", body)
-            guard ok else { return ActivationResult(success: false, errorCode: data["code"] as? String, message: data["message"] as? String ?? "Server error.") }
+            guard ok else { return ActivationResult(success: false, errorCode: data["code"] as? String, message: Licensing.errorMessage(code: data["code"] as? String, serverMessage: data["message"] as? String)) }
             guard saveIfValid(data["token"] as? String ?? "") else {
                 return ActivationResult(success: false, errorCode: "invalid_token", message: "The server returned an invalid license.")
             }
         } catch {
-            return ActivationResult(success: false, errorCode: "network", message: "Could not connect to the license server.")
+            return ActivationResult(success: false, errorCode: "network", message: Licensing.errorMessage(code: "network"))
         }
         let r = evaluateLocal()
         return r.isValid ? ActivationResult(success: true, errorCode: nil, message: "The trial has started.")
@@ -245,7 +245,7 @@ public final class LicenseClient {
     /// `returnBorrow()` returns it early. bad_request (no request) for hours below 1 and during a keyless trial.
     public func borrow(hours: Int) async -> ActivationResult {
         guard let token = read("license.lic") else {
-            return ActivationResult(success: false, errorCode: "no_license", message: "There is no license on this device.")
+            return ActivationResult(success: false, errorCode: "no_license", message: Licensing.errorMessage(code: "no_license"))
         }
         let p = Licensing.verify(token: token, key: key)
         if p?.isTrial == true { return ActivationResult(success: false, errorCode: "bad_request", message: "A trial can't be borrowed.") }
@@ -259,7 +259,7 @@ public final class LicenseClient {
             let (ok, data) = try await post("/api/client/v2/floating/borrow", body)
             guard ok else {
                 forgetIfRevoked(data)
-                return ActivationResult(success: false, errorCode: data["code"] as? String ?? "", message: data["message"] as? String ?? "Server error.")
+                return ActivationResult(success: false, errorCode: data["code"] as? String ?? "", message: Licensing.errorMessage(code: data["code"] as? String, serverMessage: data["message"] as? String))
             }
             guard saveIfValid(data["token"] as? String ?? "") else {
                 return ActivationResult(success: false, errorCode: "invalid_token", message: "The server returned an invalid license.")
@@ -285,7 +285,7 @@ public final class LicenseClient {
     /// request) for a count below 1 and during a keyless trial.
     public func consume(count: Int = 1) async -> UseResult {
         guard let token = read("license.lic") else {
-            return UseResult(success: false, uses: nil, maxUses: nil, errorCode: "no_license", message: "There is no license on this device.")
+            return UseResult(success: false, uses: nil, maxUses: nil, errorCode: "no_license", message: Licensing.errorMessage(code: "no_license"))
         }
         guard count >= 1 else { return UseResult(success: false, uses: nil, maxUses: nil, errorCode: "bad_request", message: "count must be at least 1.") }
         if Licensing.verify(token: token, key: key)?.isTrial == true {
@@ -295,12 +295,12 @@ public final class LicenseClient {
             let (ok, data) = try await post("/api/client/v2/use", ["token": token, "fingerprint": fpJSON(), "count": count])
             guard ok else {
                 forgetIfRevoked(data)
-                return UseResult(success: false, uses: nil, maxUses: nil, errorCode: data["code"] as? String, message: data["message"] as? String ?? "Server error.")
+                return UseResult(success: false, uses: nil, maxUses: nil, errorCode: data["code"] as? String, message: Licensing.errorMessage(code: data["code"] as? String, serverMessage: data["message"] as? String))
             }
             let uses = data["uses"] as? Int, max = data["maxUses"] as? Int
             return UseResult(success: true, uses: uses, maxUses: max, errorCode: nil, message: "\(uses ?? 0) of \(max ?? 0) uses.")
         } catch {
-            return UseResult(success: false, uses: nil, maxUses: nil, errorCode: "network", message: "Could not connect to the license server.")
+            return UseResult(success: false, uses: nil, maxUses: nil, errorCode: "network", message: Licensing.errorMessage(code: "network"))
         }
     }
 

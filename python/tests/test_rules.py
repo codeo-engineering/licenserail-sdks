@@ -16,6 +16,7 @@ from cryptography.hazmat.primitives.asymmetric import ec  # noqa: E402
 from cryptography.hazmat.primitives.asymmetric.utils import decode_dss_signature  # noqa: E402
 
 from licenserail import License, LicenseClient  # noqa: E402
+from licenserail.client import ERROR_MESSAGES, _parse_retry_after, error_message  # noqa: E402
 from licenserail.core import Fingerprint, compare_versions, evaluate, is_version  # noqa: E402
 from licenserail import virtualization  # noqa: E402
 from licenserail.virtualization import (  # noqa: E402
@@ -167,9 +168,11 @@ class Server:
             def do_POST(self):
                 body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
                 outer.requests.append((self.path, body))
-                status, data = outer.responses.get(self.path, (500, {"code": "error", "message": "no response"}))
+                status, data, *headers = outer.responses.get(self.path, (500, {"code": "error", "message": "no response"}))
                 raw = json.dumps(data).encode()
                 self.send_response(status)
+                for name, value in (headers[0] if headers else {}).items():
+                    self.send_header(name, value)
                 self.send_header("Content-Type", "application/json")
                 self.send_header("Content-Length", str(len(raw)))
                 self.end_headers()
@@ -287,6 +290,18 @@ class Requests(unittest.TestCase):
         r = c.borrow(8)
         self.assertEqual((r.success, r.error_code, r.message), (False, "borrow_not_allowed", "This license can't be borrowed for offline use."))
         self.assertFalse(any(p == "/api/client/v2/floating/borrow" for p, _ in self.server.requests))  # refused locally: not floating
+
+    def test_refusal_falls_back_to_the_table_and_carries_retry_after(self):
+        self.server.responses["/api/client/v2/activate"] = (429, {"code": "rate_limited"}, {"Retry-After": "42"})
+        r = self.client().activate("K-1")
+        self.assertEqual((r.success, r.error_code, r.message, r.retry_after_seconds),
+                         (False, "rate_limited", ERROR_MESSAGES["rate_limited"], 42))
+        self.server.responses["/api/client/v2/activate"] = (403, {"code": "host_user_limit_exceeded"})
+        r = self.client().activate("K-1")
+        self.assertEqual((r.error_code, r.message, r.retry_after_seconds),
+                         ("host_user_limit_exceeded", ERROR_MESSAGES["host_user_limit_exceeded"], None))
+        self.assertEqual([_parse_retry_after(v) for v in (None, "", "7", " 3 ", "-1", "Wed, 21 Oct 2026 07:28:00 GMT")],
+                         [None, None, 7, 3, None, None])
 
     def test_local_refusals(self):
         c = self.client()
@@ -485,6 +500,19 @@ class BackgroundProbe(unittest.TestCase):
         LicenseClient(self.server.url, "ten_x", "app", PEM, storage_dir=self.dir.name, fingerprint=lambda: FP,
                       detect_virtual_machine=False).warm_up_virtual_machine_detection()
         self.assertIsNone(virtualization._probe.thread)
+
+
+class ErrorMessages(unittest.TestCase):
+    def test_table_matches_the_shared_one(self):
+        v = json.loads((pathlib.Path(__file__).resolve().parents[2] / "test-vectors" / "error-messages.json").read_text(encoding="utf-8"))
+        self.assertEqual(len(v["serverCodes"]), 32)
+        want = {**v["serverCodes"], **{c: v["clientCodes"][c] for c in ("network", "no_license")}}  # the codes this SDK returns itself
+        self.assertEqual(ERROR_MESSAGES, want)
+        for code, message in v["serverCodes"].items():
+            self.assertEqual(error_message(code), message)
+        self.assertEqual(error_message("license_expired", "From the server."), "From the server.")
+        self.assertEqual(error_message("something_new"), v["unknownMessage"])
+        self.assertEqual(error_message(None), v["unknownMessage"])
 
 
 if __name__ == "__main__":

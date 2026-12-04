@@ -32,10 +32,18 @@ public sealed class LicenseClientOptions
     public bool DetectVirtualMachine { get; init; } = true;
 }
 
-public sealed record ActivationResult(bool Success, string? ErrorCode, string Message);
+public sealed record ActivationResult(bool Success, string? ErrorCode, string Message)
+{
+    /// <summary>On a refusal with a Retry-After header (rate_limited): the seconds to wait before trying again.</summary>
+    public int? RetryAfterSeconds { get; init; }
+}
 
 /// <summary>Result of <see cref="LicenseClient.ConsumeAsync"/>: the license's use counter after the use, or why it was refused.</summary>
-public sealed record UseResult(bool Success, int? Uses, int? MaxUses, string? ErrorCode, string Message);
+public sealed record UseResult(bool Success, int? Uses, int? MaxUses, string? ErrorCode, string Message)
+{
+    /// <summary>On a refusal with a Retry-After header (rate_limited): the seconds to wait before trying again.</summary>
+    public int? RetryAfterSeconds { get; init; }
+}
 
 /// <summary>Read-only view of the current license.</summary>
 public sealed class License(LicensePayload payload)
@@ -228,7 +236,7 @@ public sealed class LicenseClient : IDisposable
             if (!ok && error?.Code == ErrorCodes.BadRequest && error.Message.Contains("floating", StringComparison.OrdinalIgnoreCase))
                 (ok, token, error) = await PostAsync("api/client/v2/floating/checkout", body, ct).ConfigureAwait(false);
             if (!ok)
-                return new(false, error?.Code, error?.Message ?? "Server error.");
+                return Fail(error);
             if (!SaveIfValid(token!))
                 return new(false, ErrorCodes.InvalidToken, "The server returned an invalid license.");
         }
@@ -265,7 +273,7 @@ public sealed class LicenseClient : IDisposable
         {
             var (ok, token, error) = await PostAsync("api/client/v2/trial", body, ct).ConfigureAwait(false);
             if (!ok)
-                return new(false, error?.Code, error?.Message ?? "Server error.");
+                return Fail(error);
             if (!SaveIfValid(token!))
                 return new(false, ErrorCodes.InvalidToken, "The server returned an invalid license.");
         }
@@ -308,7 +316,7 @@ public sealed class LicenseClient : IDisposable
                     Delete("license.lic");
                     LastServerMessage = error!.Message;
                 }
-                return new(false, error?.Code, error?.Message ?? "Server error.");
+                return Fail(error);
             }
             if (!SaveIfValid(fresh!))
                 return new(false, ErrorCodes.InvalidToken, "The server returned an invalid license.");
@@ -349,7 +357,7 @@ public sealed class LicenseClient : IDisposable
                     Delete("license.lic");
                     LastServerMessage = error!.Message;
                 }
-                return new(false, null, null, error?.Code, error?.Message ?? "Server error.");
+                return new(false, null, null, error?.Code, error?.Message ?? ErrorCodes.Message(null)) { RetryAfterSeconds = error?.RetryAfterSeconds };
             }
             int? uses = IntProperty(body, "uses"), max = IntProperty(body, "maxUses");
             return new(true, uses, max, null, $"{uses} of {max} uses.");
@@ -396,7 +404,7 @@ public sealed class LicenseClient : IDisposable
             var (ok, _, error) = await PostAsync(floating ? "api/client/v2/floating/release" : "api/client/v2/deactivate",
                 new { token, fingerprint = _fingerprint.Value }, ct).ConfigureAwait(false);
             if (!ok && (error is null || !RevokingCodes.Contains(error.Code)))
-                return new(false, error?.Code, error?.Message ?? "Server error.");
+                return Fail(error);
             Delete("license.lic");
             return ok || error!.Code != ErrorCodes.WrongMachine ? new(true, null, "The license has been removed from this device.") : new(false, error.Code, error.Message);
         }
@@ -446,7 +454,13 @@ public sealed class LicenseClient : IDisposable
         _heartbeat = null;
     }
 
-    private sealed record ErrorBody(string Code, string Message);
+    private sealed record ErrorBody(string Code, string Message)
+    {
+        public int? RetryAfterSeconds { get; init; }
+    }
+
+    private static ActivationResult Fail(ErrorBody? error) =>
+        new(false, error?.Code, error?.Message ?? ErrorCodes.Message(null)) { RetryAfterSeconds = error?.RetryAfterSeconds };
 
     /// <summary>The one rule (refresh, consume, borrow) for removing the local license: a revoking code or lease_expired.</summary>
     private static bool IsRevoking(ErrorBody? error) =>
@@ -470,14 +484,29 @@ public sealed class LicenseClient : IDisposable
             return (true, null, null);
         if (r.IsSuccessStatusCode)
             return (true, await r.Content.ReadFromJsonAsync<JsonElement>(LicenseToken.JsonOptions, ct).ConfigureAwait(false), null);
+        int? retryAfter = RetryAfterSeconds(r);
+        ErrorBody? error;
         try
         {
-            return (false, null, await r.Content.ReadFromJsonAsync<ErrorBody>(LicenseToken.JsonOptions, ct).ConfigureAwait(false));
+            error = await r.Content.ReadFromJsonAsync<ErrorBody>(LicenseToken.JsonOptions, ct).ConfigureAwait(false);
         }
         catch (JsonException)
         {
-            return (false, null, null);
+            error = null;
         }
+        if (error is null && r.StatusCode == System.Net.HttpStatusCode.TooManyRequests)
+            error = new ErrorBody(ErrorCodes.RateLimited, "");
+        // A refusal without a message gets the code's fallback text, so every result has a sentence to show.
+        return (false, null, error is null ? null : error with { Message = ErrorCodes.Message(error.Code, error.Message), RetryAfterSeconds = retryAfter });
+    }
+
+    /// <summary>The Retry-After header in whole seconds (delta or date form), or null.</summary>
+    private int? RetryAfterSeconds(HttpResponseMessage r)
+    {
+        if (r.Headers.RetryAfter is not { } h)
+            return null;
+        TimeSpan? wait = h.Delta ?? (h.Date is { } at ? at - _clock.GetUtcNow() : null);
+        return wait is { } w ? (int)Math.Max(0, Math.Ceiling(w.TotalSeconds)) : null;
     }
 
     private bool SaveIfValid(string token)

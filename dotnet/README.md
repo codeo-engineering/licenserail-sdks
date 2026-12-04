@@ -65,7 +65,10 @@ bool canExport = client.Current.License?.HasFeature("export") == true;
   working after expiry.
 - `ErrorCodes` lists the server's codes, including `DeactivationLimitReached`, `DeviceBanned`, `LicenseLocked`, `ClockOffset`,
   `AppVersionNotAllowed`, `LocationNotAllowed`, `BorrowNotAllowed`, `SeatCoolingDown`, `UseLimitReached`,
-  `VirtualMachineNotAllowed` and `IpBlocked`; `ErrorCode` and the server's `Message` come back as is.
+  `VirtualMachineNotAllowed`, `IpBlocked`, `HostUserLimitExceeded`, `TrialHostUnverified` and `PortalDisabled`; `ErrorCode`
+  and the server's `Message` come back as is. When a refusal has no message, `Message` is the code's English fallback text
+  (`ErrorCodes.Messages`, `ErrorCodes.Message(code)`; the same text in every LicenseRail SDK, `test-vectors/error-messages.json`).
+  On a 429 (`rate_limited`) `RetryAfterSeconds` holds the server's Retry-After.
 - On `license_not_found`, `license_suspended`, `license_revoked`, `license_expired`, `activation_revoked`, `wrong_machine` and
   `invalid_token` the local license is removed; other errors (network, `402`) keep it.
 - Get the public key with `licenserail public-key --pem` or `licenserail init dotnet`.

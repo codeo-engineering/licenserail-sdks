@@ -49,7 +49,7 @@ test('responses: tokens, revoking errors and errors to retry later', () => {
   const broke = readResponse(402, '{"code":"insufficient_balance","message":"x"}')
   assert.equal(broke.revokesLocalLicense, false)
   assert.equal(broke.retryLater, true)
-  assert.equal(readResponse(0, '').code, 'network_error')
+  assert.equal(readResponse(0, '').code, 'network')
   assert.equal(readResponse(502, '<html>').retryLater, true)
 })
 
@@ -78,7 +78,7 @@ test('client: activate, check offline, refresh when due, keep the token on netwo
   replies.push({ status: 0, body: '' })
   const offline = await client.refresh()
   assert.equal(offline.ok, false)
-  assert.equal(offline.code, 'network_error')
+  assert.equal(offline.code, 'network')
   assert.equal(offline.state.status, 'Valid')                      // still licensed offline
 
   replies.push({ status: 403, body: '{"code":"license_revoked","message":"Revoked."}' })

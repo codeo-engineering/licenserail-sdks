@@ -10,6 +10,7 @@
 #include <filesystem>
 #include <fstream>
 #include <iostream>
+#include <map>
 #include <nlohmann/json.hpp>
 #include <regex>
 #include <string>
@@ -454,11 +455,28 @@ static void c_api() {
     std::filesystem::remove_all(dir, ec);
 }
 
+// Every server code and client code has exactly the shared English text (test-vectors/error-messages.json), and nothing else.
+static void error_messages_table(const std::string& dir) {
+    std::ifstream f(dir + "/error-messages.json");
+    json v = json::parse(f);
+    check(v["serverCodes"].size() == 32, "32 server codes");
+    std::map<std::string, std::string> expected;
+    for (auto& [c, m] : v["serverCodes"].items()) expected[c] = m.get<std::string>();
+    for (auto& [c, m] : v["clientCodes"].items()) expected[c] = m.get<std::string>();
+    std::map<std::string, std::string> actual(error_messages().begin(), error_messages().end());
+    check(actual.size() == error_messages().size(), "no duplicate codes");
+    check(actual == expected, "table equals error-messages.json");
+    for (auto& [c, m] : expected) check(error_message(c) == m && error_message(c, "") == m, "message for " + c);
+    check(error_message("license_expired", "From the server.") == "From the server.", "server message wins");
+    check(error_message("something_new") == v["unknownMessage"].get<std::string>(), "unknown code");
+}
+
 int main(int argc, char** argv) {
     std::string dir = argc > 1 ? argv[1] : "../test-vectors";
     detection();
     versions();
     vectors(dir);
+    error_messages_table(dir);
     tokens();
     client();
     c_api();

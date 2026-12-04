@@ -51,7 +51,10 @@ const canExport = client.license?.hasFeature('export')
   working after expiry.
 - `ERROR_CODES` lists the server's codes, including `deactivation_limit_reached`, `device_banned`, `license_locked`,
   `clock_offset`, `app_version_not_allowed`, `location_not_allowed`, `borrow_not_allowed`, `seat_cooling_down`,
-  `use_limit_reached`, `virtual_machine_not_allowed` and `ip_blocked`; `errorCode` and the server's `message` come back as is.
+  `use_limit_reached`, `virtual_machine_not_allowed`, `ip_blocked`, `host_user_limit_exceeded`, `trial_host_unverified` and
+  `portal_disabled`; `errorCode` and the server's `message` come back as is. When the server sends no message, `message` is the
+  English fallback text from `ERROR_MESSAGES` (the same in every LicenseRail SDK; `errorMessage(code, serverMessage?)` looks it
+  up). On `rate_limited` (429) the result has `retryAfterSeconds` when the server sent Retry-After.
 - On `license_not_found`, `license_suspended`, `license_revoked`, `license_expired`, `activation_revoked`, `wrong_machine` and
   `invalid_token` the local license is removed; other errors (network, `402`) keep it.
 - Get the public key with `licenserail public-key --pem` or `licenserail init typescript`.

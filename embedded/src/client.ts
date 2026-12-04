@@ -2,7 +2,7 @@ import { evaluate, summarize, type LicenseStatus, type LicenseSummary } from './
 import { fingerprintMatches } from './fingerprint.js'
 import {
   activateRequest, borrowRequest, consumeRequest, deactivateRequest, readResponse, readUseResponse, refreshDueAt, refreshRequest, trialRequest,
-  type HttpRequestDescription, type TrialHost,
+  type ErrorResponse, type HttpRequestDescription, type TrialHost,
 } from './protocol.js'
 import { verifyTokenAsync, type Fingerprint, type LicensePayload } from './token.js'
 
@@ -16,8 +16,13 @@ export interface LicenseStorage {
   remove(key: string): Promise<void> | void
 }
 
-/** Sends a request description; returns the status (0 on network failure) and the body text. */
-export type Transport = (request: HttpRequestDescription) => Promise<{ status: number; body: string }>
+/**
+ * Sends a request description; returns the status (0 on network failure), the body text and, when the host can read it, the
+ * Retry-After header (sent with 429).
+ */
+export type Transport = (request: HttpRequestDescription) => Promise<TransportResponse>
+
+export type TransportResponse = { status: number; body: string; retryAfter?: string | null }
 
 export interface ClientOptions {
   apiUrl: string
@@ -45,12 +50,20 @@ export interface LicenseState {
   summary: LicenseSummary | null
 }
 
-export type ActionResult = { ok: true; state: LicenseState } | { ok: false; code: string; message: string; state: LicenseState }
+/**
+ * `code` is the server's code, or the SDK's own (`network` when the license server couldn't be reached, `no_license`, ...);
+ * `message` is the server's message or the fallback text (ERROR_MESSAGES). `retryAfterSeconds`: when to try again (429).
+ */
+export type ActionResult =
+  | { ok: true; state: LicenseState }
+  | { ok: false; code: string; message: string; state: LicenseState; retryAfterSeconds?: number }
 
 /** Result of consume(): the license's use counter after the use, or why it was refused. */
-export type ConsumeResult = { ok: true; uses: number | null; maxUses: number | null } | { ok: false; code: string; message: string }
+export type ConsumeResult =
+  | { ok: true; uses: number | null; maxUses: number | null }
+  | { ok: false; code: string; message: string; retryAfterSeconds?: number }
 
-type FetchLike = (url: string, init: object) => Promise<{ status: number; text(): Promise<string> }>
+type FetchLike = (url: string, init: object) => Promise<{ status: number; text(): Promise<string>; headers?: { get?(name: string): string | null } }>
 
 interface HostGlobals {
   fetch?: FetchLike
@@ -67,7 +80,8 @@ const fetchTransport = (timeoutMs: number): Transport => async (r) => {
   const timer = controller ? host.setTimeout!(() => controller.abort(), timeoutMs) : null
   try {
     const res = await host.fetch(r.url, { method: r.method, headers: r.headers, body: r.body, ...(controller ? { signal: controller.signal } : {}) })
-    return { status: res.status, body: await res.text() }
+    const retryAfter = typeof res.headers?.get === 'function' ? res.headers.get('retry-after') : null
+    return { status: res.status, body: await res.text(), ...(retryAfter ? { retryAfter } : {}) }
   } catch {
     return { status: 0, body: '' }
   } finally {
@@ -105,8 +119,12 @@ export function createLicenseClient(o: ClientOptions) {
     return { ok: false, code: 'device_not_identified', message: "This device can't be identified, so a license can't be activated on it.", state: await state() }
   }
 
-  async function accept(response: { status: number; body: string }): Promise<ActionResult> {
-    const r = readResponse(response.status, response.body)
+  /** The failure fields of a response, with retryAfterSeconds only when the server sent Retry-After. */
+  const failure = (r: ErrorResponse) =>
+    ({ ok: false as const, code: r.code, message: r.message, ...(r.retryAfterSeconds !== undefined ? { retryAfterSeconds: r.retryAfterSeconds } : {}) })
+
+  async function accept(response: TransportResponse): Promise<ActionResult> {
+    const r = readResponse(response.status, response.body, response.retryAfter)
     if (r.ok && r.token) {
       const payload = await verifyTokenAsync(r.token, o.publicKeyPem)
       if (!payload) return { ok: false, code: 'invalid_token', message: 'The license server returned a token that does not verify.', state: await state() }
@@ -116,7 +134,7 @@ export function createLicenseClient(o: ClientOptions) {
     }
     if (!r.ok) {
       if (removesLicense(r.code, r.revokesLocalLicense)) await o.storage.remove(key('token'))
-      return { ok: false, code: r.code, message: r.message, state: await state() }
+      return { ...failure(r), state: await state() }
     }
     return { ok: true, state: await state() }
   }
@@ -129,12 +147,12 @@ export function createLicenseClient(o: ClientOptions) {
       return { ok: true, state: await state() }
     }
     const res = await send(deactivateRequest({ ...target, token, floating: current.payload.floating === true }))
-    const r = readResponse(res.status, res.body)
+    const r = readResponse(res.status, res.body, res.retryAfter)
     if (r.ok || r.revokesLocalLicense) {
       await o.storage.remove(key('token'))
       return { ok: true, state: await state() }
     }
-    return { ok: false, code: r.code, message: r.message, state: current }
+    return { ...failure(r), state: current }
   }
 
   return {
@@ -217,10 +235,10 @@ export function createLicenseClient(o: ClientOptions) {
       if ((await verifyTokenAsync(token, o.publicKeyPem))?.trial === true)
         return { ok: false, code: 'bad_request', message: 'A trial has no uses to consume.' }
       const res = await send(consumeRequest({ ...target, token, count }))
-      const r = readUseResponse(res.status, res.body)
+      const r = readUseResponse(res.status, res.body, res.retryAfter)
       if (r.ok) return r
       if (removesLicense(r.code, r.revokesLocalLicense)) await o.storage.remove(key('token'))
-      return { ok: false, code: r.code, message: r.message }
+      return failure(r)
     },
 
     /** Releases the license on this device or installation and removes it locally. */

@@ -4,7 +4,7 @@ use chrono::{DateTime, Duration, SecondsFormat, Utc};
 use licenserail::virtualization::{
     cgroup_is_container, cpuinfo_has_hypervisor, is_vm_vendor, is_wsl, linux_is_virtual, parse_windows_system, sysctl_is_vm,
 };
-use licenserail::{compare_versions, evaluate, evaluate_app, is_version, Fingerprint, LicenseClient, Options, Payload, Status, ERROR_MESSAGES};
+use licenserail::{compare_versions, evaluate, evaluate_app, is_version, Fingerprint, LicenseClient, Options, Payload, Status, ERROR_MESSAGES, error_message};
 use p256::ecdsa::signature::Signer;
 use p256::ecdsa::{Signature, SigningKey};
 use serde_json::{json, Value};
@@ -277,6 +277,28 @@ fn assert_client_time(v: &Value) {
 
 fn message(code: &str) -> &'static str {
     ERROR_MESSAGES.iter().find(|(c, _)| *c == code).unwrap().1
+}
+
+/// Every server code and client code has exactly the shared English text (test-vectors/error-messages.json), and nothing else.
+#[test]
+fn error_messages_match_the_shared_table() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../test-vectors/error-messages.json");
+    let v: Value = serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
+    let server = v["serverCodes"].as_object().unwrap();
+    assert_eq!(server.len(), 32);
+    let mut expected: HashMap<String, String> = HashMap::new();
+    for (c, m) in server.iter().chain(v["clientCodes"].as_object().unwrap().iter()) {
+        expected.insert(c.clone(), m.as_str().unwrap().to_string());
+    }
+    let actual: HashMap<String, String> = ERROR_MESSAGES.iter().map(|(c, m)| (c.to_string(), m.to_string())).collect();
+    assert_eq!(actual.len(), ERROR_MESSAGES.len(), "duplicate code");
+    assert_eq!(actual, expected);
+    for (c, m) in &expected {
+        assert_eq!(&error_message(c, None), m, "{c}");
+        assert_eq!(&error_message(c, Some("")), m, "{c}");
+    }
+    assert_eq!(error_message("license_expired", Some("From the server.")), "From the server.");
+    assert_eq!(error_message("something_new", None), v["unknownMessage"].as_str().unwrap());
 }
 
 #[test]

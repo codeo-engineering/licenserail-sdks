@@ -373,6 +373,56 @@ static std::string text(const json& j, const char* name, const char* fallback = 
     return v != j.end() && v->is_string() ? v->get<std::string>() : fallback;
 }
 
+const std::vector<std::pair<std::string, std::string>>& error_messages() {
+    static const std::vector<std::pair<std::string, std::string>> table = {
+        {"license_not_found", "The license key was not found."},
+        {"wrong_product", "This license key is not for this product."},
+        {"license_suspended", "The license has been suspended."},
+        {"license_expired", "The license has expired."},
+        {"license_in_use", "The license is already in use on another device."},
+        {"activation_revoked", "The license was removed from this device."},
+        {"wrong_machine", "The license belongs to another device."},
+        {"invalid_token", "The license file is invalid. Activate it again."},
+        {"bad_request", "The request was incomplete or invalid."},
+        {"license_revoked", "The license has been revoked."},
+        {"seat_limit_reached", "The license is already in use on its maximum number of devices."},
+        {"lease_expired", "The floating license lease has expired."},
+        {"tenant_suspended", "This software can't be licensed right now. Contact your software vendor."},
+        {"insufficient_balance", "This software can't be activated right now. Contact your software vendor."},
+        {"rate_limited", "Too many requests. Try again later."},
+        {"device_not_identified", "This device can't be identified, so a license can't be activated on it."},
+        {"host_user_limit_exceeded", "This installation has more users than the license allows. Contact your software vendor."},
+        {"trial_unavailable", "This software has no trial. Contact your software vendor."},
+        {"trial_host_unverified", "This installation couldn't be confirmed, so a trial can't start. Contact your software vendor."},
+        {"ip_blocked", "Requests from this network are blocked."},
+        {"deactivation_limit_reached", "This license can't be removed from more devices. Contact your software vendor."},
+        {"device_banned", "This device is not allowed to use the license."},
+        {"license_locked", "The license is locked after too many activation attempts. Contact your software vendor."},
+        {"clock_offset", "This device's date or time is wrong. Correct it and try again."},
+        {"app_version_not_allowed", "This license doesn't cover this version of the app."},
+        {"location_not_allowed", "The license can't be used from this location or network."},
+        {"portal_disabled", "The customer portal is turned off. Contact your software vendor."},
+        {"borrow_not_allowed", "This license can't be borrowed for offline use."},
+        {"seat_cooling_down", "A seat was released recently. Try again in a few minutes."},
+        {"use_limit_reached", "All uses of this license are used up."},
+        {"virtual_machine_not_allowed", "The license can't be used on a virtual machine."},
+        {"trial_ended", "The trial has ended."},
+        {"network", "Could not connect to the license server."},
+        {"no_license", "There is no license on this device."},
+    };
+    return table;
+}
+
+std::string error_message(const std::string& code, const std::string& server_message) {
+    if (!server_message.empty()) return server_message;
+    for (const auto& [c, m] : error_messages())
+        if (c == code) return m;
+    return "Server error.";
+}
+
+/// The server's message, or the fallback text for its code.
+static std::string refusal_message(const json& j, const std::string& code) { return error_message(code, text(j, "message")); }
+
 static bool is_ok(int status) { return status >= 200 && status < 300; }
 
 CheckResult Client::evaluate_local() {
@@ -421,7 +471,7 @@ HttpResponse Client::post(const std::string& path, const std::string& body) {
 ActivationResult Client::activate(const std::string& key, const std::string& machine_name) {
     if (key.empty()) return {false, "bad_request", "Enter the license key."};
     // It would only use up a seat.
-    if (!fp().matches(fp())) return {false, "device_not_identified", "This device can't be identified, so a license can't be activated on it."};
+    if (!fp().matches(fp())) return {false, "device_not_identified", error_message("device_not_identified")};
     std::string name = !machine_name.empty() ? machine_name : !options_.machine_name.empty() ? options_.machine_name : "Device";
     json body = {{"licenseKey", key}, {"product", options_.product}, {"fingerprint", fp_json(fp())}, {"machineName", name},
                  {"appVersion", options_.app_version}};
@@ -433,8 +483,8 @@ ActivationResult Client::activate(const std::string& key, const std::string& mac
         r = post("/api/client/v2/floating/checkout", body.dump());
         j = json::parse(r.body, nullptr, false);
     }
-    if (r.status == 0) return {false, "network", "Could not connect to the license server."};
-    if (!is_ok(r.status)) return {false, text(j, "code"), text(j, "message", "Server error.")};
+    if (r.status == 0) return {false, "network", error_message("network")};
+    if (!is_ok(r.status)) return {false, text(j, "code"), refusal_message(j, text(j, "code"))};
     if (!save_if_valid(text(j, "token"))) return {false, "invalid_token", "The server returned an invalid license."};
     CheckResult c = evaluate_local();
     return c.valid() ? ActivationResult{true, "", "The license has been activated."} : ActivationResult{false, to_string(c.status), to_string(c.status)};
@@ -453,7 +503,7 @@ ActivationResult Client::deactivate() {
     if (r.status == 0) return {false, "network", "Removing the license needs an internet connection."};
     json j = json::parse(r.body, nullptr, false);
     std::string code = text(j, "code");
-    if (!is_ok(r.status) && !is_revoking_code(code)) return {false, code, text(j, "message", "Server error.")};
+    if (!is_ok(r.status) && !is_revoking_code(code)) return {false, code, refusal_message(j, code)};
     remove("license.lic");
     return {true, "", "The license has been removed from this device."};
 }
@@ -491,9 +541,9 @@ ActivationResult Client::start_trial(const std::string& key_id) {
     if (auto v = virtual_machine()) body["virtualMachine"] = *v;
     body["clientTime"] = format_time(now_ms());
     HttpResponse r = post("/api/client/v2/trial", body.dump());
-    if (r.status == 0) return {false, "network", "Could not connect to the license server."};
+    if (r.status == 0) return {false, "network", error_message("network")};
     json j = json::parse(r.body, nullptr, false);
-    if (!is_ok(r.status)) return {false, text(j, "code", "error"), text(j, "message", "Server error.")};
+    if (!is_ok(r.status)) return {false, text(j, "code", "error"), refusal_message(j, text(j, "code"))};
     if (!save_if_valid(text(j, "token"))) return {false, "invalid_token", "The server returned an invalid license."};
     CheckResult c = evaluate_local();
     return c.valid() ? ActivationResult{true, "", "The trial has started."} : ActivationResult{false, to_string(c.status), to_string(c.status)};
@@ -501,7 +551,7 @@ ActivationResult Client::start_trial(const std::string& key_id) {
 
 ActivationResult Client::borrow(int hours) {
     std::string token = read("license.lic");
-    if (token.empty()) return {false, "no_license", "There is no license on this device."};
+    if (token.empty()) return {false, "no_license", error_message("no_license")};
     auto p = verify_token(token, options_.public_key_pem);
     if (p && p->is_trial()) return {false, "bad_request", "A trial can't be borrowed."};
     if (!p || !p->floating) return {false, "borrow_not_allowed", "Only a floating license can be borrowed."};
@@ -514,7 +564,7 @@ ActivationResult Client::borrow(int hours) {
     if (!is_ok(r.status)) {
         std::string code = text(j, "code", "error");
         forget_if_revoked(code, text(j, "message"));
-        return {false, code, text(j, "message", "Server error.")};
+        return {false, code, refusal_message(j, code)};
     }
     if (!save_if_valid(text(j, "token"))) return {false, "invalid_token", "The server returned an invalid license."};
     return {true, "", "The license is borrowed for offline use."};
@@ -530,18 +580,18 @@ ActivationResult Client::return_borrow() {
 
 UseResult Client::consume(int count) {
     std::string token = read("license.lic");
-    if (token.empty()) return {false, 0, 0, "no_license", "There is no license on this device."};
+    if (token.empty()) return {false, 0, 0, "no_license", error_message("no_license")};
     if (count < 1) return {false, 0, 0, "bad_request", "count must be at least 1."};
     auto p = verify_token(token, options_.public_key_pem);
     if (p && p->is_trial()) return {false, 0, 0, "bad_request", "Uses can't be counted during a trial."};
     json body = {{"token", token}, {"fingerprint", fp_json(fp())}, {"count", count}};
     HttpResponse r = post("/api/client/v2/use", body.dump());
-    if (r.status == 0) return {false, 0, 0, "network", "Could not connect to the license server."};
+    if (r.status == 0) return {false, 0, 0, "network", error_message("network")};
     json j = json::parse(r.body, nullptr, false);
     if (!is_ok(r.status)) {
         std::string code = text(j, "code", "error");
         forget_if_revoked(code, text(j, "message"));
-        return {false, 0, 0, code, text(j, "message", "Server error.")};
+        return {false, 0, 0, code, refusal_message(j, code)};
     }
     int uses = j.is_object() && j.contains("uses") && j["uses"].is_number_integer() ? j["uses"].get<int>() : 0;
     int max = j.is_object() && j.contains("maxUses") && j["maxUses"].is_number_integer() ? j["maxUses"].get<int>() : 0;

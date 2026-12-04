@@ -90,33 +90,43 @@ impl CheckResult {
     }
 }
 
-/// Fallback texts for server error codes (the server's own message is used when it sends one).
+/// Fallback texts for error codes (the server's own message is used when it sends one): every server code, then the codes the
+/// client returns itself. The same English text in every LicenseRail SDK (test-vectors/error-messages.json).
 pub const ERROR_MESSAGES: &[(&str, &str)] = &[
     ("license_not_found", "The license key was not found."),
+    ("wrong_product", "This license key is not for this product."),
     ("license_suspended", "The license has been suspended."),
     ("license_expired", "The license has expired."),
-    ("license_revoked", "The license has been revoked."),
+    ("license_in_use", "The license is already in use on another device."),
     ("activation_revoked", "The license was removed from this device."),
     ("wrong_machine", "The license belongs to another device."),
     ("invalid_token", "The license file is invalid. Activate it again."),
+    ("bad_request", "The request was incomplete or invalid."),
+    ("license_revoked", "The license has been revoked."),
     ("seat_limit_reached", "The license is already in use on its maximum number of devices."),
     ("lease_expired", "The floating license lease has expired."),
-    ("device_not_identified", "This device can't be identified, so a license can't be activated on it."),
-    ("trial_unavailable", "This software has no trial. Contact your software vendor."),
-    ("trial_ended", "The trial has ended."),
+    ("tenant_suspended", "This software can't be licensed right now. Contact your software vendor."),
+    ("insufficient_balance", "This software can't be activated right now. Contact your software vendor."),
     ("rate_limited", "Too many requests. Try again later."),
+    ("device_not_identified", "This device can't be identified, so a license can't be activated on it."),
+    ("host_user_limit_exceeded", "This installation has more users than the license allows. Contact your software vendor."),
+    ("trial_unavailable", "This software has no trial. Contact your software vendor."),
+    ("trial_host_unverified", "This installation couldn't be confirmed, so a trial can't start. Contact your software vendor."),
+    ("ip_blocked", "Requests from this network are blocked."),
     ("deactivation_limit_reached", "This license can't be removed from more devices. Contact your software vendor."),
     ("device_banned", "This device is not allowed to use the license."),
     ("license_locked", "The license is locked after too many activation attempts. Contact your software vendor."),
-    ("clock_offset", "This computer's date or time is wrong. Correct it and try again."),
+    ("clock_offset", "This device's date or time is wrong. Correct it and try again."),
     ("app_version_not_allowed", "This license doesn't cover this version of the app."),
     ("location_not_allowed", "The license can't be used from this location or network."),
+    ("portal_disabled", "The customer portal is turned off. Contact your software vendor."),
     ("borrow_not_allowed", "This license can't be borrowed for offline use."),
-    ("seat_cooling_down", "A seat was released recently; try again in a few minutes."),
+    ("seat_cooling_down", "A seat was released recently. Try again in a few minutes."),
     ("use_limit_reached", "All uses of this license are used up."),
     ("virtual_machine_not_allowed", "The license can't be used on a virtual machine."),
-    ("ip_blocked", "Requests from this network are blocked."),
+    ("trial_ended", "The trial has ended."),
     ("network", "Could not connect to the license server."),
+    ("no_license", "There is no license on this device."),
 ];
 
 /// The server's message, or the fallback text for `code`.
@@ -257,7 +267,7 @@ impl LicenseClient {
         let fp = self.fingerprint();
         if !fp.matches(&fp) {
             // It would only use up a seat.
-            return fail("device_not_identified", "This device can't be identified, so a license can't be activated on it.");
+            return fail("device_not_identified", &error_message("device_not_identified", None));
         }
         let name = machine_name.map(str::to_string).or_else(|| self.opts.machine_name.clone()).unwrap_or_else(host_name);
         let mut body = json!({ "licenseKey": key, "product": self.opts.product, "fingerprint": fp, "machineName": name, "appVersion": self.opts.app_version });
@@ -269,7 +279,7 @@ impl LicenseClient {
             res = self.post("/api/client/v2/floating/checkout", &body);
         }
         match res {
-            Err(_) => fail("network", "Could not connect to the license server."),
+            Err(_) => fail("network", &error_message("network", None)),
             Ok((success, v)) => self.accept(success, &v, "The license has been activated."),
         }
     }
@@ -282,13 +292,13 @@ impl LicenseClient {
         };
         let fp = self.fingerprint();
         if !fp.matches(&fp) {
-            return fail("device_not_identified", "This device can't be identified, so a license can't be activated on it.");
+            return fail("device_not_identified", &error_message("device_not_identified", None));
         }
         let name = machine_name.map(str::to_string).or_else(|| self.opts.machine_name.clone()).unwrap_or_else(host_name);
         let mut body = json!({ "keyId": key_id, "product": self.opts.product, "fingerprint": fp, "machineName": name, "appVersion": self.opts.app_version });
         self.add_device_facts(&mut body);
         match self.post("/api/client/v2/trial", &body) {
-            Err(_) => fail("network", "Could not connect to the license server."),
+            Err(_) => fail("network", &error_message("network", None)),
             Ok((success, v)) => self.accept(success, &v, "The trial has started."),
         }
     }
@@ -297,7 +307,7 @@ impl LicenseClient {
     /// Checked locally first: no license gives `no_license`, a keyless trial or 0 hours `bad_request`, a license that isn't
     /// floating `borrow_not_allowed` (the server enforces the license's maximum). Only revoking codes remove the local license.
     pub fn borrow(&mut self, hours: u32) -> ActivationResult {
-        let Some(token) = self.read("license.lic") else { return fail("no_license", "No license is activated on this device.") };
+        let Some(token) = self.read("license.lic") else { return fail("no_license", &error_message("no_license", None)) };
         let payload = verify_token(&token, &self.key);
         if payload.as_ref().map_or(false, |p| p.is_trial()) {
             // A keyless trial isn't an activation: its token is never sent to the server.
@@ -312,7 +322,7 @@ impl LicenseClient {
         let body = json!({ "token": token, "fingerprint": self.fingerprint(), "hours": hours, "appVersion": self.opts.app_version,
             "clientTime": client_time() });
         match self.post("/api/client/v2/floating/borrow", &body) {
-            Err(_) => fail("network", "Could not connect to the license server."),
+            Err(_) => fail("network", &error_message("network", None)),
             Ok((false, v)) => {
                 self.forget_if_revoked(&v);
                 server_fail(&v)
@@ -341,7 +351,7 @@ impl LicenseClient {
     /// Use counting: records `count` uses of the license; error code `use_limit_reached` when they're used up, `bad_request`
     /// (without a request) for a count of 0 or a keyless trial. Only revoking codes remove the local license.
     pub fn consume(&mut self, count: u32) -> UseResult {
-        let Some(token) = self.read("license.lic") else { return use_fail("no_license", "No license is activated on this device.") };
+        let Some(token) = self.read("license.lic") else { return use_fail("no_license", &error_message("no_license", None)) };
         if verify_token(&token, &self.key).map_or(false, |p| p.is_trial()) {
             // A keyless trial isn't an activation: its token is never sent to the server (/use would answer invalid_token).
             return use_fail("bad_request", "A trial has no uses to record.");
@@ -351,7 +361,7 @@ impl LicenseClient {
         }
         let body = json!({ "token": token, "fingerprint": self.fingerprint(), "count": count });
         match self.post("/api/client/v2/use", &body) {
-            Err(_) => use_fail("network", "Could not connect to the license server."),
+            Err(_) => use_fail("network", &error_message("network", None)),
             Ok((false, v)) => {
                 self.forget_if_revoked(&v);
                 let code = v["code"].as_str().unwrap_or("error");

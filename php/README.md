@@ -43,8 +43,11 @@ $canExport = $client->license()?->hasFeature('export');
   server's clock as `clientTime`. `check()` refreshes online at once when the offline check gives `AppVersionNotAllowed`.
 - Server refusals come back as `errorCode` (constants in `ErrorCodes`, e.g. `device_banned`, `license_locked`, `clock_offset`,
   `app_version_not_allowed`, `location_not_allowed`, `seat_cooling_down`, `deactivation_limit_reached`, `virtual_machine_not_allowed`,
-  `ip_blocked`); they keep the local license. `$client->lastErrorCode` holds the last refused refresh.
-- `'transport' => fn(string $url, string $json, int $timeout): ?array` replaces the HTTP call (`[status, body]`, null = offline).
+  `ip_blocked`); they keep the local license. `$client->lastErrorCode` holds the last refused refresh. `message` is the server's
+  text, or `ErrorCodes::messageOr($code, null)` (the same English fallback in every LicenseRail SDK) when it sent none. On a 429
+  `retryAfterSeconds` holds the server's Retry-After.
+- `'transport' => fn(string $url, string $json, int $timeout): ?array` replaces the HTTP call (`[status, body]` or
+  `[status, body, headers]`, null = offline).
 - On `license_not_found`, `license_suspended`, `license_revoked`, `license_expired`, `activation_revoked`, `wrong_machine` and
   `invalid_token` the local license is removed; other errors (network, `402`) keep it.
 - Get the public key with `licenserail public-key --pem` or `licenserail init php`.

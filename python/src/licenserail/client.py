@@ -40,30 +40,39 @@ MESSAGES = {
 #: Fallback text for server error codes (the server's own message is used when it sends one).
 ERROR_MESSAGES = {
     "license_not_found": "The license key was not found.",
+    "wrong_product": "This license key is not for this product.",
     "license_suspended": "The license has been suspended.",
     "license_expired": "The license has expired.",
-    "license_revoked": "The license has been revoked.",
+    "license_in_use": "The license is already in use on another device.",
     "activation_revoked": "The license was removed from this device.",
     "wrong_machine": "The license belongs to another device.",
     "invalid_token": "The license file is invalid. Activate it again.",
+    "bad_request": "The request was incomplete or invalid.",
+    "license_revoked": "The license has been revoked.",
     "seat_limit_reached": "The license is already in use on its maximum number of devices.",
     "lease_expired": "The floating license lease has expired.",
-    "device_not_identified": "This device can't be identified, so a license can't be activated on it.",
-    "trial_unavailable": "This software has no trial. Contact your software vendor.",
-    "trial_ended": "The trial has ended.",
+    "tenant_suspended": "This software can't be licensed right now. Contact your software vendor.",
+    "insufficient_balance": "This software can't be activated right now. Contact your software vendor.",
     "rate_limited": "Too many requests. Try again later.",
+    "device_not_identified": "This device can't be identified, so a license can't be activated on it.",
+    "host_user_limit_exceeded": "This installation has more users than the license allows. Contact your software vendor.",
+    "trial_unavailable": "This software has no trial. Contact your software vendor.",
+    "trial_host_unverified": "This installation couldn't be confirmed, so a trial can't start. Contact your software vendor.",
+    "ip_blocked": "Requests from this network are blocked.",
     "deactivation_limit_reached": "This license can't be removed from more devices. Contact your software vendor.",
     "device_banned": "This device is not allowed to use the license.",
     "license_locked": "The license is locked after too many activation attempts. Contact your software vendor.",
-    "clock_offset": "This computer's date or time is wrong. Correct it and try again.",
+    "clock_offset": "This device's date or time is wrong. Correct it and try again.",
     "app_version_not_allowed": "This license doesn't cover this version of the app.",
     "location_not_allowed": "The license can't be used from this location or network.",
+    "portal_disabled": "The customer portal is turned off. Contact your software vendor.",
     "borrow_not_allowed": "This license can't be borrowed for offline use.",
-    "seat_cooling_down": "A seat was released recently; try again in a few minutes.",
+    "seat_cooling_down": "A seat was released recently. Try again in a few minutes.",
     "use_limit_reached": "All uses of this license are used up.",
     "virtual_machine_not_allowed": "The license can't be used on a virtual machine.",
-    "ip_blocked": "Requests from this network are blocked.",
+    "trial_ended": "The trial has ended.",
     "network": "Could not connect to the license server.",
+    "no_license": "There is no license on this device.",
 }
 
 
@@ -129,6 +138,8 @@ class ActivationResult:
     success: bool
     message: str
     error_code: Optional[str] = None
+    #: The server's Retry-After in seconds on a refusal (rate_limited); None when it sent none.
+    retry_after_seconds: Optional[int] = None
 
 
 @dataclass
@@ -139,6 +150,24 @@ class UseResult:
     error_code: Optional[str] = None
     uses: Optional[int] = None
     max_uses: Optional[int] = None
+    #: The server's Retry-After in seconds on a refusal (rate_limited); None when it sent none.
+    retry_after_seconds: Optional[int] = None
+
+
+_RETRY_AFTER = "_retryAfterSeconds"  # kept next to a refusal's code and message; never sent or stored
+
+
+def _parse_retry_after(value: Optional[str]) -> Optional[int]:
+    """A Retry-After header given in seconds (the form the server sends); None when absent or not a number."""
+    try:
+        n = int((value or "").strip())
+    except ValueError:
+        return None
+    return n if n >= 0 else None
+
+
+def _retry_after(data: dict) -> Optional[int]:
+    return data.get(_RETRY_AFTER)
 
 
 def _iso_utc(at: datetime) -> str:
@@ -305,7 +334,7 @@ class LicenseClient:
         if not license_key or not license_key.strip():
             return ActivationResult(False, "Enter the license key.", "bad_request")
         if not fingerprint_matches(self.fingerprint, self.fingerprint):  # would only use up a seat
-            return ActivationResult(False, "This device can't be identified, so a license can't be activated on it.", "device_not_identified")
+            return ActivationResult(False, ERROR_MESSAGES["device_not_identified"], "device_not_identified")
         body = {"licenseKey": license_key.strip(), "product": self.product, "fingerprint": self.fingerprint.to_json(),
                 "machineName": machine_name or self.machine_name, "appVersion": self.app_version}
         self._add_device_facts(body)
@@ -314,7 +343,7 @@ class LicenseClient:
             if not ok and data.get("code") == "bad_request" and "floating" in data.get("message", "").lower():
                 ok, data = self._post("/api/client/v2/floating/checkout", body)
         except OSError:
-            return ActivationResult(False, "Could not connect to the license server.", "network")
+            return ActivationResult(False, ERROR_MESSAGES["network"], "network")
         return self._accept(ok, data, "The license has been activated.")
 
     checkout = activate
@@ -340,7 +369,7 @@ class LicenseClient:
         """Floating: keeps this device's seat for offline use for `hours` (up to the license's limit); stores the new token."""
         token = self._read("license.lic")
         if not token:
-            return ActivationResult(False, MESSAGES["Missing"], "no_license")
+            return ActivationResult(False, ERROR_MESSAGES["no_license"], "no_license")
         payload = verify_token(token, self._key) or {}
         if payload.get("trial") is True:  # a keyless trial isn't an activation: its token is never sent
             return ActivationResult(False, "A trial can't be borrowed.", "bad_request")
@@ -356,7 +385,7 @@ class LicenseClient:
             return ActivationResult(False, ERROR_MESSAGES["network"], "network")
         if not ok:
             self._forget_if_revoked(data)
-            return ActivationResult(False, error_message(data.get("code"), data.get("message")), data.get("code"))
+            return ActivationResult(False, error_message(data.get("code"), data.get("message")), data.get("code"), _retry_after(data))
         if not self._save_if_valid(data.get("token", "")):
             return ActivationResult(False, "The server returned an invalid license.", "invalid_token")
         return ActivationResult(True, "The license is borrowed for offline use.")
@@ -376,7 +405,7 @@ class LicenseClient:
         """Use counting: records `count` uses of the license. error_code "use_limit_reached" when they're used up."""
         token = self._read("license.lic")
         if not token:
-            return UseResult(False, MESSAGES["Missing"], "no_license")
+            return UseResult(False, ERROR_MESSAGES["no_license"], "no_license")
         if not isinstance(count, int) or isinstance(count, bool) or count < 1:
             return UseResult(False, "count must be at least 1.", "bad_request")
         if (verify_token(token, self._key) or {}).get("trial") is True:  # a keyless trial isn't an activation: never sent
@@ -387,7 +416,7 @@ class LicenseClient:
             return UseResult(False, ERROR_MESSAGES["network"], "network")
         if not ok:
             self._forget_if_revoked(data)
-            return UseResult(False, error_message(data.get("code"), data.get("message")), data.get("code"))
+            return UseResult(False, error_message(data.get("code"), data.get("message")), data.get("code"), retry_after_seconds=_retry_after(data))
         return UseResult(True, "The use has been recorded.", None, data.get("uses"), data.get("maxUses"))
 
     def release(self) -> ActivationResult:
@@ -409,7 +438,7 @@ class LicenseClient:
         except OSError:
             return ActivationResult(False, "Removing the license needs an internet connection.", "network")
         if not ok and data.get("code") not in REVOKING_CODES:
-            return ActivationResult(False, error_message(data.get("code"), data.get("message")), data.get("code"))
+            return ActivationResult(False, error_message(data.get("code"), data.get("message")), data.get("code"), _retry_after(data))
         self._delete("license.lic")
         if not ok and data.get("code") == "wrong_machine":
             return ActivationResult(False, data["message"], "wrong_machine")
@@ -452,7 +481,7 @@ class LicenseClient:
 
     def _accept(self, ok: bool, data: dict, success: str) -> ActivationResult:
         if not ok:
-            return ActivationResult(False, error_message(data.get("code"), data.get("message")), data.get("code"))
+            return ActivationResult(False, error_message(data.get("code"), data.get("message")), data.get("code"), _retry_after(data))
         if not self._save_if_valid(data.get("token", "")):
             return ActivationResult(False, "The server returned an invalid license.", "invalid_token")
         result = self.evaluate_local()
@@ -495,7 +524,11 @@ class LicenseClient:
                 data = json.loads(e.read().decode() or "{}")
             except (OSError, ValueError, http.client.HTTPException):
                 data = None
-            return False, data if isinstance(data, dict) else {"message": f"Server error ({e.code})."}
+            data = data if isinstance(data, dict) else {"message": f"Server error ({e.code})."}
+            retry_after = _parse_retry_after(e.headers.get("Retry-After") if e.headers else None)
+            if retry_after is not None:
+                data[_RETRY_AFTER] = retry_after
+            return False, data
         except (ValueError, http.client.HTTPException) as e:
             # Not our server (a captive portal, a proxy) or a broken connection: the same as being offline.
             raise ConnectionError(f"unexpected response from the license server: {e}") from e
