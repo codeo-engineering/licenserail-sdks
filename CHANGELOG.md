@@ -16,6 +16,13 @@ Published: none yet.
   `licenserail-youtrack` (unpublished on 2026-11-26 and free for anyone to take); each only throws an error naming the scoped package
 - CLI: global flags work before the command too (`licenserail --json products list`, as the docs show, failed with "unknown
   command"); `--help` anywhere shows the help (`login --help` started a real sign-in)
+- CLI security: `keys create --restricted` without `--scope` is refused (it created a full-access key, because no scopes means no
+  restriction); `isAgent` is only sent with `--agent`, so keys made from an agent session stay marked as agent keys
+- CLI: unknown flags are refused instead of ignored; `--product` takes a code as well as an id; new flags `products --trial-days
+  --trials-on-vms`, `licenses update --floating --lease-minutes --clear-expiry`, `activations deactivate --ban`, `events list
+  --starting-after`; `test activate` exits 1 when the activation fails; two-step sign-in for scripts (`login --email x --no-wait`,
+  then `login --login-id <id> --code <code>`); errors show the message of every body shape (sign-in ProblemDetails, empty 429
+  with Retry-After) instead of a bare "HTTP 4xx"; `mcp config --client cursor` prints Cursor's `mcpServers` format
 
 ## 0.1.7 — 2026-12-03
 

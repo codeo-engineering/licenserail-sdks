@@ -86,7 +86,7 @@ type args struct {
 	bools  map[string]bool
 }
 
-var boolFlags = map[string]bool{"json": true, "help": true, "version": true, "yes": true, "live": true, "restricted": true, "floating": true, "pem": true, "agent": true, "clear-expiry": true}
+var boolFlags = map[string]bool{"json": true, "help": true, "version": true, "yes": true, "live": true, "restricted": true, "floating": true, "pem": true, "agent": true, "clear-expiry": true, "no-wait": true, "ban": true}
 
 func parse(raw []string) args {
 	a := args{flags: map[string][]string{}, bools: map[string]bool{}}
@@ -126,15 +126,37 @@ func (a args) arg(i int) string {
 // ---------------------------------------------------------------- HTTP
 
 type apiError struct {
-	Status int
-	Body   map[string]interface{}
+	Status     int
+	Body       map[string]interface{}
+	RetryAfter string
 }
 
+// Error reads the management API's {"error":{code,message}}, the client API's {code,message} and ProblemDetails
+// ({title,detail}, used by the sign-in endpoints); a bare status is the last resort.
 func (e *apiError) Error() string {
+	msg := ""
 	if er, ok := e.Body["error"].(map[string]interface{}); ok {
-		return fmt.Sprintf("%v (%v)", er["message"], er["code"])
+		msg = fmt.Sprintf("%v (%v)", er["message"], er["code"])
+	} else if m, ok := e.Body["message"].(string); ok {
+		msg = m
+		if code, ok := e.Body["code"].(string); ok {
+			msg += " (" + code + ")"
+		}
+	} else if d, ok := e.Body["detail"].(string); ok && d != "" {
+		msg = d
+	} else if t, ok := e.Body["title"].(string); ok && t != "" {
+		msg = t
+	} else {
+		msg = fmt.Sprintf("HTTP %d", e.Status)
 	}
-	return fmt.Sprintf("HTTP %d", e.Status)
+	if e.Status == http.StatusTooManyRequests {
+		if e.RetryAfter != "" {
+			msg += " (too many requests; try again in " + e.RetryAfter + " seconds)"
+		} else if !strings.Contains(strings.ToLower(msg), "too many") {
+			msg += " (too many requests; try again later)"
+		}
+	}
+	return msg
 }
 
 type client struct {
@@ -197,7 +219,7 @@ func (c *client) do(method, path string, body interface{}) (map[string]interface
 		}
 	}
 	if res.StatusCode >= 400 {
-		return out, &apiError{res.StatusCode, out}
+		return out, &apiError{res.StatusCode, out, res.Header.Get("Retry-After")}
 	}
 	return out, nil
 }
@@ -284,27 +306,34 @@ func usage() {
 	fmt.Print(`licenserail ` + version + ` — LicenseRail from the command line (alias: lr)
 
   login [--email you@company.com] [--token <api-key>]   sign in with an emailed code (first sign-in creates your organization)
+        --email <e> --no-wait, then --login-id <id> --code <code>   the same in two steps, for scripts and agents
   logout | whoami
   tenants list | use <slug>          env use live|test | show
-  products list|get <id>|create --code --name [--offline-grace-days N]|update <id> [--name]|delete <id>
-  features list --product <id>|create --product <id> --code --name|delete --product <id> <featureId>
-  customers list|get <id>|create --name [--email --contact]|update <id> [--name --email]|delete <id>
+  products list|get <id>|delete <id>
+           create --code --name [--offline-grace-days N] [--trial-days N] [--trials-on-vms true|false] [--meta k=v ...]
+           update <id> [--name] [--offline-grace-days N] [--trial-days N] [--trials-on-vms true|false] [--meta k=v ...]
+  features list --product <product>|create --product <product> --code [--name]|delete --product <product> <featureId>
+  customers list|get <id>|create --name [--email --contact --phone --notes]|update <id> [same flags]|delete <id>
   licenses list [--product --customer --status --q]|get <id>
-           create --product <id> [--customer <id>] [--kind trial] [--expires 2027-01-01] [--seats N] [--floating --lease-minutes N]
-                  [--feature code ...] [--meta k=v ...] [--count N]
-           update <id> [--expires date|none] [--seats N] [--feature code ...] [--meta k=v ...]
+           create --product <product> [--customer <id>] [--kind trial] [--expires 2027-01-01] [--seats N] [--floating --lease-minutes N]
+                  [--feature a --feature b] [--meta k=v ...] [--licensee --notes] [--count N]
+           update <id> [--expires date|none] [--seats N] [--floating=true|false] [--lease-minutes N] [--feature a --feature b]
+                  [--meta k=v ...] [--licensee --notes --kind]
            suspend|resume|revoke|delete <id>    transfer <id> --customer <id>
-  activations list --license <id> | deactivate <id>
-  events list [--type license.*] | tail
-  keys list | create --name [--restricted --scope licenses:read ...] [--agent] | delete <id>
+  activations list --license <id> | deactivate <id> [--ban]
+  events list [--type license.*] [--starting-after <id>] | tail
+  keys list | create --name [--scope licenses:read --scope ...] [--agent] | delete <id>
   webhooks list | create --url <https://...> [--event license.* ...] | test <id> | deliveries <id> | delete <id>
   public-key [--pem]
-  test activate [--product <code>] [--key <license-key>]
+  test activate [--product <code>] [--key <license-key>]   exits 1 when the activation fails
   init <dotnet|typescript|python|go|rust|java|swift|cpp|php> [--product <code>]
   mcp config [--client claude|cursor|vscode]
   billing balance | usage | top-up <dollars>
   docs search <query>
 
+<product> is a product id (prod_...) or its code. Repeat a flag to pass several values. Unknown flags are refused.
+In Test, licenses end with the month they were created in, whatever --expires says.
+List commands take --limit N and --starting-after <id>.
 Global: --json (machine output), --yes (skip Live confirmation), --approval <apr_...> (repeat an approved action).
 Env: LICENSERAIL_API_KEY, LICENSERAIL_ENV, LICENSERAIL_API_URL.
 `)
@@ -322,11 +351,39 @@ func main() {
 		usage()
 		return
 	}
+	if f := unknownFlag(a); f != "" {
+		fail(fmt.Errorf("unknown flag --%s (run `licenserail help`)", f))
+	}
 	cfg := loadConfig()
 	c := &client{cfg: cfg, json: a.bools["json"], approval: a.get("approval")}
 	if err := run(c, cmd, a); err != nil {
 		fail(err)
 	}
+}
+
+// knownFlags lists every flag some command reads. Anything else is refused instead of silently ignored, so a typo or an
+// unsupported option (say `products create --trial-day 7`) fails loudly.
+var knownFlags = map[string]bool{
+	"agent": true, "approval": true, "ban": true, "clear-expiry": true, "client": true, "code": true, "contact": true, "count": true,
+	"customer": true, "email": true, "event": true, "expires": true, "feature": true, "floating": true, "h": true, "help": true,
+	"json": true, "key": true, "kind": true, "lease-minutes": true, "license": true, "licensee": true, "limit": true, "live": true,
+	"login-id": true, "meta": true, "name": true, "no-wait": true, "notes": true, "offline-grace-days": true, "pem": true, "phone": true,
+	"product": true, "q": true, "restricted": true, "scope": true, "seats": true, "starting-after": true, "status": true,
+	"token": true, "trial-days": true, "trials-on-vms": true, "type": true, "url": true, "version": true, "yes": true,
+}
+
+func unknownFlag(a args) string {
+	for k := range a.bools {
+		if !knownFlags[k] {
+			return k
+		}
+	}
+	for k := range a.flags {
+		if !knownFlags[k] {
+			return k
+		}
+	}
+	return ""
 }
 
 // command splits the arguments into the command (the first word that isn't a flag) and the rest.

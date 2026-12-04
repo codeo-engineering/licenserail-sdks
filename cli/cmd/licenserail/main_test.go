@@ -2,6 +2,7 @@ package main
 
 import (
 	"slices"
+	"strings"
 	"testing"
 )
 
@@ -32,5 +33,41 @@ func TestHelpIsAFlagAnywhere(t *testing.T) {
 	}
 	if cmd, _ := command(nil); cmd != "" {
 		t.Errorf("no arguments: got cmd=%q", cmd)
+	}
+}
+
+// A restricted key without scopes used to be sent as "scopes": null, which the server treats as full access.
+func TestRestrictedKeyNeedsAScope(t *testing.T) {
+	c := &client{cfg: &config{APIURL: "http://127.0.0.1:9", Token: "x"}}
+	cmd, a := command([]string{"keys", "create", "--name", "ci", "--restricted"})
+	if err := run(c, cmd, a); err == nil || !strings.Contains(err.Error(), "--scope") {
+		t.Fatalf("expected a refusal naming --scope, got %v", err)
+	}
+}
+
+func TestUnknownFlagsAreRefused(t *testing.T) {
+	if _, a := command([]string{"products", "create", "--trial-day", "7"}); unknownFlag(a) != "trial-day" {
+		t.Errorf("typo not caught")
+	}
+	if _, a := command([]string{"products", "create", "--trial-days", "7", "--json"}); unknownFlag(a) != "" {
+		t.Errorf("known flags refused: %q", unknownFlag(a))
+	}
+}
+
+// Sign-in errors are ProblemDetails and throttled answers can be empty: neither may end up as a bare "HTTP 4xx".
+func TestErrorMessagesFromEveryBodyShape(t *testing.T) {
+	cases := []struct {
+		e    apiError
+		want string
+	}{
+		{apiError{401, map[string]interface{}{"title": "Unauthorized", "detail": "The code is wrong or has expired. Request a new one."}, ""}, "The code is wrong"},
+		{apiError{429, map[string]interface{}{}, "300"}, "try again in 300 seconds"},
+		{apiError{409, map[string]interface{}{"code": "license_in_use", "message": "In use."}, ""}, "In use. (license_in_use)"},
+		{apiError{404, map[string]interface{}{"error": map[string]interface{}{"code": "not_found", "message": "Nope."}}, ""}, "Nope. (not_found)"},
+	}
+	for _, tc := range cases {
+		if got := tc.e.Error(); !strings.Contains(got, tc.want) {
+			t.Errorf("got %q, want it to contain %q", got, tc.want)
+		}
 	}
 }

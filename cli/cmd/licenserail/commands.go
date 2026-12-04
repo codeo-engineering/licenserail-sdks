@@ -31,9 +31,14 @@ func run(c *client, cmd string, a args) error {
 			b := map[string]interface{}{}
 			set(b, "code", a.get("code"))
 			set(b, "name", a.get("name"))
-			if v := a.get("offline-grace-days"); v != "" {
-				n, _ := strconv.Atoi(v)
-				b["offlineGraceDays"] = n
+			for flag, field := range map[string]string{"offline-grace-days": "offlineGraceDays", "trial-days": "trialDays"} {
+				if v := a.get(flag); v != "" {
+					n, _ := strconv.Atoi(v)
+					b[field] = n
+				}
+			}
+			if v := a.get("trials-on-vms"); v != "" {
+				b["trialsOnVirtualMachines"] = v == "true" || v == "yes" || v == "1"
 			}
 			if m := meta(a); len(m) > 0 {
 				b["metadata"] = m
@@ -63,7 +68,11 @@ func run(c *client, cmd string, a args) error {
 			return list(c, "/licenses/"+a.get("license")+"/activations", []string{"id", "machineName", "os", "lastSeenAt", "active"})
 		case "deactivate":
 			confirm(a, c.cfg, "Removing a device")
-			return show(c, "POST", "/activations/"+a.arg(1)+"/deactivate", nil)
+			var body interface{}
+			if a.bools["ban"] {
+				body = map[string]interface{}{"ban": true}
+			}
+			return show(c, "POST", "/activations/"+a.arg(1)+"/deactivate", body)
 		}
 	case "events":
 		return events(c, a)
@@ -72,8 +81,16 @@ func run(c *client, cmd string, a args) error {
 		case "list":
 			return list(c, "/api-keys", []string{"id", "name", "prefix", "last4", "isAgent", "lastUsedAt"})
 		case "create":
-			body := map[string]interface{}{"name": a.get("name"), "isAgent": a.bools["agent"]}
-			if a.bools["restricted"] {
+			body := map[string]interface{}{"name": a.get("name")}
+			// Leave isAgent out unless asked: the server then marks keys made from an agent's session as agent keys.
+			if a.bools["agent"] {
+				body["isAgent"] = true
+			}
+			if a.bools["restricted"] || len(a.flags["scope"]) > 0 {
+				// Without scopes the request would carry "scopes": null, which the server reads as a full-access key.
+				if len(a.flags["scope"]) == 0 {
+					return errors.New("--restricted needs at least one --scope (for example --scope licenses:read)")
+				}
 				body["scopes"] = a.flags["scope"]
 			}
 			return show(c, "POST", "/api-keys", body)
@@ -110,7 +127,15 @@ func run(c *client, cmd string, a args) error {
 			body := map[string]interface{}{}
 			set(body, "productCode", a.get("product"))
 			set(body, "licenseKey", a.get("key"))
-			return show(c, "POST", "/test/activate", body)
+			r, err := c.do("POST", "/test/activate", body)
+			if err != nil {
+				return err
+			}
+			c.print(r)
+			if ok, _ := r["ok"].(bool); !ok {
+				return errors.New("the test activation failed (see the steps above)")
+			}
+			return nil
 		}
 	case "init":
 		return initCode(c, a)
@@ -182,7 +207,10 @@ func crud(c *client, a args, resource string, columns []string, body func(args) 
 }
 
 func features(c *client, a args) error {
-	product := a.get("product")
+	product, err := productID(c, a.get("product"))
+	if err != nil {
+		return err
+	}
 	switch a.arg(0) {
 	case "list":
 		return list(c, "/products/"+product+"/features", []string{"id", "code", "name"})
@@ -206,15 +234,20 @@ func firstNonEmpty(v ...string) string {
 
 func licenses(c *client, a args) error {
 	id := a.arg(1)
+	product, err := productID(c, a.get("product"))
+	if err != nil {
+		return err
+	}
 	switch a.arg(0) {
 	case "list", "":
-		return list(c, "/licenses"+q(map[string]string{"productId": a.get("product"), "customerId": a.get("customer"), "status": a.get("status"),
+		return list(c, "/licenses"+q(map[string]string{"productId": product, "customerId": a.get("customer"), "status": a.get("status"),
 			"q": a.get("q"), "limit": a.get("limit"), "startingAfter": a.get("starting-after")}),
 			[]string{"id", "key", "status", "activeActivations", "maxActivations", "expiresAt"})
 	case "get":
 		return show(c, "GET", "/licenses/"+id, nil)
 	case "create":
-		body := map[string]interface{}{"productId": a.get("product"), "customerId": a.get("customer")}
+		body := map[string]interface{}{"productId": product}
+		set(body, "customerId", a.get("customer"))
 		set(body, "kind", a.get("kind"))
 		set(body, "licensee", a.get("licensee"))
 		set(body, "notes", a.get("notes"))
@@ -254,9 +287,19 @@ func licenses(c *client, a args) error {
 		if e, ok := a.flags["expires"]; ok {
 			body["expiresAt"] = expires(e[len(e)-1])
 		}
-		if v := a.get("seats"); v != "" {
-			n, _ := strconv.Atoi(v)
-			body["maxActivations"] = n
+		if a.bools["clear-expiry"] {
+			body["expiresAt"] = nil
+		}
+		for flag, field := range map[string]string{"seats": "maxActivations", "lease-minutes": "leaseMinutes"} {
+			if v := a.get(flag); v != "" {
+				n, _ := strconv.Atoi(v)
+				body[field] = n
+			}
+		}
+		if v := a.get("floating"); v != "" { // --floating=false makes it node-locked again
+			body["isFloating"] = v == "true" || v == "yes" || v == "1"
+		} else if a.bools["floating"] {
+			body["isFloating"] = true
 		}
 		if f, ok := a.flags["feature"]; ok {
 			body["features"] = f
@@ -284,7 +327,7 @@ func licenses(c *client, a args) error {
 
 func events(c *client, a args) error {
 	if a.arg(0) != "tail" {
-		return list(c, "/events"+q(map[string]string{"type": a.get("type"), "limit": a.get("limit")}), []string{"id", "type", "createdAt"})
+		return list(c, "/events"+q(map[string]string{"type": a.get("type"), "limit": a.get("limit"), "startingAfter": a.get("starting-after")}), []string{"id", "type", "createdAt"})
 	}
 	seen := map[string]bool{}
 	first := true
@@ -370,20 +413,37 @@ func login(c *client, a args) error {
 		fmt.Println("then run `licenserail login --token lr_live_...`. Irreversible Live actions still ask a person to approve.")
 		return nil
 	}
+	// Two-step sign-in for scripts and agents: `login --email x --no-wait` prints the login id, then
+	// `login --login-id <id> --code <code>` finishes it (the code arrives by email).
 	email := a.get("email")
+	loginID, code := a.get("login-id"), a.get("code")
 	in := bufio.NewReader(os.Stdin)
-	if email == "" {
-		fmt.Print("Email: ")
+	if loginID == "" {
+		if email == "" {
+			fmt.Print("Email: ")
+			line, _ := in.ReadString('\n')
+			email = strings.TrimSpace(line)
+		}
+		r, err := c.do("POST", "/api/auth/login-code", map[string]interface{}{"email": email, "purpose": "cli"})
+		if err != nil {
+			return err
+		}
+		loginID = fmt.Sprint(r["loginId"])
+		if a.bools["no-wait"] {
+			if c.json {
+				c.print(map[string]interface{}{"loginId": loginID})
+			} else {
+				fmt.Printf("We emailed a 6-digit code to %s (valid 10 minutes). Finish with:\nlicenserail login --login-id %s --code <code>\n", email, loginID)
+			}
+			return nil
+		}
+	}
+	if code == "" {
+		fmt.Fprintf(os.Stderr, "We emailed a 6-digit code to %s.\nCode: ", firstNonEmpty(email, "you"))
 		line, _ := in.ReadString('\n')
-		email = strings.TrimSpace(line)
+		code = strings.TrimSpace(line)
 	}
-	r, err := c.do("POST", "/api/auth/login-code", map[string]interface{}{"email": email, "purpose": "cli"})
-	if err != nil {
-		return err
-	}
-	fmt.Fprintf(os.Stderr, "We emailed a 6-digit code to %s.\nCode: ", email)
-	line, _ := in.ReadString('\n')
-	res, err := c.do("POST", "/api/auth/login-code/verify", map[string]interface{}{"loginId": r["loginId"], "code": strings.TrimSpace(line)})
+	res, err := c.do("POST", "/api/auth/login-code/verify", map[string]interface{}{"loginId": loginID, "code": code})
 	if err != nil {
 		return err
 	}
@@ -429,7 +489,9 @@ func initCode(c *client, a args) error {
 func mcpConfig(c *client, a args) error {
 	server := strings.TrimRight(c.cfg.APIURL, "/") + "/mcp"
 	switch a.get("client") {
-	case "cursor", "vscode":
+	case "cursor": // ~/.cursor/mcp.json
+		fmt.Printf("{\n  \"mcpServers\": {\n    \"licenserail\": { \"url\": %q }\n  }\n}\n", server)
+	case "vscode": // .vscode/mcp.json
 		fmt.Printf("{\n  \"servers\": {\n    \"licenserail\": { \"type\": \"http\", \"url\": %q }\n  }\n}\n", server)
 	default:
 		fmt.Printf("claude mcp add --transport http licenserail %s\n", server)
@@ -472,4 +534,22 @@ func openBrowser(u string) {
 		cmd = exec.Command("xdg-open", u)
 	}
 	_ = cmd.Start()
+}
+
+// productID accepts a product id (prod_...) or a product code, as people type the code they just created.
+func productID(c *client, v string) (string, error) {
+	if v == "" || strings.HasPrefix(v, "prod_") {
+		return v, nil
+	}
+	r, err := c.do("GET", "/products"+q(map[string]string{"q": v, "limit": "100"}), nil)
+	if err != nil {
+		return "", err
+	}
+	data, _ := r["data"].([]interface{})
+	for _, p := range data {
+		if m, ok := p.(map[string]interface{}); ok && m["code"] == v {
+			return fmt.Sprint(m["id"]), nil
+		}
+	}
+	return "", fmt.Errorf("no product with id or code %q (run `licenserail products list`)", v)
 }
