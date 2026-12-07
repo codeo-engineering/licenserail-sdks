@@ -20,7 +20,9 @@ when they are released).
   (`--run`, `--wait`) takes `--timeout` (default `30m`, `0` = no limit) and on timeout prints the job id and the
   `import status <id> --wait` that follows it, exiting 1; a 429 (honouring `Retry-After`), 5xx or network error while
   waiting is retried with backoff instead of ending the command. The hidden key prompt now uses `term.ReadPassword`. The
-  README leads with the prompt and warns that `--api-key`/`export` leave the key in shell history
+  README leads with the prompt and warns that `--api-key`/`export` leave the key in shell history. Re-review: a 429's
+  `Retry-After` is capped at 5 minutes, waiting gives up after at most 20 failed reads in a row (it took 21), and in Git Bash
+  (mintty) on Windows the "no terminal" messages suggest `winpty licenserail …` or Windows Terminal/PowerShell
 
 - CLI: a whole-number flag that isn't a number (`--seats abc`, `--lease-minutes 1x`, `--count`, `--trial-days`,
   `--offline-grace-days`) stops the command with an error; it used to be sent as 0, and `--seats 0` now means unlimited

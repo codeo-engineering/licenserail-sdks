@@ -8,6 +8,7 @@ import (
 	"io"
 	"net/http"
 	"os"
+	"runtime"
 	"sort"
 	"strconv"
 	"strings"
@@ -23,9 +24,11 @@ import (
 // pollInterval is how often a running import is read again (tests shorten it).
 var pollInterval = 2 * time.Second
 
-// maxRetryWait caps the backoff between reads after a transient error; maxTransientFailures in a row give up.
+// maxRetryWait caps the backoff between reads after a transient error, maxRetryAfter a 429's Retry-After (a huge or
+// far-future value can't stall the command); after maxTransientFailures failed reads in a row the CLI gives up.
 var (
 	maxRetryWait         = 30 * time.Second
+	maxRetryAfter        = 5 * time.Minute
 	maxTransientFailures = 20
 )
 
@@ -41,6 +44,20 @@ var (
 // stdinIsTerminal reports whether a person can answer a prompt (tests replace it). A real terminal check: /dev/null and NUL
 // are character devices too, so the file mode alone took them for a terminal.
 var stdinIsTerminal = func() bool { return term.IsTerminal(int(os.Stdin.Fd())) }
+
+// inMintty reports whether the CLI runs in Git Bash's mintty on Windows (tests replace it): mintty's pipes aren't a Windows
+// console, so a person sitting there looks like "no terminal".
+var inMintty = func() bool {
+	return runtime.GOOS == "windows" && (os.Getenv("MSYSTEM") != "" || os.Getenv("TERM_PROGRAM") == "mintty")
+}
+
+// noTerminalHint is appended to the "no terminal" messages: in Git Bash the fix is winpty or another terminal, not a flag.
+func noTerminalHint() string {
+	if !inMintty() {
+		return ""
+	}
+	return "\nGit Bash: run `winpty licenserail …` or use Windows Terminal/PowerShell to get the hidden prompt"
+}
 
 // readSecret reads a line from the terminal with echo turned off (the Lemon Squeezy API key is never shown).
 var readSecret = func() (string, error) {
@@ -141,7 +158,11 @@ func importLemonSqueezy(c *client, a args) error {
 		return errors.New("--run waits for the dry-run report before it asks; leave out --no-wait")
 	}
 	if a.bools["run"] && !a.bools["yes"] && (c.json || !stdinIsTerminal()) {
-		return errors.New("--run asks for confirmation after the report and nobody can answer here (no terminal, or --json): add --yes to import without asking, or leave out --run for a dry run")
+		hint := ""
+		if !c.json {
+			hint = noTerminalHint()
+		}
+		return errors.New("--run asks for confirmation after the report and nobody can answer here (no terminal, or --json): add --yes to import without asking, or leave out --run for a dry run" + hint)
 	}
 	timeout, err := waitTimeout(a)
 	if err != nil {
@@ -271,7 +292,7 @@ func lemonSqueezyKey(a args) (string, error) {
 		return v, nil
 	}
 	if !stdinIsTerminal() {
-		return "", errors.New("no terminal to ask for the Lemon Squeezy API key: pass --api-key or set LEMONSQUEEZY_API_KEY")
+		return "", errors.New("no terminal to ask for the Lemon Squeezy API key: pass --api-key or set LEMONSQUEEZY_API_KEY" + noTerminalHint())
 	}
 	fmt.Fprint(os.Stderr, "Lemon Squeezy API key (Settings → API in Lemon Squeezy; not shown while you type): ")
 	key, err := readSecret()
@@ -347,13 +368,13 @@ func waitForImport(c *client, id string, dryRun bool, timeout time.Duration) (ma
 		if err != nil {
 			retryAfter, transient := transientError(err)
 			failures++
-			if !transient || failures > maxTransientFailures {
+			if !transient || failures >= maxTransientFailures {
 				if !c.json && shown != "" {
 					fmt.Fprintln(os.Stderr)
 				}
 				return nil, err
 			}
-			wait = retryAfter
+			wait = min(retryAfter, maxRetryAfter)
 			if wait == 0 {
 				wait = backoff(failures)
 			}

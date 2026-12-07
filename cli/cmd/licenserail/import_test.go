@@ -365,6 +365,87 @@ func TestWaitRetriesTransientErrorsAndHonoursRetryAfter(t *testing.T) {
 	}
 }
 
+// A Retry-After of an hour (or a date far ahead) is capped, and the backoff never grows past maxRetryWait.
+func TestWaitCapsRetryAfterAndBackoff(t *testing.T) {
+	slept := fakeClock(t)
+	reads := 0
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		reads++
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case reads == 1:
+			w.Header().Set("Retry-After", "3600")
+			w.WriteHeader(http.StatusTooManyRequests)
+			_, _ = w.Write([]byte(`{"error":{"code":"rate_limited","message":"Too many requests."}}`))
+		case reads <= 10:
+			w.WriteHeader(http.StatusServiceUnavailable)
+			_, _ = w.Write([]byte(`{"error":{"code":"unavailable","message":"Down for a moment."}}`))
+		default:
+			_, _ = w.Write([]byte(`{"id":"imp_1","status":"completed","mode":"import"}`))
+		}
+	}))
+	defer srv.Close()
+	c := &client{cfg: &config{APIURL: srv.URL, Token: "lr_test_x", TokenIsKey: true}, json: true}
+	if _, err := waitForImport(c, "imp_1", false, 0); err != nil {
+		t.Fatal(err)
+	}
+	if len(*slept) != 10 || (*slept)[0] != maxRetryAfter {
+		t.Fatalf("slept %v: the first wait must be capped at %s", *slept, maxRetryAfter)
+	}
+	for i, d := range (*slept)[1:] {
+		if d > maxRetryWait {
+			t.Fatalf("backoff %d was %s, over %s", i+2, d, maxRetryWait)
+		}
+	}
+	if (*slept)[9] != maxRetryWait {
+		t.Fatalf("slept %v: the backoff should have reached %s", *slept, maxRetryWait)
+	}
+}
+
+// After maxTransientFailures failed reads in a row the CLI gives up: exactly that many reads, not one more.
+func TestWaitGivesUpAfterTheFailureCap(t *testing.T) {
+	fakeClock(t)
+	reads := 0
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		reads++
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusServiceUnavailable)
+		_, _ = w.Write([]byte(`{"error":{"code":"unavailable","message":"Down."}}`))
+	}))
+	defer srv.Close()
+	c := &client{cfg: &config{APIURL: srv.URL, Token: "lr_test_x", TokenIsKey: true}, json: true}
+	if _, err := waitForImport(c, "imp_1", false, 0); err == nil {
+		t.Fatal("kept waiting through endless 503s")
+	}
+	if reads != maxTransientFailures {
+		t.Fatalf("%d reads, want %d", reads, maxTransientFailures)
+	}
+}
+
+// In Git Bash (mintty) the "no terminal" messages say how to get a prompt; elsewhere they don't.
+func TestNoTerminalMessagesHintAtWinptyInGitBash(t *testing.T) {
+	fastPolling(t)
+	old := inMintty
+	t.Cleanup(func() { inMintty = old })
+	t.Setenv("LEMONSQUEEZY_API_KEY", "")
+	_, a := command([]string{"import", "lemonsqueezy"})
+
+	inMintty = func() bool { return true }
+	if _, err := lemonSqueezyKey(a); err == nil || !strings.Contains(err.Error(), "winpty licenserail") {
+		t.Fatalf("got %v", err)
+	}
+	t.Setenv("LEMONSQUEEZY_API_KEY", lsKey)
+	if _, err := runImport(t, "http://127.0.0.1:1", "import", "lemonsqueezy", "--run"); err == nil || !strings.Contains(err.Error(), "winpty") {
+		t.Fatalf("got %v", err)
+	}
+
+	inMintty = func() bool { return false }
+	t.Setenv("LEMONSQUEEZY_API_KEY", "")
+	if _, err := lemonSqueezyKey(a); err == nil || strings.Contains(err.Error(), "winpty") {
+		t.Fatalf("got %v", err)
+	}
+}
+
 func TestWaitStopsAtOnceOnAClientError(t *testing.T) {
 	fakeClock(t)
 	f := &fakeImports{}

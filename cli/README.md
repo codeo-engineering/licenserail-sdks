@@ -31,11 +31,13 @@ The hidden prompt is the safest way to give the key. `--api-key ls_...` and `exp
 scripts, CI and agents) but typed on a command line they stay in your shell history; read the key without echo first
 (`read -rs LEMONSQUEEZY_API_KEY && export LEMONSQUEEZY_API_KEY`, or `$env:LEMONSQUEEZY_API_KEY = Read-Host -MaskInput` in
 PowerShell 7) or take it from a secrets manager. Without a terminal (stdin from a pipe, a file or `/dev/null`) the CLI doesn't
-prompt: pass the key one of those ways, and `--run` needs `--yes`. Answering anything but `y`, or no answer, stops with exit 1 and
+prompt: pass the key one of those ways, and `--run` needs `--yes`. Git Bash (mintty) on Windows isn't a console the CLI can prompt
+in: run `winpty licenserail …` or use Windows Terminal/PowerShell. Answering anything but `y`, or no answer, stops with exit 1 and
 leaves the dry run waiting for `import confirm`.
 
 Waiting for an import stops after `--timeout` (default `30m`, `0` = no limit); the import keeps running on the server and the CLI
-prints the `import status ... --wait` that follows it. Network errors, 5xx and 429 (after its `Retry-After`) are retried with backoff.
+prints the `import status ... --wait` that follows it. Network errors, 5xx and 429 (after its `Retry-After`, at most 5 minutes) are retried with backoff (up
+to 30 seconds apart); after 20 failed reads in a row the CLI stops.
 
 A test-mode Lemon Squeezy key imports into Test, a live-mode key into Live (use a Live API key, `login --token lr_live_...`).
 `--keep-key` agrees to keep the Lemon Squeezy key (encrypted) for live sync after the import. In Live an agent's confirmation needs
