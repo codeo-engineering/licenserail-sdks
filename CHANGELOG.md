@@ -4,6 +4,12 @@ One version per working day with changes. All packages share the version; only t
 others stay on their last published version. The day's last commit carries the tag `vX.Y.Z` (Go: `go/vX.Y.Z`, CLI: `cli/vX.Y.Z`
 when they are released).
 
+## Unreleased
+
+- CLI: a whole-number flag that isn't a number (`--seats abc`, `--lease-minutes 1x`, `--count`, `--trial-days`,
+  `--offline-grace-days`) stops the command with an error; it used to be sent as 0, and `--seats 0` now means unlimited
+  activations (26007-202)
+
 ## 0.1.8 — 2026-12-04
 
 Published: none yet.

@@ -363,9 +363,9 @@ func usage() {
   features list --product <product>|create --product <product> --code [--name]|delete --product <product> <featureId>
   customers list|get <id>|create --name [--email --contact --phone --notes]|update <id> [same flags]|delete <id>
   licenses list [--product --customer --status --q]|get <id>
-           create --product <product> [--customer <id>] [--kind trial] [--expires 2027-01-01] [--seats N] [--floating --lease-minutes N]
+           create --product <product> [--customer <id>] [--kind trial] [--expires 2027-01-01] [--seats N (0 = unlimited)] [--floating --lease-minutes N]
                   [--feature a --feature b] [--meta k=v ...] [--licensee --notes] [--count N]
-           update <id> [--expires date|none] [--seats N] [--floating=true|false] [--lease-minutes N] [--feature a --feature b]
+           update <id> [--expires date|none] [--seats N (0 = unlimited)] [--floating=true|false] [--lease-minutes N] [--feature a --feature b]
                   [--meta k=v ...] [--licensee --notes --kind]
            suspend|resume|revoke|delete <id>    transfer <id> --customer <id>
   activations list --license <id> | deactivate <id> [--ban]
@@ -463,6 +463,20 @@ func meta(a args) map[string]interface{} {
 		}
 	}
 	return m
+}
+
+// intFlag reads a whole-number flag. A value that isn't a number stops the command: it used to be sent as 0, and
+// --seats 0 means unlimited activations.
+func intFlag(a args, flag string) (int, bool) {
+	v := a.get(flag)
+	if v == "" {
+		return 0, false
+	}
+	n, err := strconv.Atoi(strings.TrimSpace(v))
+	if err != nil {
+		fail(fmt.Errorf("--%s must be a whole number, got %q", flag, v))
+	}
+	return n, true
 }
 
 func expires(v string) interface{} {

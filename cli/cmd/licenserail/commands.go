@@ -32,8 +32,7 @@ func run(c *client, cmd string, a args) error {
 			set(b, "code", a.get("code"))
 			set(b, "name", a.get("name"))
 			for flag, field := range map[string]string{"offline-grace-days": "offlineGraceDays", "trial-days": "trialDays"} {
-				if v := a.get(flag); v != "" {
-					n, _ := strconv.Atoi(v)
+				if n, ok := intFlag(a, flag); ok {
 					b[field] = n
 				}
 			}
@@ -255,8 +254,7 @@ func licenses(c *client, a args) error {
 			body["expiresAt"] = expires(e)
 		}
 		for flag, field := range map[string]string{"seats": "maxActivations", "lease-minutes": "leaseMinutes", "count": "quantity"} {
-			if v := a.get(flag); v != "" {
-				n, _ := strconv.Atoi(v)
+			if n, ok := intFlag(a, flag); ok {
 				body[field] = n
 			}
 		}
@@ -291,8 +289,7 @@ func licenses(c *client, a args) error {
 			body["expiresAt"] = nil
 		}
 		for flag, field := range map[string]string{"seats": "maxActivations", "lease-minutes": "leaseMinutes"} {
-			if v := a.get(flag); v != "" {
-				n, _ := strconv.Atoi(v)
+			if n, ok := intFlag(a, flag); ok {
 				body[field] = n
 			}
 		}
