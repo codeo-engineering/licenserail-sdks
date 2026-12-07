@@ -8,7 +8,8 @@ when they are released).
 
 - CLI: a whole-number flag that isn't a number (`--seats abc`, `--lease-minutes 1x`, `--count`, `--trial-days`,
   `--offline-grace-days`) stops the command with an error; it used to be sent as 0, and `--seats 0` now means unlimited
-  activations (26007-202)
+  activations (26007-202); such a flag given without a number (`--seats` at the end, `--seats=`) is refused too instead
+  of being ignored (26007-205)
 
 ## 0.1.8 — 2026-12-04
 

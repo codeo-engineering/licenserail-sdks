@@ -47,6 +47,38 @@ func TestRestrictedKeyNeedsAScope(t *testing.T) {
 	}
 }
 
+// --seats 0 means unlimited activations, so a bad or missing number must never become 0 or vanish (26007-202, -205).
+func TestWholeNumberFlags(t *testing.T) {
+	for _, c := range []struct {
+		raw    []string
+		n      int
+		ok     bool
+		errSub string
+	}{
+		{[]string{"licenses", "update", "lic_1", "--seats", "3"}, 3, true, ""},
+		{[]string{"licenses", "update", "lic_1", "--seats", "0"}, 0, true, ""},
+		{[]string{"licenses", "update", "lic_1", "--seats=5"}, 5, true, ""},
+		{[]string{"licenses", "update", "lic_1"}, 0, false, ""},
+		{[]string{"licenses", "update", "lic_1", "--seats", "abc"}, 0, false, "whole number"},
+		{[]string{"licenses", "update", "lic_1", "--seats", "1x"}, 0, false, "whole number"},
+		{[]string{"licenses", "update", "lic_1", "--seats="}, 0, false, "needs a whole number"},
+		{[]string{"licenses", "update", "lic_1", "--seats"}, 0, false, "needs a whole number"},
+		{[]string{"licenses", "update", "lic_1", "--seats", "--json"}, 0, false, "needs a whole number"},
+	} {
+		_, a := command(c.raw)
+		n, ok, err := parseIntFlag(a, "seats")
+		if c.errSub != "" {
+			if err == nil || !strings.Contains(err.Error(), c.errSub) {
+				t.Errorf("%v: expected error containing %q, got n=%d ok=%v err=%v", c.raw, c.errSub, n, ok, err)
+			}
+			continue
+		}
+		if err != nil || n != c.n || ok != c.ok {
+			t.Errorf("%v: got n=%d ok=%v err=%v, want n=%d ok=%v", c.raw, n, ok, err, c.n, c.ok)
+		}
+	}
+}
+
 func TestUnknownFlagsAreRefused(t *testing.T) {
 	if _, a := command([]string{"products", "create", "--trial-day", "7"}); unknownFlag(a) != "trial-day" {
 		t.Errorf("typo not caught")

@@ -465,18 +465,33 @@ func meta(a args) map[string]interface{} {
 	return m
 }
 
-// intFlag reads a whole-number flag. A value that isn't a number stops the command: it used to be sent as 0, and
-// --seats 0 means unlimited activations.
+// intFlag reads a whole-number flag. A value that isn't a number, or a flag given without one (`--seats` at the end,
+// `--seats=`), stops the command: it used to be sent as 0 or dropped, and --seats 0 means unlimited activations.
 func intFlag(a args, flag string) (int, bool) {
-	v := a.get(flag)
-	if v == "" {
-		return 0, false
-	}
-	n, err := strconv.Atoi(strings.TrimSpace(v))
+	n, ok, err := parseIntFlag(a, flag)
 	if err != nil {
-		fail(fmt.Errorf("--%s must be a whole number, got %q", flag, v))
+		fail(err)
 	}
-	return n, true
+	return n, ok
+}
+
+func parseIntFlag(a args, flag string) (int, bool, error) {
+	vs, given := a.flags[flag]
+	if !given {
+		if a.bools[flag] {
+			return 0, false, fmt.Errorf("--%s needs a whole number", flag)
+		}
+		return 0, false, nil
+	}
+	v := strings.TrimSpace(vs[len(vs)-1])
+	if v == "" {
+		return 0, false, fmt.Errorf("--%s needs a whole number", flag)
+	}
+	n, err := strconv.Atoi(v)
+	if err != nil {
+		return 0, false, fmt.Errorf("--%s must be a whole number, got %q", flag, vs[len(vs)-1])
+	}
+	return n, true, nil
 }
 
 func expires(v string) interface{} {
