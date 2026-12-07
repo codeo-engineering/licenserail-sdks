@@ -383,10 +383,12 @@ func usage() {
   events list [--type license.*] [--starting-after <id>] | tail
   keys list | create --name [--scope licenses:read --scope ...] [--agent] | delete <id>
   webhooks list | create --url <https://...> [--event license.* ...] | test <id> | deliveries <id> | delete <id>
-  import lemonsqueezy [--api-key <key>] [--dry-run] [--no-wait]   dry run: reads Lemon Squeezy, shows the report, writes nothing
+  import lemonsqueezy [--dry-run] [--no-wait]   dry run: reads Lemon Squeezy, shows the report, writes nothing
          lemonsqueezy --run [--map <variant>=<product|create> ...] [--map-file mapping.json] [--keep-key] [--yes]
-                     dry run, report, confirmation, then the import with progress (key: --api-key, LEMONSQUEEZY_API_KEY or a hidden prompt)
+                     dry run, report, confirmation, then the import with progress. The Lemon Squeezy key is asked for without
+                     echo; --api-key or LEMONSQUEEZY_API_KEY also work but can leave it in shell history
          confirm <imp_...> [--map ...] [--map-file ...] [--keep-key] [--wait] | status <imp_...> [--wait] | list [--status s]
+         waiting stops after --timeout (default 30m, 0 = no limit; e.g. 90s, 2h); the import keeps running on the server
          cancel <imp_...> | skipped <imp_...> (CSV)
   public-key [--pem]
   test activate [--product <code>] [--key <license-key>]   exits 1 when the activation fails
@@ -430,7 +432,7 @@ func main() {
 // knownFlags lists every flag some command reads. Anything else is refused instead of silently ignored, so a typo or an
 // unsupported option (say `products create --trial-day 7`) fails loudly.
 var knownFlags = map[string]bool{
-	"agent": true, "api-key": true, "dry-run": true, "keep-key": true, "map": true, "map-file": true, "run": true, "wait": true, "approval": true, "idempotency-key": true, "ban": true, "clear-expiry": true, "client": true, "code": true, "contact": true, "count": true,
+	"agent": true, "api-key": true, "dry-run": true, "keep-key": true, "map": true, "map-file": true, "run": true, "wait": true, "timeout": true, "approval": true, "idempotency-key": true, "ban": true, "clear-expiry": true, "client": true, "code": true, "contact": true, "count": true,
 	"customer": true, "email": true, "event": true, "expires": true, "feature": true, "floating": true, "h": true, "help": true,
 	"json": true, "key": true, "kind": true, "lease-minutes": true, "license": true, "licensee": true, "limit": true, "live": true,
 	"login-id": true, "meta": true, "name": true, "no-wait": true, "notes": true, "offline-grace-days": true, "pem": true, "phone": true,

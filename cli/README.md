@@ -21,16 +21,26 @@ approval URL; after a person approves in the dashboard, repeat the command with 
 Moving from Lemon Squeezy (keys, activations, customers and products, through `/api/v2/imports`):
 
 ```
-export LEMONSQUEEZY_API_KEY=...          # or --api-key, or leave both out to be asked (the key is never shown or printed)
-licenserail import lemonsqueezy          # dry run: reads Lemon Squeezy, shows the report, writes nothing
+licenserail import lemonsqueezy          # asks for the Lemon Squeezy API key without showing it; dry run: shows the report, writes nothing
 licenserail import lemonsqueezy --run --map 100=my-app --map 101=create   # dry run, report, "Import? [y/N]", import with progress
 licenserail import confirm imp_... [--map ...] [--keep-key] [--wait]      # confirm a dry run later (agents: --yes --json)
-licenserail import status imp_... --wait | list | cancel imp_... | skipped imp_... > skipped.csv
+licenserail import status imp_... --wait [--timeout 2h] | list | cancel imp_... | skipped imp_... > skipped.csv
 ```
+
+The hidden prompt is the safest way to give the key. `--api-key ls_...` and `export LEMONSQUEEZY_API_KEY=ls_...` work too (for
+scripts, CI and agents) but typed on a command line they stay in your shell history; read the key without echo first
+(`read -rs LEMONSQUEEZY_API_KEY && export LEMONSQUEEZY_API_KEY`, or `$env:LEMONSQUEEZY_API_KEY = Read-Host -MaskInput` in
+PowerShell 7) or take it from a secrets manager. Without a terminal (stdin from a pipe, a file or `/dev/null`) the CLI doesn't
+prompt: pass the key one of those ways, and `--run` needs `--yes`. Answering anything but `y`, or no answer, stops with exit 1 and
+leaves the dry run waiting for `import confirm`.
+
+Waiting for an import stops after `--timeout` (default `30m`, `0` = no limit); the import keeps running on the server and the CLI
+prints the `import status ... --wait` that follows it. Network errors, 5xx and 429 (after its `Retry-After`) are retried with backoff.
 
 A test-mode Lemon Squeezy key imports into Test, a live-mode key into Live (use a Live API key, `login --token lr_live_...`).
 `--keep-key` agrees to keep the Lemon Squeezy key (encrypted) for live sync after the import. In Live an agent's confirmation needs
 a person's approval: the CLI prints the approval URL and the exact `import confirm ... --approval apr_...` to run afterwards.
+Cancelling a Live import that is queued or running needs approval for an agent too.
 
 Config: `~/.config/licenserail/config.json` (`%APPDATA%\licenserail` on Windows). Env overrides: `LICENSERAIL_API_KEY`,
 `LICENSERAIL_ENV`, `LICENSERAIL_API_URL`.

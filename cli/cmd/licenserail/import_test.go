@@ -242,3 +242,167 @@ func TestImportStatusListAndCancelUseTheImportsApi(t *testing.T) {
 		}
 	}
 }
+
+// The null device is a character device; it must not pass for a terminal (a prompt would read EOF and go on).
+func TestNullDeviceIsNotATerminal(t *testing.T) {
+	f, err := os.Open(os.DevNull)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	old := os.Stdin
+	os.Stdin = f
+	defer func() { os.Stdin = old }()
+	if stdinIsTerminal() {
+		t.Fatal("the null device was taken for a terminal")
+	}
+}
+
+func TestImportKeyPromptWithoutATerminalNamesTheFlagAndVariable(t *testing.T) {
+	fastPolling(t)
+	t.Setenv("LEMONSQUEEZY_API_KEY", "")
+	_, a := command([]string{"import", "lemonsqueezy"})
+	_, err := lemonSqueezyKey(a)
+	if err == nil || !strings.Contains(err.Error(), "no terminal") || !strings.Contains(err.Error(), "--api-key") || !strings.Contains(err.Error(), "LEMONSQUEEZY_API_KEY") {
+		t.Fatalf("got %v", err)
+	}
+}
+
+// withStdin makes stdin a terminal whose person types input (empty = end of input at once).
+func withStdin(t *testing.T, input string) {
+	t.Helper()
+	r, w, _ := os.Pipe()
+	_, _ = w.WriteString(input)
+	w.Close()
+	old := os.Stdin
+	os.Stdin = r
+	stdinIsTerminal = func() bool { return true }
+	t.Cleanup(func() { os.Stdin = old; r.Close() })
+}
+
+func TestImportRunDeclinedOrUnansweredFailsAndImportsNothing(t *testing.T) {
+	for name, input := range map[string]string{"declined": "n\n", "end of input": ""} {
+		t.Run(name, func(t *testing.T) {
+			fastPolling(t)
+			withStdin(t, input)
+			f := &fakeImports{}
+			srv := f.server(t)
+			defer srv.Close()
+			t.Setenv("LEMONSQUEEZY_API_KEY", lsKey)
+			_, err := runImport(t, srv.URL, "import", "lemonsqueezy", "--run")
+			if err == nil || !strings.Contains(err.Error(), "import confirm imp_1") {
+				t.Fatalf("expected a failure naming the waiting dry run, got %v", err)
+			}
+			if f.confirmed != nil {
+				t.Fatal("confirmed without a yes")
+			}
+		})
+	}
+}
+
+func TestImportRunAnsweredYesImports(t *testing.T) {
+	fastPolling(t)
+	withStdin(t, "y\n")
+	f := &fakeImports{}
+	srv := f.server(t)
+	defer srv.Close()
+	t.Setenv("LEMONSQUEEZY_API_KEY", lsKey)
+	if _, err := runImport(t, srv.URL, "import", "lemonsqueezy", "--run"); err != nil {
+		t.Fatal(err)
+	}
+	if f.confirmed == nil {
+		t.Fatal("not confirmed after y")
+	}
+}
+
+// fakeClock replaces sleep and now: sleeping moves the clock and is recorded.
+func fakeClock(t *testing.T) *[]time.Duration {
+	slept := &[]time.Duration{}
+	clock := time.Date(2026, 12, 7, 12, 0, 0, 0, time.UTC)
+	oldSleep, oldNow, oldPoll := sleep, now, pollInterval
+	sleep = func(d time.Duration) { *slept = append(*slept, d); clock = clock.Add(d) }
+	now = func() time.Time { return clock }
+	pollInterval = time.Second
+	t.Cleanup(func() { sleep, now, pollInterval = oldSleep, oldNow, oldPoll })
+	return slept
+}
+
+func TestWaitRetriesTransientErrorsAndHonoursRetryAfter(t *testing.T) {
+	slept := fakeClock(t)
+	reads := 0
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		reads++
+		w.Header().Set("Content-Type", "application/json")
+		switch reads {
+		case 1:
+			w.WriteHeader(http.StatusServiceUnavailable)
+			_, _ = w.Write([]byte(`{"error":{"code":"unavailable","message":"Down for a moment."}}`))
+		case 2:
+			w.WriteHeader(http.StatusBadGateway)
+			_, _ = w.Write([]byte(`<html>bad gateway</html>`))
+		case 3:
+			w.Header().Set("Retry-After", "7")
+			w.WriteHeader(http.StatusTooManyRequests)
+			_, _ = w.Write([]byte(`{"error":{"code":"rate_limited","message":"Too many requests."}}`))
+		default:
+			_, _ = w.Write([]byte(`{"id":"imp_1","status":"completed","mode":"import"}`))
+		}
+	}))
+	defer srv.Close()
+	c := &client{cfg: &config{APIURL: srv.URL, Token: "lr_test_x", TokenIsKey: true}, json: true}
+	job, err := waitForImport(c, "imp_1", false, time.Hour)
+	if err != nil || job["status"] != "completed" {
+		t.Fatalf("job %v, err %v", job, err)
+	}
+	want := []time.Duration{time.Second, 2 * time.Second, 7 * time.Second}
+	if len(*slept) != len(want) {
+		t.Fatalf("slept %v, want %v", *slept, want)
+	}
+	for i := range want {
+		if (*slept)[i] != want[i] {
+			t.Fatalf("slept %v, want %v", *slept, want)
+		}
+	}
+}
+
+func TestWaitStopsAtOnceOnAClientError(t *testing.T) {
+	fakeClock(t)
+	f := &fakeImports{}
+	srv := f.server(t)
+	defer srv.Close()
+	c := &client{cfg: &config{APIURL: srv.URL, Token: "lr_test_x", TokenIsKey: true}, json: true}
+	if _, err := waitForImport(c, "imp_404", false, time.Hour); err == nil || !strings.Contains(err.Error(), "resource_missing") {
+		t.Fatalf("got %v", err)
+	}
+	if len(f.requests) != 1 {
+		t.Fatalf("a 404 was retried: %v", f.requests)
+	}
+}
+
+func TestWaitTimeoutNamesTheJobAndHowToFollowIt(t *testing.T) {
+	slept := fakeClock(t)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte(`{"id":"imp_1","status":"running","mode":"import"}`))
+	}))
+	defer srv.Close()
+	_, err := runImport(t, srv.URL, "import", "status", "imp_1", "--wait", "--timeout", "10s", "--json")
+	if err == nil || !strings.Contains(err.Error(), "imp_1") || !strings.Contains(err.Error(), "licenserail import status imp_1 --wait") || !strings.Contains(err.Error(), "running") {
+		t.Fatalf("got %v", err)
+	}
+	var total time.Duration
+	for _, d := range *slept {
+		total += d
+	}
+	if total > 10*time.Second {
+		t.Fatalf("waited %s past a 10s timeout", total)
+	}
+	if _, err := runImport(t, srv.URL, "import", "status", "imp_1", "--wait", "--timeout", "30"); err == nil || !strings.Contains(err.Error(), "--timeout") {
+		t.Fatalf("a duration without a unit: %v", err)
+	}
+	if d, err := waitTimeout(parse([]string{"--timeout", "0"})); err != nil || d != 0 {
+		t.Fatalf("--timeout 0: %v %v", d, err)
+	}
+	if d, _ := waitTimeout(parse(nil)); d != defaultWaitTimeout {
+		t.Fatalf("default timeout %v", d)
+	}
+}

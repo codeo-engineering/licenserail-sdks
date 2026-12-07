@@ -14,6 +14,14 @@ when they are released).
   [--wait]`, `import list [--status]`, `import cancel <id>`, `import skipped <id>` (CSV). In Live an agent's confirmation needs
   approval; the CLI prints the exact `import confirm ... --approval apr_...` to repeat (a plain rerun would start a new dry run)
 
+- CLI: `import` review fixes (26007-237). Whether a person can answer is now a real terminal check (`golang.org/x/term`):
+  stdin from `/dev/null`/`NUL` used to pass for a terminal. Without a terminal `--run` needs `--yes` and the key prompt says to
+  pass `--api-key` or `LEMONSQUEEZY_API_KEY`; a declined or unanswered "Import? [y/N]" now exits 1 (it exited 0). Waiting
+  (`--run`, `--wait`) takes `--timeout` (default `30m`, `0` = no limit) and on timeout prints the job id and the
+  `import status <id> --wait` that follows it, exiting 1; a 429 (honouring `Retry-After`), 5xx or network error while
+  waiting is retried with backoff instead of ending the command. The hidden key prompt now uses `term.ReadPassword`. The
+  README leads with the prompt and warns that `--api-key`/`export` leave the key in shell history
+
 - CLI: a whole-number flag that isn't a number (`--seats abc`, `--lease-minutes 1x`, `--count`, `--trial-days`,
   `--offline-grace-days`) stops the command with an error; it used to be sent as 0, and `--seats 0` now means unlimited
   activations (26007-202); such a flag given without a number (`--seats` at the end, `--seats=`) is refused too instead

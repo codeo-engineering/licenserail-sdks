@@ -9,8 +9,11 @@ import (
 	"net/http"
 	"os"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
+
+	"golang.org/x/term"
 )
 
 // Lemon Squeezy imports (/api/v2/imports, LS-6). A dry run always comes first: `import lemonsqueezy` starts it, waits for the
@@ -20,10 +23,45 @@ import (
 // pollInterval is how often a running import is read again (tests shorten it).
 var pollInterval = 2 * time.Second
 
-// stdinIsTerminal reports whether a person can answer a prompt (tests replace it).
-var stdinIsTerminal = func() bool {
-	fi, err := os.Stdin.Stat()
-	return err == nil && fi.Mode()&os.ModeCharDevice != 0
+// maxRetryWait caps the backoff between reads after a transient error; maxTransientFailures in a row give up.
+var (
+	maxRetryWait         = 30 * time.Second
+	maxTransientFailures = 20
+)
+
+// defaultWaitTimeout is how long the CLI waits for an import unless --timeout says otherwise (0 = no limit).
+const defaultWaitTimeout = 30 * time.Minute
+
+// sleep and now are replaced by tests.
+var (
+	sleep = time.Sleep
+	now   = time.Now
+)
+
+// stdinIsTerminal reports whether a person can answer a prompt (tests replace it). A real terminal check: /dev/null and NUL
+// are character devices too, so the file mode alone took them for a terminal.
+var stdinIsTerminal = func() bool { return term.IsTerminal(int(os.Stdin.Fd())) }
+
+// readSecret reads a line from the terminal with echo turned off (the Lemon Squeezy API key is never shown).
+var readSecret = func() (string, error) {
+	b, err := term.ReadPassword(int(os.Stdin.Fd()))
+	return string(b), err
+}
+
+// waitTimeout reads --timeout: a duration such as 90s, 30m or 2h; 0 waits without a limit.
+func waitTimeout(a args) (time.Duration, error) {
+	if a.bools["timeout"] {
+		return 0, errors.New("--timeout needs a duration, e.g. --timeout 1h (0 = no limit)")
+	}
+	v := strings.TrimSpace(a.get("timeout"))
+	if v == "" {
+		return defaultWaitTimeout, nil
+	}
+	d, err := time.ParseDuration(v)
+	if err != nil || d < 0 {
+		return 0, fmt.Errorf("--timeout %q: use a duration such as 90s, 30m or 2h (0 = no limit)", v)
+	}
+	return d, nil
 }
 
 // approvalHint is an approval_required/pending answer with the command that repeats the request exactly (a plain rerun of
@@ -45,7 +83,11 @@ func importCmd(c *client, a args) error {
 			return errors.New("usage: licenserail import status <imp_...> [--wait]")
 		}
 		if a.bools["wait"] {
-			job, err := waitForImport(c, a.arg(1), false)
+			timeout, err := waitTimeout(a)
+			if err != nil {
+				return err
+			}
+			job, err := waitForImport(c, a.arg(1), false, timeout)
 			if err != nil {
 				return err
 			}
@@ -63,12 +105,16 @@ func importCmd(c *client, a args) error {
 		if a.arg(1) == "" {
 			return errors.New("usage: licenserail import confirm <imp_...> [--map variant=product ...] [--map-file mapping.json] [--keep-key] [--wait]")
 		}
+		if _, err := waitTimeout(a); err != nil {
+			return err
+		}
 		mapping, err := importMapping(c, a)
 		if err != nil {
 			return err
 		}
 		confirm(a, c.cfg, "Importing Lemon Squeezy data")
-		return confirmImport(c, a, a.arg(1), mapping)
+		timeout, _ := waitTimeout(a)
+		return confirmImport(c, a, a.arg(1), mapping, timeout)
 	case "cancel":
 		if a.arg(1) == "" {
 			return errors.New("usage: licenserail import cancel <imp_...>")
@@ -95,7 +141,11 @@ func importLemonSqueezy(c *client, a args) error {
 		return errors.New("--run waits for the dry-run report before it asks; leave out --no-wait")
 	}
 	if a.bools["run"] && !a.bools["yes"] && (c.json || !stdinIsTerminal()) {
-		return errors.New("--run asks for confirmation after the report; add --yes when nobody can answer (scripts, agents, --json)")
+		return errors.New("--run asks for confirmation after the report and nobody can answer here (no terminal, or --json): add --yes to import without asking, or leave out --run for a dry run")
+	}
+	timeout, err := waitTimeout(a)
+	if err != nil {
+		return err
 	}
 	// The mapping is checked before Lemon Squeezy is called, so a typo doesn't cost an import start.
 	mapping, err := importMapping(c, a)
@@ -128,7 +178,7 @@ func importLemonSqueezy(c *client, a args) error {
 	if !c.json {
 		fmt.Fprintf(os.Stderr, "Dry run %s started: reading Lemon Squeezy (nothing is written yet).\n", id)
 	}
-	job, err = waitForImport(c, id, true)
+	job, err = waitForImport(c, id, true, timeout)
 	if err != nil {
 		return err
 	}
@@ -156,16 +206,16 @@ func importLemonSqueezy(c *client, a args) error {
 		fmt.Fprintf(os.Stderr, "\nImport these keys into %s? [y/N] ", where)
 		line, _ := bufio.NewReader(os.Stdin).ReadString('\n')
 		if strings.ToLower(strings.TrimSpace(line)) != "y" {
-			fmt.Fprintf(os.Stderr, "Not imported. The dry run %s waits for confirmation: licenserail import confirm %s\n", id, id)
-			return nil
+			// Declined or no answer (end of input) is an exit 1, as everywhere else the CLI asks [y/N].
+			return fmt.Errorf("not imported. The dry run %s waits for confirmation: licenserail import confirm %s", id, id)
 		}
 	}
-	return confirmImport(c, a, id, mapping)
+	return confirmImport(c, a, id, mapping, timeout)
 }
 
 // confirmImport sends the confirmation (always with both fields, so a repeat with --approval has the identical body) and,
 // with --wait (always after `import lemonsqueezy --run` in a terminal), follows the import to its end.
-func confirmImport(c *client, a args, id string, mapping map[string]string) error {
+func confirmImport(c *client, a args, id string, mapping map[string]string, timeout time.Duration) error {
 	if a.bools["keep-key"] && !c.json {
 		fmt.Fprintln(os.Stderr, "The Lemon Squeezy API key will be kept, encrypted, for live sync: it is used only to read license keys and their activations again when Lemon Squeezy sends an event. Disconnect deletes it.")
 	}
@@ -186,7 +236,7 @@ func confirmImport(c *client, a args, id string, mapping map[string]string) erro
 		}
 		return printImport(c, job, false)
 	}
-	job, err = waitForImport(c, id, false)
+	job, err = waitForImport(c, id, false, timeout)
 	if err != nil {
 		return err
 	}
@@ -221,7 +271,7 @@ func lemonSqueezyKey(a args) (string, error) {
 		return v, nil
 	}
 	if !stdinIsTerminal() {
-		return "", errors.New("no Lemon Squeezy API key: set LEMONSQUEEZY_API_KEY or pass --api-key")
+		return "", errors.New("no terminal to ask for the Lemon Squeezy API key: pass --api-key or set LEMONSQUEEZY_API_KEY")
 	}
 	fmt.Fprint(os.Stderr, "Lemon Squeezy API key (Settings → API in Lemon Squeezy; not shown while you type): ")
 	key, err := readSecret()
@@ -279,38 +329,119 @@ func importMapping(c *client, a args) (map[string]string, error) {
 
 var runnableImport = map[string]bool{"dry_run_pending": true, "import_pending": true, "running": true}
 
-// waitForImport polls until the import leaves the runnable statuses; progress goes to stderr (not with --json).
-func waitForImport(c *client, id string, dryRun bool) (map[string]interface{}, error) {
-	shown := ""
+// waitForImport polls until the import leaves the runnable statuses; progress goes to stderr (not with --json). A transient
+// error (429, 5xx, network) is retried with backoff (a 429's Retry-After is honoured); after timeout (0 = none) it gives up
+// with the id and the command that keeps following the import, which goes on running on the server.
+func waitForImport(c *client, id string, dryRun bool, timeout time.Duration) (map[string]interface{}, error) {
+	if c.cfg.Token == "" {
+		return nil, errors.New("not signed in: run `licenserail login`")
+	}
+	var deadline time.Time
+	if timeout > 0 {
+		deadline = now().Add(timeout)
+	}
+	shown, status, failures := "", "", 0
 	for {
 		job, err := c.do("GET", "/imports/"+id, nil)
+		var wait time.Duration
 		if err != nil {
-			return nil, err
-		}
-		status := fmt.Sprint(job["status"])
-		if !c.json {
-			if line := progressLine(job); line != shown {
-				fmt.Fprintf(os.Stderr, "\r%-78s", line)
-				shown = line
+			retryAfter, transient := transientError(err)
+			failures++
+			if !transient || failures > maxTransientFailures {
+				if !c.json && shown != "" {
+					fmt.Fprintln(os.Stderr)
+				}
+				return nil, err
 			}
+			wait = retryAfter
+			if wait == 0 {
+				wait = backoff(failures)
+			}
+			if !c.json {
+				line := fmt.Sprintf("can't read %s right now (%v); trying again in %s", id, err, wait.Round(time.Second))
+				fmt.Fprintf(os.Stderr, "\r%-78s\n", line)
+				shown = ""
+			}
+		} else {
+			failures = 0
+			status = fmt.Sprint(job["status"])
+			if !c.json {
+				if line := progressLine(job); line != shown {
+					fmt.Fprintf(os.Stderr, "\r%-78s", line)
+					shown = line
+				}
+			}
+			if !runnableImport[status] {
+				if !c.json && shown != "" {
+					fmt.Fprintln(os.Stderr)
+				}
+				switch status {
+				case "failed":
+					return job, fmt.Errorf("import %s failed: %v", id, firstNonEmpty(fmt.Sprint(job["error"]), "no reason given"))
+				case "cancelled":
+					return job, fmt.Errorf("import %s was cancelled", id)
+				}
+				if dryRun && status != "dry_run_ready" {
+					return job, fmt.Errorf("import %s is %s, not a finished dry run", id, status)
+				}
+				return job, nil
+			}
+			wait = pollInterval
 		}
-		if !runnableImport[status] {
+		if !deadline.IsZero() && now().Add(wait).After(deadline) {
 			if !c.json && shown != "" {
 				fmt.Fprintln(os.Stderr)
 			}
-			switch status {
-			case "failed":
-				return job, fmt.Errorf("import %s failed: %v", id, firstNonEmpty(fmt.Sprint(job["error"]), "no reason given"))
-			case "cancelled":
-				return job, fmt.Errorf("import %s was cancelled", id)
+			state := ""
+			if status != "" {
+				state = " is still " + status + " and"
 			}
-			if dryRun && status != "dry_run_ready" {
-				return job, fmt.Errorf("import %s is %s, not a finished dry run", id, status)
-			}
-			return job, nil
+			return nil, fmt.Errorf("stopped waiting after %s: import %s%s keeps running on the server. Check it with: licenserail import status %s --wait [--timeout 0]",
+				timeout, id, state, id)
 		}
-		time.Sleep(pollInterval)
+		sleep(wait)
 	}
+}
+
+// transientError says whether a failed read is worth repeating (429, 5xx, a network error or an unreadable answer) and how
+// long a 429 asked to wait.
+func transientError(err error) (time.Duration, bool) {
+	var ae *apiError
+	if !errors.As(err, &ae) {
+		return 0, true
+	}
+	if ae.Status == http.StatusTooManyRequests {
+		return retryAfter(ae.RetryAfter), true
+	}
+	return 0, ae.Status >= 500
+}
+
+func retryAfter(v string) time.Duration {
+	v = strings.TrimSpace(v)
+	if v == "" {
+		return 0
+	}
+	if n, err := strconv.Atoi(v); err == nil && n >= 0 {
+		return time.Duration(n) * time.Second
+	}
+	if t, err := http.ParseTime(v); err == nil {
+		if d := time.Until(t); d > 0 {
+			return d
+		}
+	}
+	return 0
+}
+
+// backoff doubles from the poll interval per failure in a row, up to maxRetryWait.
+func backoff(failures int) time.Duration {
+	d := pollInterval
+	for i := 1; i < failures && d < maxRetryWait; i++ {
+		d *= 2
+	}
+	if d > maxRetryWait {
+		d = maxRetryWait
+	}
+	return d
 }
 
 func progressLine(job map[string]interface{}) string {
