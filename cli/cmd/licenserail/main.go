@@ -86,7 +86,7 @@ type args struct {
 	bools  map[string]bool
 }
 
-var boolFlags = map[string]bool{"json": true, "help": true, "version": true, "yes": true, "live": true, "restricted": true, "floating": true, "pem": true, "agent": true, "clear-expiry": true, "no-wait": true, "ban": true}
+var boolFlags = map[string]bool{"json": true, "help": true, "version": true, "yes": true, "live": true, "restricted": true, "floating": true, "pem": true, "agent": true, "clear-expiry": true, "no-wait": true, "ban": true, "run": true, "dry-run": true, "keep-key": true, "wait": true}
 
 func parse(raw []string) args {
 	a := args{flags: map[string][]string{}, bools: map[string]bool{}}
@@ -319,6 +319,10 @@ func fail(err error) {
 			}
 			if er, ok := body["error"].(map[string]interface{}); ok {
 				er["status"] = ae.Status
+				var hint *approvalHint
+				if errors.As(err, &hint) {
+					er["retryCommand"] = hint.retry + " --approval " + fmt.Sprint(er["approvalId"])
+				}
 			}
 		}
 		out, _ := json.MarshalIndent(body, "", "  ")
@@ -327,6 +331,13 @@ func fail(err error) {
 			os.Exit(3)
 		}
 		os.Exit(1)
+	}
+	var hint *approvalHint
+	if errors.As(err, &hint) {
+		if er, ok := hint.err.Body["error"].(map[string]interface{}); ok {
+			fmt.Fprintf(os.Stderr, "This Live action needs a person's approval.\nApprove it here: %v\nThen run: %s --approval %v\n", er["approvalUrl"], hint.retry, er["approvalId"])
+			os.Exit(3)
+		}
 	}
 	if errors.As(err, &ae) {
 		if er, ok := ae.Body["error"].(map[string]interface{}); ok && (er["code"] == "approval_required" || er["code"] == "approval_pending") {
@@ -372,6 +383,11 @@ func usage() {
   events list [--type license.*] [--starting-after <id>] | tail
   keys list | create --name [--scope licenses:read --scope ...] [--agent] | delete <id>
   webhooks list | create --url <https://...> [--event license.* ...] | test <id> | deliveries <id> | delete <id>
+  import lemonsqueezy [--api-key <key>] [--dry-run] [--no-wait]   dry run: reads Lemon Squeezy, shows the report, writes nothing
+         lemonsqueezy --run [--map <variant>=<product|create> ...] [--map-file mapping.json] [--keep-key] [--yes]
+                     dry run, report, confirmation, then the import with progress (key: --api-key, LEMONSQUEEZY_API_KEY or a hidden prompt)
+         confirm <imp_...> [--map ...] [--map-file ...] [--keep-key] [--wait] | status <imp_...> [--wait] | list [--status s]
+         cancel <imp_...> | skipped <imp_...> (CSV)
   public-key [--pem]
   test activate [--product <code>] [--key <license-key>]   exits 1 when the activation fails
   init <dotnet|typescript|python|go|rust|java|swift|cpp|php> [--product <code>]
@@ -414,7 +430,7 @@ func main() {
 // knownFlags lists every flag some command reads. Anything else is refused instead of silently ignored, so a typo or an
 // unsupported option (say `products create --trial-day 7`) fails loudly.
 var knownFlags = map[string]bool{
-	"agent": true, "approval": true, "idempotency-key": true, "ban": true, "clear-expiry": true, "client": true, "code": true, "contact": true, "count": true,
+	"agent": true, "api-key": true, "dry-run": true, "keep-key": true, "map": true, "map-file": true, "run": true, "wait": true, "approval": true, "idempotency-key": true, "ban": true, "clear-expiry": true, "client": true, "code": true, "contact": true, "count": true,
 	"customer": true, "email": true, "event": true, "expires": true, "feature": true, "floating": true, "h": true, "help": true,
 	"json": true, "key": true, "kind": true, "lease-minutes": true, "license": true, "licensee": true, "limit": true, "live": true,
 	"login-id": true, "meta": true, "name": true, "no-wait": true, "notes": true, "offline-grace-days": true, "pem": true, "phone": true,

@@ -110,6 +110,8 @@ func run(c *client, cmd string, a args) error {
 			confirm(a, c.cfg, "Deleting a webhook endpoint")
 			return show(c, "DELETE", "/webhook-endpoints/"+a.arg(1), nil)
 		}
+	case "import":
+		return importCmd(c, a)
 	case "public-key":
 		r, err := c.do("GET", "/environment/public-key", nil)
 		if err != nil {

@@ -6,6 +6,14 @@ when they are released).
 
 ## Unreleased
 
+- CLI: `licenserail import lemonsqueezy` imports license keys, activations, customers and products from Lemon Squeezy through
+  the new `/api/v2/imports` (26007-187). A dry run always comes first and its report is shown; `--run` then asks (or takes
+  `--yes`) and imports with progress; `--map <variant>=<product id|code|create>` (repeatable) and `--map-file mapping.json`
+  choose the products, `--keep-key` keeps the Lemon Squeezy key for live sync. The key comes from `--api-key`,
+  `LEMONSQUEEZY_API_KEY` or a prompt that doesn't echo, and is never printed. Also `import confirm <id>`, `import status <id>
+  [--wait]`, `import list [--status]`, `import cancel <id>`, `import skipped <id>` (CSV). In Live an agent's confirmation needs
+  approval; the CLI prints the exact `import confirm ... --approval apr_...` to repeat (a plain rerun would start a new dry run)
+
 - CLI: a whole-number flag that isn't a number (`--seats abc`, `--lease-minutes 1x`, `--count`, `--trial-days`,
   `--offline-grace-days`) stops the command with an error; it used to be sent as 0, and `--seats 0` now means unlimited
   activations (26007-202); such a flag given without a number (`--seats` at the end, `--seats=`) is refused too instead
