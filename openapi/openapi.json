@@ -800,7 +800,7 @@
         "tags": [
           "licenses"
         ],
-        "summary": "Delete a license that was never activated",
+        "summary": "Delete a license and its devices",
         "operationId": "delete_license",
         "parameters": [
           {

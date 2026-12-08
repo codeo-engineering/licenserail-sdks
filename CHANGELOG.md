@@ -6,6 +6,7 @@ when they are released).
 
 ## Unreleased
 
+- OpenAPI: `delete_license` deletes a license and its devices, used or not (API change, Ek A #12)
 - CLI: `licenserail import lemonsqueezy` imports license keys, activations, customers and products from Lemon Squeezy through
   the new `/api/v2/imports` (26007-187). A dry run always comes first and its report is shown; `--run` then asks (or takes
   `--yes`) and imports with progress; `--map <variant>=<product id|code|create>` (repeatable) and `--map-file mapping.json`
