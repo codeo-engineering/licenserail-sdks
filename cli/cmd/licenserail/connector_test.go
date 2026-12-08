@@ -39,10 +39,10 @@ func TestConnectorStripeCommands(t *testing.T) {
 	}
 
 	// No terminal and no --yes: refused before the key is read or sent.
-	if err := runCmd("connector", "stripe", "connect", "--api-key", "rk_test_1"); err == nil || !strings.Contains(err.Error(), "--yes") {
+	if err := runCmd("connector", "stripe", "connect", "--api-key", "rk_test_1", "--yes"); err == nil || !strings.Contains(err.Error(), "--consent") {
 		t.Fatalf("want a consent error, got %v", err)
 	}
-	if err := runCmd("connector", "stripe", "connect", "--api-key", "rk_test_1", "--yes"); err != nil {
+	if err := runCmd("connector", "stripe", "connect", "--api-key", "rk_test_1", "--consent"); err != nil {
 		t.Fatal(err)
 	}
 	last := bodies[len(bodies)-1]

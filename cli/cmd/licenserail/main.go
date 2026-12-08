@@ -86,7 +86,7 @@ type args struct {
 	bools  map[string]bool
 }
 
-var boolFlags = map[string]bool{"json": true, "help": true, "version": true, "yes": true, "live": true, "restricted": true, "floating": true, "pem": true, "agent": true, "clear-expiry": true, "no-wait": true, "ban": true, "run": true, "dry-run": true, "keep-key": true, "wait": true}
+var boolFlags = map[string]bool{"json": true, "help": true, "version": true, "yes": true, "live": true, "restricted": true, "floating": true, "pem": true, "agent": true, "clear-expiry": true, "no-wait": true, "ban": true, "run": true, "dry-run": true, "keep-key": true, "wait": true, "consent": true}
 
 func parse(raw []string) args {
 	a := args{flags: map[string][]string{}, bools: map[string]bool{}}
@@ -390,8 +390,8 @@ func usage() {
          confirm <imp_...> [--map ...] [--map-file ...] [--keep-key] [--wait] | status <imp_...> [--wait] | list [--status s]
          waiting stops after --timeout (default 30m, 0 = no limit; e.g. 90s, 2h); the import keeps running on the server
          cancel <imp_...> | skipped <imp_...> (CSV)
-  connector stripe status | connect [--yes] | replace-key [--yes]   the Stripe restricted key is asked for without echo
-                   (--api-key or STRIPE_API_KEY also work); --yes accepts the consent text shown
+  connector stripe status | connect [--consent] | replace-key [--consent]   the Stripe restricted key is asked for without echo
+                   (STRIPE_API_KEY also works; --api-key can stay in shell history); --consent accepts the consent text shown
                    rotate-webhook | settings [--email-key true|false] [--refund-action suspend|revoke|none] | disconnect
                    prices | map <price_...> --product <product> [--seats N (0 = unlimited)] [--feature a ...] [--duration 12m]
                    unmap <price_...> | events [--status failed|needs_mapping|...] | retry <sce_...>
@@ -437,7 +437,7 @@ func main() {
 // knownFlags lists every flag some command reads. Anything else is refused instead of silently ignored, so a typo or an
 // unsupported option (say `products create --trial-day 7`) fails loudly.
 var knownFlags = map[string]bool{
-	"agent": true, "api-key": true, "duration": true, "email-key": true, "refund-action": true, "dry-run": true, "keep-key": true, "map": true, "map-file": true, "run": true, "wait": true, "timeout": true, "approval": true, "idempotency-key": true, "ban": true, "clear-expiry": true, "client": true, "code": true, "contact": true, "count": true,
+	"agent": true, "api-key": true, "consent": true, "duration": true, "email-key": true, "refund-action": true, "dry-run": true, "keep-key": true, "map": true, "map-file": true, "run": true, "wait": true, "timeout": true, "approval": true, "idempotency-key": true, "ban": true, "clear-expiry": true, "client": true, "code": true, "contact": true, "count": true,
 	"customer": true, "email": true, "event": true, "expires": true, "feature": true, "floating": true, "h": true, "help": true,
 	"json": true, "key": true, "kind": true, "lease-minutes": true, "license": true, "licensee": true, "limit": true, "live": true,
 	"login-id": true, "meta": true, "name": true, "no-wait": true, "notes": true, "offline-grace-days": true, "pem": true, "phone": true,

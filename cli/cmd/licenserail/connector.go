@@ -12,7 +12,7 @@ import (
 
 // The Stripe no-code connector (/api/v2/connectors/stripe, SC-5). The Stripe restricted key comes from --api-key,
 // STRIPE_API_KEY or a prompt that doesn't echo, and is never printed. Connecting needs the vendor's consent: the text is
-// shown and must be accepted (or --yes passed).
+// shown and must be accepted (or --consent passed; --yes only skips the Live confirmation).
 
 const stripeBase = "/connectors/stripe"
 
@@ -113,7 +113,7 @@ func connectorCmd(c *client, a args) error {
 	return fmt.Errorf("unknown connector stripe command %q (run `licenserail help`)", a.arg(1))
 }
 
-// stripeConsent shows the consent text and the key's permissions; --yes accepts it, otherwise a person types y.
+// stripeConsent shows the consent text and the key's permissions; --consent accepts it, otherwise a person types y.
 func stripeConsent(a args, state map[string]interface{}) error {
 	fmt.Fprintln(os.Stderr, state["consentText"])
 	if perms, ok := state["requiredPermissions"].([]interface{}); ok && len(perms) > 0 {
@@ -122,11 +122,11 @@ func stripeConsent(a args, state map[string]interface{}) error {
 			fmt.Fprintf(os.Stderr, "  - %v\n", p)
 		}
 	}
-	if a.bools["yes"] {
+	if a.bools["consent"] {
 		return nil
 	}
 	if !stdinIsTerminal() {
-		return errors.New("no terminal to ask for consent: pass --yes to accept the text above" + noTerminalHint())
+		return errors.New("no terminal to ask for consent: pass --consent to accept the text above" + noTerminalHint())
 	}
 	fmt.Fprint(os.Stderr, "Accept? [y/N] ")
 	line, _ := bufio.NewReader(os.Stdin).ReadString('\n')
@@ -139,6 +139,7 @@ func stripeConsent(a args, state map[string]interface{}) error {
 // stripeKey: --api-key, then STRIPE_API_KEY, then a prompt without echo.
 func stripeKey(a args) (string, error) {
 	if v := strings.TrimSpace(a.get("api-key")); v != "" {
+		fmt.Fprintln(os.Stderr, "Note: --api-key can stay in shell history and the process list; STRIPE_API_KEY or the prompt avoid that.")
 		return v, nil
 	}
 	if a.bools["api-key"] {
