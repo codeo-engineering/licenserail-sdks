@@ -112,6 +112,8 @@ func run(c *client, cmd string, a args) error {
 		}
 	case "import":
 		return importCmd(c, a)
+	case "connector", "connectors":
+		return connectorCmd(c, a)
 	case "public-key":
 		r, err := c.do("GET", "/environment/public-key", nil)
 		if err != nil {
