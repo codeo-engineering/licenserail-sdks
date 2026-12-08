@@ -6,7 +6,10 @@ when they are released).
 
 ## Unreleased
 
-- OpenAPI: `delete_license` deletes a license and its devices, used or not (API change, Ek A #12)
+Ships with the next CLI release:
+
+- CLI: `licenserail connector stripe` for the no-code Stripe connector: `status`, `connect` / `replace-key` (separate `--consent`, key from a hidden prompt; a warning when it is passed with `--api-key`), `rotate-webhook`, `settings`, `disconnect`, `prices`, `map` / `unmap`, `events`, `retry` (26007-252, 26007-258)
+
 - CLI: `licenserail import lemonsqueezy` imports license keys, activations, customers and products from Lemon Squeezy through
   the new `/api/v2/imports` (26007-187). A dry run always comes first and its report is shown; `--run` then asks (or takes
   `--yes`) and imports with progress; `--map <variant>=<product id|code|create>` (repeatable) and `--map-file mapping.json`
@@ -29,6 +32,13 @@ when they are released).
   `--offline-grace-days`) stops the command with an error; it used to be sent as 0, and `--seats 0` now means unlimited
   activations (26007-202); such a flag given without a number (`--seats` at the end, `--seats=`) is refused too instead
   of being ignored (26007-205)
+
+## Repository, 2026-12-08 (no package changes)
+
+- OpenAPI: `delete_license` deletes a license and its devices, used or not (API change, Ek A #12)
+- SECURITY.md: report vulnerabilities to security@licenserail.com or privately on GitHub (private vulnerability reporting is on); links the full policy
+- `.gitignore`: local `*.exe` builds
+- CHANGELOG: 0.1.8 lists the registries it is published on (it still said "none yet")
 
 ## 0.1.8 — 2026-12-04
 
