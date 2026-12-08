@@ -22,6 +22,10 @@ activate, refresh when due, deactivate, and floating leases with heartbeats. Ser
 required, never in an app) are in the .NET, TypeScript, Python packages; the others call `/api/v2` directly (see
 `openapi.json` of the API).
 
+## Security
+
+Report vulnerabilities to security@licenserail.com, not in public issues. See [SECURITY.md](SECURITY.md).
+
 ## Test vectors
 
 `test-vectors/` holds `tokens.json`, `fingerprint.json`, `match.json` and `evaluate.json`, generated from the reference
