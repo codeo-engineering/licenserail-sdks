@@ -32,7 +32,7 @@ when they are released).
 
 ## 0.1.8 — 2026-12-04
 
-Published: none yet.
+Published: npm (`@codeo-solutions/licenserail`, `-embedded`, `-youtrack`), PyPI, NuGet, crates.io, Maven Central (`com.licenserail:licenserail`), Packagist, Swift (licenserail-swift `0.1.8`), Go (`go/v0.1.8`), C++ (`v0.1.8`) and the CLI release (`cli/v0.1.8`); checked on the registries on 2026-12-08.
 
 - PHP (WordPress): the license, its history and the install id are stored in the site's options instead of `wp-content/uploads/licenserail`, which web servers often serve to anyone (exposing the license token); files left there by earlier versions are moved into options and deleted on first use, keeping the same device identity. `storageDir` still stores files where you choose
 - Swift and PHP: `startTrial` takes a device name like `activate` does (`startTrial(machineName:)`, `startTrial(?string $machineName)`); the computer's name stays the default
