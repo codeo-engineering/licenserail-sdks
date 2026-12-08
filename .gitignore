@@ -11,3 +11,6 @@ vendor/
 *.class
 # The CLI of licenserail-youtrack is source, not build output.
 !/youtrack/bin/
+
+# Local builds (e.g. go build in cli/)
+*.exe
