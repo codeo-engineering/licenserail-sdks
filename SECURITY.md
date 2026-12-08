@@ -2,7 +2,7 @@
 
 ## Reporting a vulnerability
 
-Please email **security@licenserail.com**. Don't open a public issue for an unfixed vulnerability.
+Please email **security@licenserail.com**, or report it privately on GitHub: this repository's **Security** tab, **Report a vulnerability**. Don't open a public issue for an unfixed vulnerability.
 
 Include the SDK or CLI and its version, steps to reproduce or a proof of concept, and the impact you see. We acknowledge
 reports within 3 business days (Monday to Friday) and give an initial assessment within 10 business days.
