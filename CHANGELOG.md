@@ -33,6 +33,10 @@ Ships with the next CLI release:
   activations (26007-202); such a flag given without a number (`--seats` at the end, `--seats=`) is refused too instead
   of being ignored (26007-205)
 
+## Repository, 2026-12-09 (no package changes)
+
+- OpenAPI: refreshed from the API (it was from 2026-11-27): adds `delete_trial` (deletes one keyless trial and its device data; agents need approval in Live, 26007-266) and every operation added since (trial extension, email trials, blocked addresses, borrowing and uses, copy to Live, imports, Stripe connector)
+
 ## Repository, 2026-12-08 (no package changes)
 
 - OpenAPI: `delete_license` deletes a license and its devices, used or not (API change, Ek A #12)
