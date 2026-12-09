@@ -32,7 +32,7 @@ await build({
   target: 'es2020',
   minify: false,
   legalComments: 'inline',
-  banner: { js: '// licenserail-embedded (MIT, Codeo Solutions Limited), bundled for YouTrack apps. Do not edit; update with licenserail-youtrack.' },
+  banner: { js: '// licenserail-embedded (MIT, Codeo Mühendislik ve Bilişim Teknolojileri Sanayi Ticaret Limited Şirketi), bundled for YouTrack apps. Do not edit; update with licenserail-youtrack.' },
   outfile: 'dist/app-files/licenserail-core.js',
 })
 console.log('dist/app-files ready')

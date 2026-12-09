@@ -6,6 +6,8 @@ when they are released).
 
 ## Unreleased
 
+- Copyright and author: the LICENSE files, package metadata (npm, NuGet, Maven, Composer, PyPI, crates.io), the YouTrack package README and the bundle banner name Codeo Mühendislik ve Bilişim Teknolojileri Sanayi Ticaret Limited Şirketi, the owner of LicenseRail, instead of Codeo Solutions Limited (YouTrack 26007-270). Takes effect on each package's next release
+
 Ships with the next CLI release:
 
 - CLI: `licenserail connector stripe` for the no-code Stripe connector: `status`, `connect` / `replace-key` (separate `--consent`, key from a hidden prompt; a warning when it is passed with `--api-key`), `rotate-webhook`, `settings`, `disconnect`, `prices`, `map` / `unmap`, `events`, `retry` (26007-252, 26007-258)

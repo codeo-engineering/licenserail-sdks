@@ -3,7 +3,7 @@
   "description": "LicenseRail client SDK: offline license verification, activation, refresh and floating leases (works in WordPress plugins).",
   "type": "library",
   "license": "MIT",
-  "authors": [{ "name": "Codeo Solutions Limited" }],
+  "authors": [{ "name": "Codeo Mühendislik ve Bilişim Teknolojileri Sanayi Ticaret Limited Şirketi" }],
   "require": { "php": ">=8.1", "ext-openssl": "*", "ext-json": "*" },
   "autoload": { "classmap": ["src/"] },
   "scripts": { "test": ["php tests/vectors.php", "php tests/rules.php"] }

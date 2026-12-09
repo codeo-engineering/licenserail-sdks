@@ -9,12 +9,12 @@
   <description>LicenseRail client SDK: offline license verification, activation, refresh and floating leases.</description>
   <url>https://licenserail.com</url>
   <licenses><license><name>MIT</name><url>https://opensource.org/license/mit</url></license></licenses>
-  <developers><developer><name>Codeo Solutions Limited</name><organization>Codeo Solutions Limited</organization></developer></developers>
+  <developers><developer><name>Codeo Mühendislik ve Bilişim Teknolojileri Sanayi Ticaret Limited Şirketi</name><organization>Codeo Mühendislik ve Bilişim Teknolojileri Sanayi Ticaret Limited Şirketi</organization></developer></developers>
   <scm>
     <url>https://github.com/codeo-engineering/licenserail-sdks</url>
     <connection>scm:git:https://github.com/codeo-engineering/licenserail-sdks.git</connection>
   </scm>
-  <organization><name>Codeo Solutions Limited</name></organization>
+  <organization><name>Codeo Mühendislik ve Bilişim Teknolojileri Sanayi Ticaret Limited Şirketi</name></organization>
   <properties>
     <maven.compiler.release>17</maven.compiler.release>
     <project.build.sourceEncoding>UTF-8</project.build.sourceEncoding>

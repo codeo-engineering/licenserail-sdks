@@ -4,7 +4,7 @@
   "description": "LicenseRail client core for apps inside a host platform (YouTrack apps, browser extensions, web apps): offline ES256 verification without WebCrypto, installation identity, activation, trials. No dependencies.",
   "license": "MIT",
   "publishConfig": { "access": "public" },
-  "author": "Codeo Solutions Limited",
+  "author": "Codeo Mühendislik ve Bilişim Teknolojileri Sanayi Ticaret Limited Şirketi",
   "homepage": "https://licenserail.com",
   "repository": { "type": "git", "url": "git+https://github.com/codeo-engineering/licenserail-sdks.git", "directory": "embedded" },
   "type": "module",

@@ -99,7 +99,7 @@ other SDKs).
 ## Marketplace listing
 
 JetBrains asks you to disclose calls to a license server. Suggested text: *"The app contacts LicenseRail
-(api.licenserail.com), operated by Codeo Solutions Limited, to activate and verify its license. It sends the license key,
+(api.licenserail.com), operated by Codeo Mühendislik ve Bilişim Teknolojileri Sanayi Ticaret Limited Şirketi, to activate and verify its license. It sends the license key,
 the app version, the number of users of this YouTrack instance, and a hashed identifier of the instance."* Link your
 privacy policy, and use a custom license (EULA) rather than an open-source one; see the end-user license template in the
 LicenseRail docs.
