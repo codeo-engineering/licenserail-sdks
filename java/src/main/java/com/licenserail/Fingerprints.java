@@ -45,30 +45,67 @@ public final class Fingerprints {
             Licensing.hashComponent(vendor, product, "host", androidModel() != null ? androidModel() : "android"), Licensing.UNAVAILABLE, "android");
     }
 
-    public static Licensing.Fingerprint collect(String vendor, String product) {
-        String os = System.getProperty("os.name", "").toLowerCase(Locale.ROOT);
-        String machine, disk, host = hostName(), board;
+    public static Licensing.Fingerprint collect(String vendor, String product) { return collect(vendor, product, true, true); }
+
+    /**
+     * Like {@link #collect(String, String)}; with {@code includeDiskId} or {@code includeBoardId} false that identifier isn't
+     * collected or sent (no command runs and no file is read just for it; on macOS the system query that gives the serial number
+     * also returns the board ID, and it is discarded) and {@link Licensing#UNAVAILABLE} is sent in its place (see
+     * {@link LicenseOptions.Builder#includeDiskId}).
+     */
+    public static Licensing.Fingerprint collect(String vendor, String product, boolean includeDiskId, boolean includeBoardId) {
+        return collect(vendor, product, includeDiskId, includeBoardId, sources);
+    }
+
+    /** The commands, files, host name and OS name fingerprint collection uses; tests pass (or install) fakes. */
+    interface Sources {
+        /** Output of a command, stderr merged, exit code ignored; null when it can't run. */
+        String run(String... cmd);
+        /** Like {@link #run(String...)}, but stderr is discarded and a non-zero exit code gives null. */
+        String runChecked(String... cmd);
+        /** A file's trimmed content; null when missing, unreadable or empty. */
+        String file(String path);
+        String hostName();
+        /** The os.name system property, lower case. */
+        String osName();
+    }
+
+    static final Sources SYSTEM = new Sources() {
+        @Override public String run(String... cmd) { return Fingerprints.run(cmd); }
+        @Override public String runChecked(String... cmd) { return Fingerprints.runChecked(cmd); }
+        @Override public String file(String path) { return Fingerprints.file(path); }
+        @Override public String hostName() { return Fingerprints.hostName(); }
+        @Override public String osName() { return System.getProperty("os.name", "").toLowerCase(Locale.ROOT); }
+    };
+
+    /** What {@link #collect(String, String, boolean, boolean)} uses (and so the client); tests replace it. */
+    static volatile Sources sources = SYSTEM;
+
+    static Licensing.Fingerprint collect(String vendor, String product, boolean includeDiskId, boolean includeBoardId, Sources src) {
+        String os = src.osName();
+        String machine, disk, host = src.hostName(), board;
         String osName;
         if (os.contains("win")) {
-            machine = find(run("reg", "query", "HKLM\\SOFTWARE\\Microsoft\\Cryptography", "/v", "MachineGuid", "/reg:64"), "MachineGuid\\s+REG_SZ\\s+(\\S+)");
-            disk = volumeSerial("C:");
+            machine = find(src.run("reg", "query", "HKLM\\SOFTWARE\\Microsoft\\Cryptography", "/v", "MachineGuid", "/reg:64"), "MachineGuid\\s+REG_SZ\\s+(\\S+)");
+            disk = includeDiskId ? volumeSerial(src, "C:") : null;
             // Windows on another drive without a C: volume: the system drive. C: stays first, so no existing value changes.
             String systemDrive = System.getenv("SystemDrive");
-            if (disk == null && systemDrive != null && !systemDrive.trim().isEmpty() && !systemDrive.trim().equalsIgnoreCase("C:"))
-                disk = volumeSerial(systemDrive.trim());
-            board = nz(run("powershell", "-NoProfile", "-Command", "(Get-CimInstance Win32_ComputerSystemProduct).UUID")).trim();
+            if (includeDiskId && disk == null && systemDrive != null && !systemDrive.trim().isEmpty() && !systemDrive.trim().equalsIgnoreCase("C:"))
+                disk = volumeSerial(src, systemDrive.trim());
+            board = !includeBoardId ? null : nz(src.run("powershell", "-NoProfile", "-Command", "(Get-CimInstance Win32_ComputerSystemProduct).UUID")).trim();
             osName = "windows";
         } else if (os.contains("mac")) {
-            String io = nz(run("ioreg", "-rd1", "-c", "IOPlatformExpertDevice"));
+            // Also gives the machine id (serial number), so it runs with the board ID off too; the UUID in it is then discarded.
+            String io = nz(src.run("ioreg", "-rd1", "-c", "IOPlatformExpertDevice"));
             machine = find(io, "\"IOPlatformSerialNumber\"\\s*=\\s*\"([^\"]+)\"");
-            board = find(io, "\"IOPlatformUUID\"\\s*=\\s*\"([^\"]+)\"");
-            disk = find(run("diskutil", "info", "/"), "Volume UUID:\\s*([0-9A-F-]+)");
+            board = !includeBoardId ? null : find(io, "\"IOPlatformUUID\"\\s*=\\s*\"([^\"]+)\"");
+            disk = !includeDiskId ? null : find(src.run("diskutil", "info", "/"), "Volume UUID:\\s*([0-9A-F-]+)");
             osName = "macos";
         } else {
-            machine = file("/etc/machine-id");
-            if (machine == null) machine = file("/var/lib/dbus/machine-id");
-            disk = linuxRootFilesystemUuid();
-            board = file("/sys/class/dmi/id/product_uuid");
+            machine = src.file("/etc/machine-id");
+            if (machine == null) machine = src.file("/var/lib/dbus/machine-id");
+            disk = includeDiskId ? linuxRootFilesystemUuid(src) : null;
+            board = includeBoardId ? src.file("/sys/class/dmi/id/product_uuid") : null;
             osName = "linux";
         }
         if (board != null && board.replace("-", "").matches("(?i)[0F]*")) board = null;
@@ -77,8 +114,8 @@ public final class Fingerprints {
     }
 
     /** The serial number of a Windows volume ("vol C:"), as 8 upper-case hex digits; null when it can't be read. */
-    private static String volumeSerial(String drive) {
-        Matcher m = Pattern.compile("([0-9A-F]{4})-([0-9A-F]{4})", Pattern.CASE_INSENSITIVE).matcher(nz(run("cmd", "/c", "vol", drive)));
+    private static String volumeSerial(Sources src, String drive) {
+        Matcher m = Pattern.compile("([0-9A-F]{4})-([0-9A-F]{4})", Pattern.CASE_INSENSITIVE).matcher(nz(src.run("cmd", "/c", "vol", drive)));
         return m.find() ? (m.group(1) + m.group(2)).toUpperCase(Locale.ROOT) : null;
     }
 
@@ -86,8 +123,8 @@ public final class Fingerprints {
      * Linux: the filesystem UUID of the root mount, the same source as the Go and .NET SDKs (the device of "/" in
      * /proc/self/mountinfo, then {@code blkid -s UUID -o value <device>}; stdout only, nothing on a non-zero exit).
      */
-    static String linuxRootFilesystemUuid() {
-        return rootDeviceUuid(file("/proc/self/mountinfo"), dev -> runChecked("blkid", "-s", "UUID", "-o", "value", dev));
+    static String linuxRootFilesystemUuid(Sources src) {
+        return rootDeviceUuid(src.file("/proc/self/mountinfo"), dev -> src.runChecked("blkid", "-s", "UUID", "-o", "value", dev));
     }
 
     /** The UUID of the device mounted at "/" in {@code mountinfo}, read with {@code blkid}; null when either has nothing. */

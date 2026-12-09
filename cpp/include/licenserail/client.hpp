@@ -40,6 +40,23 @@ struct Options {
     bool detect_virtual_machine = true;
     /// true: check() doesn't print the test-license warning (otherwise once per process, on stderr).
     bool suppress_test_license_warning = false;
+    /// false: no device name is sent with activations, checkouts and trials unless the app passes one (activate()'s
+    /// machine_name or Options::machine_name; start_trial() takes no name of its own); the dashboard then shows a new device as
+    /// "Unknown" (a device already registered keeps the name it had). true: "Device" when none is passed.
+    bool send_machine_name = true;
+    /// false: the disk id is not read (no command runs and no file is read for it) and is sent as the placeholder "none"
+    /// (kUnavailable). Decide before you ship: turning the board id off on a device that is already activated (or turning either
+    /// one off under the strict matching strategy) makes it stop matching (wrong_machine); deactivate first, then activate again.
+    /// With the disk id off and no board id (include_board_id false too, or one the device can't read, e.g. Linux without root),
+    /// the device is identified only by machine id and host name; if either is missing, activation fails with
+    /// device_not_identified. No effect when `fingerprint` is set.
+    bool include_disk_id = true;
+    /// false: the board (hardware) id isn't collected or sent (on macOS the system query that gives the serial number also returns
+    /// it, and the SDK discards it) and is sent as "none". Decide before you ship: turning the board id off on a device that is
+    /// already activated (or turning either one off under the strict matching strategy) makes it stop matching (wrong_machine);
+    /// deactivate first, then activate again. With the disk id off too, the device is identified only by machine id and host name
+    /// (see include_disk_id). No effect when `fingerprint` is set.
+    bool include_board_id = true;
 };
 
 struct ActivationResult {
@@ -70,6 +87,10 @@ std::string error_message(const std::string& code, const std::string& server_mes
 
 /// Hashed device fingerprint (Windows, macOS, Linux).
 Fingerprint collect_fingerprint(const std::string& vendor, const std::string& product);
+/// The same, but with include_disk_id / include_board_id false that identifier isn't collected or sent (no command runs and no file
+/// is read just for it; on macOS the system query that gives the serial number also returns the board id, and it is discarded) and
+/// is sent as kUnavailable ("none"). See Options::include_disk_id.
+Fingerprint collect_fingerprint(const std::string& vendor, const std::string& product, bool include_disk_id, bool include_board_id);
 
 /// Best effort, no admin rights: Windows Win32_ComputerSystem manufacturer/model (PowerShell without a console window, killed after
 /// 5 s), Linux DMI vendor/product, the cpuinfo hypervisor flag and container markers (WSL is not virtual), macOS kern.hv_vmm_present.
@@ -125,6 +146,12 @@ public:
     void warm_up_virtual_machine_detection();
     /// Overrides detection after construction (the C ABI uses it); empty = send nothing.
     void set_virtual_machine(std::optional<bool> value) { virtual_machine_ = value; virtual_machine_checked_ = true; }
+    /// Options::send_machine_name after construction (the C ABI uses it).
+    void set_send_machine_name(bool value) { options_.send_machine_name = value; }
+    /// Options::include_disk_id / include_board_id after construction (the C ABI uses them); the fingerprint is collected again on
+    /// its next use. No effect when Options::fingerprint is set.
+    void set_include_disk_id(bool value) { options_.include_disk_id = value; if (!options_.fingerprint) fp_.reset(); }
+    void set_include_board_id(bool value) { options_.include_board_id = value; if (!options_.fingerprint) fp_.reset(); }
 
     const std::optional<Payload>& license() const { return license_; }
     const std::string& last_server_message() const { return last_server_message_; }

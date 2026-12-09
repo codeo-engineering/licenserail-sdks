@@ -25,7 +25,32 @@ public sealed class LicenseClientOptions
     /// <summary>Refresh online on every check (default: only when the token says it is due).</summary>
     public bool RefreshOnStartup { get; init; }
     public TimeSpan RequestTimeout { get; init; } = TimeSpan.FromSeconds(10);
+    /// <summary>The device name sent with activations, floating checkouts and trials (a name passed to <see cref="LicenseClient.ActivateAsync"/> wins).</summary>
     public string? MachineName { get; init; }
+    /// <summary>
+    /// Send the computer's host name as the device name when the app passes none (default true). false: no device name is sent
+    /// unless the app passes one (<see cref="MachineName"/>, or the <c>machineName</c> argument of <see cref="LicenseClient.ActivateAsync"/>);
+    /// the dashboard then shows a new device as "Unknown" (a device already registered keeps the name it had).
+    /// </summary>
+    public bool SendMachineName { get; init; } = true;
+    /// <summary>
+    /// Read the disk identifier for the device fingerprint (default true). false: it isn't read (no command runs and no file is read
+    /// for it) and the fingerprint's <c>diskId</c> is "none". Decide before you ship: turning the board ID off on a device that is
+    /// already activated (or turning either one off under the strict matching strategy) makes it stop matching (wrong_machine);
+    /// deactivate first, then activate again. With the disk ID off and no board ID (<see cref="IncludeBoardId"/> off too, or one the
+    /// device can't read, e.g. Linux without root), the device is identified only by machine ID and host name; if either is missing,
+    /// activation fails with device_not_identified. No effect when the app supplies its own fingerprint.
+    /// </summary>
+    public bool IncludeDiskId { get; init; } = true;
+    /// <summary>
+    /// Read the board (hardware UUID) identifier for the device fingerprint (default true). false: it isn't collected or sent (on
+    /// macOS the system query that gives the serial number also returns it, and the SDK discards it) and the fingerprint's
+    /// <c>boardId</c> is "none". Decide before you ship: turning the board ID off on a device that is already activated (or turning
+    /// either one off under the strict matching strategy) makes it stop matching (wrong_machine); deactivate first, then activate
+    /// again. With the disk ID off too, the device is identified only by machine ID and host name (see <see cref="IncludeDiskId"/>).
+    /// No effect when the app supplies its own fingerprint.
+    /// </summary>
+    public bool IncludeBoardId { get; init; } = true;
     /// <summary>Overrides virtual machine detection with this answer.</summary>
     public bool? VirtualMachine { get; init; }
     /// <summary>Detect virtual machines and containers and send the result (default true). false: <c>virtualMachine</c> is not sent.</summary>
@@ -134,11 +159,15 @@ public sealed class LicenseClient : IDisposable
 
     /// <summary>For tests: also a custom virtual machine detector.</summary>
     public LicenseClient(LicenseClientOptions options, Func<MachineFingerprint>? fingerprint, TimeProvider? clock, HttpMessageHandler? handler,
-        Func<bool>? virtualMachine)
+        Func<bool>? virtualMachine) : this(options, fingerprint, clock, handler, virtualMachine, Fingerprints.Collect) { }
+
+    /// <summary>For tests: also the fingerprint collector (vendor, product, includeDiskId, includeBoardId) used when no fingerprint is given.</summary>
+    internal LicenseClient(LicenseClientOptions options, Func<MachineFingerprint>? fingerprint, TimeProvider? clock, HttpMessageHandler? handler,
+        Func<bool>? virtualMachine, Func<string, string, bool, bool, MachineFingerprint> collect)
     {
         _options = options;
         _key = LicenseToken.ImportKey(options.PublicKeyPem);
-        _fingerprint = new(fingerprint ?? (() => Fingerprints.Collect(options.Vendor, options.Product)));
+        _fingerprint = new(fingerprint ?? (() => collect(options.Vendor, options.Product, options.IncludeDiskId, options.IncludeBoardId)));
         _detectVirtualMachine = virtualMachine is null ? VirtualMachines.DetectAsync : () => Task.FromResult<bool?>(virtualMachine());
         _clock = clock ?? TimeProvider.System;
         _http = handler is null ? new HttpClient() : new HttpClient(handler, disposeHandler: false);
@@ -197,6 +226,10 @@ public sealed class LicenseClient : IDisposable
 
     /// <summary>The device clock (UTC) sent as <c>clientTime</c>; the server refuses requests whose clock is too far off.</summary>
     private DateTimeOffset ClientTime => _clock.GetUtcNow().ToUniversalTime();
+
+    /// <summary>The device name sent as <c>machineName</c>: the app's own name, else the host name unless <see cref="LicenseClientOptions.SendMachineName"/> is off (then null).</summary>
+    private string? MachineNameField(string? name) =>
+        name ?? _options.MachineName ?? (_options.SendMachineName ? Environment.MachineName : null);
 
     /// <summary>Offline evaluation only.</summary>
     public LicenseState EvaluateLocal()
@@ -257,7 +290,7 @@ public sealed class LicenseClient : IDisposable
         var body = new
         {
             licenseKey = licenseKey.Trim(), product = _options.Product, fingerprint = _fingerprint.Value,
-            machineName = machineName ?? _options.MachineName ?? Environment.MachineName, appVersion = _options.AppVersion,
+            machineName = MachineNameField(machineName), appVersion = _options.AppVersion,
             virtualMachine, clientTime = ClientTime,
         };
         try
@@ -296,7 +329,7 @@ public sealed class LicenseClient : IDisposable
         var body = new
         {
             keyId = _options.KeyId, product = _options.Product, fingerprint = _fingerprint.Value,
-            machineName = _options.MachineName ?? Environment.MachineName, appVersion = _options.AppVersion,
+            machineName = MachineNameField(null), appVersion = _options.AppVersion,
             virtualMachine, clientTime = ClientTime,
         };
         try

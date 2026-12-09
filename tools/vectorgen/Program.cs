@@ -136,6 +136,8 @@ var matchCases = new (string Name, MachineFingerprint R, MachineFingerprint P)[]
     ("os case-insensitive", M("a", "b", "c", "d", "Windows"), M("a", "b", "c", "d", "windows")),
     ("legacy registered without os matches presented os", M("a", "b", "c", "d"), M("a", "b", "c", "d", "windows")),
     ("empty string never matches", M("", "b", "c", "none"), M("", "y", "c", "none")),
+    ("disk and board left out: machine and host match", M("a", "none", "c", "none"), M("a", "none", "c", "none")),
+    ("disk and board left out: machine alone is not enough", M("a", "none", "c", "none"), M("a", "none", "z", "none")),
 };
 Write("match.json", new
 {

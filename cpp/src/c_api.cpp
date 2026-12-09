@@ -118,6 +118,18 @@ void licenserail_set_virtual_machine(licenserail_client* c, int value) {
     if (c) c->client.set_virtual_machine(value < 0 ? std::nullopt : std::optional<bool>(value != 0));
 }
 
+void licenserail_set_send_machine_name(licenserail_client* c, int value) {
+    if (c) c->client.set_send_machine_name(value != 0);
+}
+
+void licenserail_set_include_disk_id(licenserail_client* c, int value) {
+    if (c) c->client.set_include_disk_id(value != 0);
+}
+
+void licenserail_set_include_board_id(licenserail_client* c, int value) {
+    if (c) c->client.set_include_board_id(value != 0);
+}
+
 int licenserail_is_trial(licenserail_client* c) { return c && c->client.license() && c->client.license()->is_trial() ? 1 : 0; }
 int licenserail_is_expired(licenserail_client* c) { return c && c->client.license() && c->client.license()->expired ? 1 : 0; }
 int licenserail_in_grace(licenserail_client* c) { return c && c->client.license() && c->client.license()->in_grace() ? 1 : 0; }

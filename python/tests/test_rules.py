@@ -1,6 +1,7 @@
 import base64
 import json
 import pathlib
+import socket
 import sys
 import tempfile
 import threading
@@ -8,6 +9,7 @@ import time
 import unittest
 from datetime import datetime, timedelta, timezone
 from http.server import BaseHTTPRequestHandler, HTTPServer
+from unittest import mock
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1] / "src"))
 
@@ -17,7 +19,9 @@ from cryptography.hazmat.primitives.asymmetric.utils import decode_dss_signature
 
 from licenserail import License, LicenseClient  # noqa: E402
 from licenserail.client import ERROR_MESSAGES, EXPIRED_RETRY, _parse_retry_after, error_message  # noqa: E402
-from licenserail.core import Fingerprint, compare_versions, evaluate, is_version  # noqa: E402
+from licenserail import client as client_module  # noqa: E402
+from licenserail.client import collect_fingerprint  # noqa: E402
+from licenserail.core import UNAVAILABLE, Fingerprint, compare_versions, evaluate, is_version  # noqa: E402
 from licenserail import virtualization  # noqa: E402
 from licenserail.virtualization import (  # noqa: E402
     cgroup_is_container, cpuinfo_has_hypervisor, is_vm_vendor, is_wsl, linux_is_virtual, parse_windows_system, sysctl_is_vm,
@@ -205,8 +209,9 @@ class Requests(unittest.TestCase):
 
     def client(self, **kw):
         kw.setdefault("virtual_machine", True)
+        kw.setdefault("machine_name", "PC")
         return LicenseClient(self.server.url, "ten_x", "app", PEM, storage_dir=self.dir.name, app_version="1.2.0", fingerprint=lambda: FP,
-                             now=lambda: self.clock[0], machine_name="PC", key_id="kid_1", **kw)
+                             now=lambda: self.clock[0], key_id="kid_1", **kw)
 
     def test_activate_body(self):
         self.server.responses["/api/client/v2/activate"] = (200, {"token": sign(payload())})
@@ -252,6 +257,21 @@ class Requests(unittest.TestCase):
         self.assertEqual(len(self.server.requests), 1)
         self.assertTrue(c.deactivate().success)  # local only
         self.assertEqual(len(self.server.requests), 1)
+
+    def test_send_machine_name_off(self):
+        self.server.responses["/api/client/v2/activate"] = (200, {"token": sign(payload())})
+        self.server.responses["/api/client/v2/trial"] = (200, {"token": sign(payload(kind="trial", trial=True, licenseKey=""))})
+        off = self.client(machine_name=None, send_machine_name=False)
+        off.activate("K-1")
+        self.assertNotIn("machineName", self.server.last("/api/client/v2/activate"))  # no host name
+        off.start_trial()
+        self.assertNotIn("machineName", self.server.last("/api/client/v2/trial"))
+        off.activate("K-1", machine_name="Desk")  # a name the app passes is still sent
+        self.assertEqual(self.server.last("/api/client/v2/activate")["machineName"], "Desk")
+        self.client(send_machine_name=False).start_trial()  # machine_name="PC" option
+        self.assertEqual(self.server.last("/api/client/v2/trial")["machineName"], "PC")
+        self.client(machine_name=None).activate("K-1")  # default: the host name
+        self.assertEqual(self.server.last("/api/client/v2/activate")["machineName"], socket.gethostname())
 
     def test_trial_needs_key_id(self):
         r = LicenseClient(self.server.url, "ten_x", "app", PEM, storage_dir=self.dir.name, fingerprint=lambda: FP).start_trial()
@@ -604,6 +624,56 @@ class BackgroundProbe(unittest.TestCase):
         LicenseClient(self.server.url, "ten_x", "app", PEM, storage_dir=self.dir.name, fingerprint=lambda: FP,
                       detect_virtual_machine=False).warm_up_virtual_machine_detection()
         self.assertIsNone(virtualization._probe.thread)
+
+
+class FingerprintCollection(unittest.TestCase):
+    COMMANDS = {
+        "reg": "    MachineGuid    REG_SZ    abc-123",
+        "cmd": " Volume Serial Number is ABCD-1234",
+        "powershell": "4C4C4544-0031-3510-8052-B4C04F333232",
+        "ioreg": '"IOPlatformSerialNumber" = "C02X"\n"IOPlatformUUID" = "4C4C4544-0031-3510-8052-B4C04F333232"',
+        "diskutil": "Volume UUID: 1234ABCD-0000-1111-2222-333344445555",
+        "scutil": "mac",
+        "blkid": "1234abcd-0000",
+    }
+    FILES = {
+        "/etc/machine-id": "mid",
+        "/proc/self/mountinfo": "36 35 98:0 / / rw - ext4 /dev/sda1 rw",
+        "/sys/class/dmi/id/product_uuid": "4C4C4544-0031-3510-8052-B4C04F333232",
+    }
+    DISK_OR_BOARD = {"cmd", "diskutil", "blkid", "powershell", "/proc/self/mountinfo", "/sys/class/dmi/id/product_uuid"}
+
+    def collect(self, **kw):
+        touched = []
+
+        def run(cmd):
+            touched.append(cmd[0])
+            return self.COMMANDS.get(cmd[0])
+
+        def read(path):
+            touched.append(path)
+            return self.FILES.get(path)
+
+        with mock.patch.object(client_module, "_run", run), mock.patch.object(client_module, "_read", read):
+            return collect_fingerprint("ten_x", "app", **kw), touched
+
+    def test_disk_and_board_can_be_left_out(self):
+        everything, _ = self.collect()
+        self.assertNotEqual(everything.disk_id, UNAVAILABLE)
+        self.assertNotEqual(everything.board_id, UNAVAILABLE)
+        none, touched = self.collect(include_disk_id=False, include_board_id=False)
+        self.assertEqual((none.disk_id, none.board_id), (UNAVAILABLE, UNAVAILABLE))
+        self.assertEqual((none.machine_id, none.host_name), (everything.machine_id, everything.host_name))
+        self.assertFalse(self.DISK_OR_BOARD & set(touched), touched)  # nothing run or read just for them
+        no_disk, _ = self.collect(include_disk_id=False)
+        self.assertEqual((no_disk.disk_id, no_disk.board_id), (UNAVAILABLE, everything.board_id))
+        no_board, _ = self.collect(include_board_id=False)
+        self.assertEqual((no_board.disk_id, no_board.board_id), (everything.disk_id, UNAVAILABLE))
+
+    def test_client_passes_the_options(self):
+        with mock.patch.object(client_module, "collect_fingerprint", return_value=FP) as collect:
+            LicenseClient("https://x", "ten_x", "app", PEM, include_disk_id=False, include_board_id=False).fingerprint
+        collect.assert_called_once_with("ten_x", "app", False, False)
 
 
 class ErrorMessages(unittest.TestCase):

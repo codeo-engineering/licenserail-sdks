@@ -53,6 +53,18 @@ int licenserail_virtual_machine(licenserail_client* client);
 void licenserail_warm_up_virtual_machine_detection(licenserail_client* client);
 /* Overrides detection: 1 or 0 is sent as virtualMachine, -1 sends nothing. */
 void licenserail_set_virtual_machine(licenserail_client* client, int value);
+/* 0: no device name is sent, and the dashboard shows a new device as "Unknown" (a device already registered keeps the name it had;
+   the C ABI can't pass a name, so from C none is ever sent); 1 (default): "Device". */
+void licenserail_set_send_machine_name(licenserail_client* client, int value);
+/* 0: the disk id / board id isn't collected or sent and is sent as "none" (on macOS the system query that gives the serial number
+   also returns the board id, and it is discarded); 1 (default): collected. Set right after licenserail_create, before
+   licenserail_check or licenserail_activate (check already collects the fingerprint when a license is stored). Decide before you
+   ship: turning the board id off on a device that is already activated (or turning either one off under the strict matching
+   strategy) makes it stop matching (wrong_machine); deactivate first, then activate again. With the disk id off and no board id
+   (the board id off too, or one the device can't read, e.g. Linux without root), the device is identified only by machine id and
+   host name; if either is missing, activation fails with device_not_identified. */
+void licenserail_set_include_disk_id(licenserail_client* client, int value);
+void licenserail_set_include_board_id(licenserail_client* client, int value);
 /* License rules of the current license: 1/0. */
 int licenserail_is_trial(licenserail_client* client);
 int licenserail_is_expired(licenserail_client* client);

@@ -111,7 +111,7 @@ public final class LicenseClient {
             : Paths.get(System.getProperty("user.home"), ".licenserail", options.product());
         this.fingerprintSupplier = options.fingerprint() != null ? options.fingerprint()
             : Fingerprints.isAndroid() ? () -> Fingerprints.android(options.vendor(), options.product(), dir)
-            : () -> Fingerprints.collect(options.vendor(), options.product());
+            : () -> Fingerprints.collect(options.vendor(), options.product(), options.includeDiskId(), options.includeBoardId());
         // Never probes here (docs/saas/license-rules.md, "When"): the virtual machine probe starts the first time virtualMachine() is
         // needed (activate, checkout, trial) or at warmUpVirtualMachineDetection(), once per process.
     }
@@ -213,7 +213,8 @@ public final class LicenseClient {
         body.put("licenseKey", licenseKey.trim());
         body.put("product", options.product());
         body.put("fingerprint", fingerprint().toMap());
-        body.put("machineName", machineName());
+        String name = machineName();
+        if (name != null) body.put("machineName", name);
         body.put("appVersion", options.appVersion());
         if (virtualMachine() != null) body.put("virtualMachine", virtualMachine());
         body.put("clientTime", clientTime());
@@ -339,7 +340,8 @@ public final class LicenseClient {
         body.put("keyId", options.keyId());
         body.put("product", options.product());
         body.put("fingerprint", fingerprint().toMap());
-        body.put("machineName", machineName());
+        String name = machineName();
+        if (name != null) body.put("machineName", name);
         body.put("appVersion", options.appVersion());
         if (virtualMachine() != null) body.put("virtualMachine", virtualMachine());
         body.put("clientTime", clientTime());
@@ -431,8 +433,10 @@ public final class LicenseClient {
 
     public UseResult consume() { return consume(1); }
 
+    /** The device name to send: the machineName option, else (unless sendMachineName is off: null, not sent) the model or host name. */
     private String machineName() {
         if (options.machineName() != null) return options.machineName();
+        if (!options.sendMachineName()) return null;
         if (Fingerprints.isAndroid()) { String model = Fingerprints.androidModel(); return model != null ? model : "Android"; }
         try { return InetAddress.getLocalHost().getHostName(); }
         catch (IOException e) { return "Unknown"; }

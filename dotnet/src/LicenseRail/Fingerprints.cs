@@ -19,47 +19,72 @@ public static partial class Fingerprints
         return Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes($"{vendor}:{product}:{part}:{raw.Trim().ToUpperInvariant()}"))).ToLowerInvariant();
     }
 
-    public static MachineFingerprint Collect(string vendor, string product)
+    public static MachineFingerprint Collect(string vendor, string product) => Collect(vendor, product, true, true);
+
+    /// <summary>
+    /// Like <see cref="Collect(string, string)"/>; with <paramref name="includeDiskId"/> or <paramref name="includeBoardId"/> false that
+    /// identifier isn't collected or sent (no command runs and no file is read just for it; on macOS the system query that gives the
+    /// serial number also returns the board ID, and it is discarded) and its part is <see cref="MachineFingerprint.Unavailable"/>.
+    /// </summary>
+    public static MachineFingerprint Collect(string vendor, string product, bool includeDiskId, bool includeBoardId) =>
+        Collect(vendor, product, includeDiskId, includeBoardId, Run, ReadFirst);
+
+    /// <summary>For tests: a custom command runner (file, arguments) and file reader (first readable path).</summary>
+    internal static MachineFingerprint Collect(string vendor, string product, bool includeDiskId, bool includeBoardId,
+        Func<string, string, string?> run, Func<string[], string?> read)
     {
         (string? machine, string? disk, string? host, string? board, string os) =
-            OperatingSystem.IsWindows() ? Windows() : OperatingSystem.IsMacOS() ? MacOs() : Linux();
+            OperatingSystem.IsWindows() ? Windows(includeDiskId, includeBoardId, run)
+            : OperatingSystem.IsMacOS() ? MacOs(includeDiskId, includeBoardId, run)
+            : Linux(includeDiskId, includeBoardId, run, read);
         if (board is not null && Placeholder().IsMatch(board.Replace("-", "")))
             board = null;
         return new MachineFingerprint(Hash(vendor, product, "machine", machine), Hash(vendor, product, "disk", disk), Hash(vendor, product, "host", host),
             Hash(vendor, product, "board", board), os);
     }
 
-    private static (string?, string?, string?, string?, string) Windows()
+    private static (string?, string?, string?, string?, string) Windows(bool includeDisk, bool includeBoard, Func<string, string, string?> run)
     {
-        string? machine = Match(Run("reg", "query HKLM\\SOFTWARE\\Microsoft\\Cryptography /v MachineGuid /reg:64"), @"MachineGuid\s+REG_SZ\s+(\S+)");
-        Match vol = Regex.Match(Run("cmd", $"/c vol {Environment.GetEnvironmentVariable("SystemDrive") ?? "C:"}") ?? "", "([0-9A-F]{4})-([0-9A-F]{4})", RegexOptions.IgnoreCase);
-        string? board = Run("powershell", "-NoProfile -Command \"(Get-CimInstance Win32_ComputerSystemProduct).UUID\"")?.Trim();
-        return (machine, vol.Success ? (vol.Groups[1].Value + vol.Groups[2].Value).ToUpperInvariant() : null, Environment.MachineName, board, "windows");
-    }
-
-    private static (string?, string?, string?, string?, string) MacOs()
-    {
-        string io = Run("ioreg", "-rd1 -c IOPlatformExpertDevice") ?? "";
-        string? volume = Match(Run("diskutil", "info /"), @"Volume UUID:\s*([0-9A-F-]+)");
-        string host = Run("scutil", "--get LocalHostName")?.Trim() is { Length: > 0 } h ? h : Environment.MachineName;
-        return (Match(io, "\"IOPlatformSerialNumber\"\\s*=\\s*\"([^\"]+)\""), volume, host, Match(io, "\"IOPlatformUUID\"\\s*=\\s*\"([^\"]+)\""), "macos");
-    }
-
-    private static (string?, string?, string?, string?, string) Linux()
-    {
-        string? machine = ReadFirst("/etc/machine-id", "/var/lib/dbus/machine-id");
+        string? machine = Match(run("reg", "query HKLM\\SOFTWARE\\Microsoft\\Cryptography /v MachineGuid /reg:64"), @"MachineGuid\s+REG_SZ\s+(\S+)");
         string? disk = null;
-        foreach (string line in (ReadFirst("/proc/self/mountinfo") ?? "").Split('\n'))
+        if (includeDisk)
         {
-            string[] f = line.Split(' ');
-            int dash = Array.IndexOf(f, "-");
-            if (f.Length > 4 && f[4] == "/" && dash > 0 && dash + 2 < f.Length)
+            Match vol = Regex.Match(run("cmd", $"/c vol {Environment.GetEnvironmentVariable("SystemDrive") ?? "C:"}") ?? "", "([0-9A-F]{4})-([0-9A-F]{4})", RegexOptions.IgnoreCase);
+            disk = vol.Success ? (vol.Groups[1].Value + vol.Groups[2].Value).ToUpperInvariant() : null;
+        }
+        string? board = includeBoard ? run("powershell", "-NoProfile -Command \"(Get-CimInstance Win32_ComputerSystemProduct).UUID\"")?.Trim() : null;
+        return (machine, disk, Environment.MachineName, board, "windows");
+    }
+
+    private static (string?, string?, string?, string?, string) MacOs(bool includeDisk, bool includeBoard, Func<string, string, string?> run)
+    {
+        string io = run("ioreg", "-rd1 -c IOPlatformExpertDevice") ?? ""; // also gives the machine id (serial number)
+        string? volume = includeDisk ? Match(run("diskutil", "info /"), @"Volume UUID:\s*([0-9A-F-]+)") : null;
+        string host = run("scutil", "--get LocalHostName")?.Trim() is { Length: > 0 } h ? h : Environment.MachineName;
+        string? board = includeBoard ? Match(io, "\"IOPlatformUUID\"\\s*=\\s*\"([^\"]+)\"") : null;
+        return (Match(io, "\"IOPlatformSerialNumber\"\\s*=\\s*\"([^\"]+)\""), volume, host, board, "macos");
+    }
+
+    private static (string?, string?, string?, string?, string) Linux(bool includeDisk, bool includeBoard, Func<string, string, string?> run,
+        Func<string[], string?> read)
+    {
+        string? machine = read(["/etc/machine-id", "/var/lib/dbus/machine-id"]);
+        string? disk = null;
+        if (includeDisk)
+        {
+            foreach (string line in (read(["/proc/self/mountinfo"]) ?? "").Split('\n'))
             {
-                disk = Run("blkid", $"-s UUID -o value {f[dash + 2]}")?.Trim() is { Length: > 0 } u ? u : null;
-                break;
+                string[] f = line.Split(' ');
+                int dash = Array.IndexOf(f, "-");
+                if (f.Length > 4 && f[4] == "/" && dash > 0 && dash + 2 < f.Length)
+                {
+                    disk = run("blkid", $"-s UUID -o value {f[dash + 2]}")?.Trim() is { Length: > 0 } u ? u : null;
+                    break;
+                }
             }
         }
-        return (machine, disk, Environment.MachineName, ReadFirst("/sys/class/dmi/id/product_uuid"), "linux");
+        string? board = includeBoard ? read(["/sys/class/dmi/id/product_uuid"]) : null;
+        return (machine, disk, Environment.MachineName, board, "linux");
     }
 
     private static string? Match(string? text, string pattern) =>

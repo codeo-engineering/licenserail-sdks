@@ -30,7 +30,26 @@ type Options struct {
 	StorageDir       string
 	RefreshOnStartup bool
 	Timeout          time.Duration
-	MachineName      string
+	// MachineName is the device name sent with activations, checkouts and trials (a name passed to Activate or StartTrial wins).
+	MachineName string
+	// OmitMachineName stops the fallback to the computer's host name: no device name is sent unless the app passes one
+	// (MachineName or the name argument); the dashboard then shows a new device as "Unknown" (a device already registered keeps
+	// the name it had).
+	OmitMachineName bool
+	// ExcludeDiskID leaves the disk identifier out of the device fingerprint: it isn't read (no command runs and no file is
+	// read for it) and DiskID is Unavailable. Decide before you ship: excluding the board ID on a device that is already
+	// activated (or excluding either one under the strict matching strategy) makes it stop matching (wrong_machine);
+	// deactivate first, then activate again. With the disk ID excluded and no board ID (ExcludeBoardID too, or one the device
+	// can't read, e.g. Linux without root), the device is identified only by machine ID and host name; if either is missing,
+	// activation fails with device_not_identified. No effect when Fingerprint is set.
+	ExcludeDiskID bool
+	// ExcludeBoardID leaves the board (hardware UUID) identifier out of the device fingerprint: it isn't collected or sent (on
+	// macOS the system query that gives the serial number also returns it, and the SDK discards it) and BoardID is
+	// Unavailable. Decide before you ship: excluding the board ID on a device that is already activated (or excluding either
+	// one under the strict matching strategy) makes it stop matching (wrong_machine); deactivate first, then activate again.
+	// With ExcludeDiskID too, the device is identified only by machine ID and host name (see ExcludeDiskID). No effect when
+	// Fingerprint is set.
+	ExcludeBoardID bool
 	// Fingerprint overrides device fingerprinting (tests, custom ids).
 	Fingerprint func() Fingerprint
 	// Now overrides the clock (tests).
@@ -181,7 +200,7 @@ func (c *Client) fingerprint() Fingerprint {
 		if c.opts.Fingerprint != nil {
 			c.fp = c.opts.Fingerprint()
 		} else {
-			c.fp = CollectFingerprint(c.opts.Vendor, c.opts.Product)
+			c.fp = CollectFingerprintWith(c.opts.Vendor, c.opts.Product, FingerprintOptions{ExcludeDiskID: c.opts.ExcludeDiskID, ExcludeBoardID: c.opts.ExcludeBoardID})
 		}
 	})
 	return c.fp
@@ -220,11 +239,13 @@ func (c *Client) addDeviceFacts(body map[string]interface{}) {
 	body["clientTime"] = c.clientTime()
 }
 
+// machineName is the device name to send: the argument, else Options.MachineName, else the host name unless OmitMachineName
+// is set ("": none).
 func (c *Client) machineName(name string) string {
 	if name == "" {
 		name = c.opts.MachineName
 	}
-	if name == "" {
+	if name == "" && !c.opts.OmitMachineName {
 		name, _ = os.Hostname()
 	}
 	return name
@@ -318,7 +339,10 @@ func (c *Client) Activate(ctx context.Context, licenseKey, machineName string) R
 		return Result{ErrorCode: "device_not_identified", Message: ErrorMessages["device_not_identified"]}
 	}
 	body := map[string]interface{}{"licenseKey": licenseKey, "product": c.opts.Product, "fingerprint": c.fingerprint(),
-		"machineName": c.machineName(machineName), "appVersion": c.opts.AppVersion}
+		"appVersion": c.opts.AppVersion}
+	if name := c.machineName(machineName); name != "" { // no name: left out
+		body["machineName"] = name
+	}
 	c.addDeviceFacts(body)
 	resp, err := c.post(ctx, "/api/client/v2/activate", body)
 	if err == nil && !resp.ok && resp.Code == "bad_request" && strings.Contains(strings.ToLower(resp.Message), "floating") {
@@ -340,7 +364,10 @@ func (c *Client) StartTrial(ctx context.Context, machineName string) Result {
 		return Result{ErrorCode: "device_not_identified", Message: ErrorMessages["device_not_identified"]}
 	}
 	body := map[string]interface{}{"keyId": c.opts.KeyID, "product": c.opts.Product, "fingerprint": c.fingerprint(),
-		"machineName": c.machineName(machineName), "appVersion": c.opts.AppVersion}
+		"appVersion": c.opts.AppVersion}
+	if name := c.machineName(machineName); name != "" { // no name: left out
+		body["machineName"] = name
+	}
 	c.addDeviceFacts(body)
 	resp, err := c.post(ctx, "/api/client/v2/trial", body)
 	if err != nil {

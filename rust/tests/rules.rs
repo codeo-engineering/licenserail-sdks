@@ -337,6 +337,53 @@ fn activate_and_checkout_bodies() {
 }
 
 #[test]
+fn send_machine_name_off() {
+    let now = Utc::now();
+    let server = MockServer::start();
+    server.respond("/api/client/v2/activate", 200, json!({ "token": sign(&payload_json(now, json!({}))) }));
+    let trial = payload_json(now, json!({ "kind": "trial", "trial": true, "licenseKey": "", "expiresAt": ts(now + Duration::days(14)) }));
+    server.respond("/api/client/v2/trial", 200, json!({ "token": sign(&trial) }));
+
+    // Off and no name from the app: no machineName in activate and trial bodies.
+    let mut c = client(&server, "no-name", |o| {
+        o.machine_name = None;
+        o.send_machine_name = false;
+    });
+    assert!(c.activate("K-1", None).success);
+    assert!(server.last("/api/client/v2/activate").get("machineName").is_none());
+    assert!(c.start_trial(None).success);
+    assert!(server.last("/api/client/v2/trial").get("machineName").is_none());
+
+    // Off, but the app passes a name: it is sent (per call, or the machine_name option).
+    assert!(c.activate("K-1", Some("Desk")).success);
+    assert_eq!(server.last("/api/client/v2/activate")["machineName"], json!("Desk"));
+    let mut named = client(&server, "named", |o| o.send_machine_name = false);
+    assert!(named.start_trial(None).success);
+    assert_eq!(server.last("/api/client/v2/trial")["machineName"], json!("PC"));
+
+    // Default (on) without a name: the host name is sent.
+    assert!(Options::default().send_machine_name);
+    let mut host = client(&server, "host-name", |o| o.machine_name = None);
+    assert!(host.activate("K-1", None).success);
+    assert!(server.last("/api/client/v2/activate")["machineName"].as_str().map_or(false, |n| !n.is_empty()));
+}
+
+#[test]
+fn disk_and_board_ids_can_be_left_out() {
+    let d = Options::default();
+    assert!(d.include_disk_id && d.include_board_id, "defaults on");
+    let off = licenserail::collect_fingerprint_with("ten_x", "app", false, false);
+    assert_eq!((off.disk_id.as_str(), off.board_id.as_str()), (licenserail::UNAVAILABLE, licenserail::UNAVAILABLE));
+    let on = licenserail::collect_fingerprint("ten_x", "app");
+    assert_eq!(on, licenserail::collect_fingerprint_with("ten_x", "app", true, true), "defaults read every part");
+    assert_eq!((off.machine_id.as_str(), off.host_name.as_str()), (on.machine_id.as_str(), on.host_name.as_str()));
+    let disk_only = licenserail::collect_fingerprint_with("ten_x", "app", false, true);
+    assert_eq!((disk_only.disk_id.as_str(), disk_only.board_id.as_str()), (licenserail::UNAVAILABLE, on.board_id.as_str()));
+    let board_only = licenserail::collect_fingerprint_with("ten_x", "app", true, false);
+    assert_eq!((board_only.disk_id.as_str(), board_only.board_id.as_str()), (on.disk_id.as_str(), licenserail::UNAVAILABLE));
+}
+
+#[test]
 fn start_trial() {
     let now = Utc::now();
     let server = MockServer::start();

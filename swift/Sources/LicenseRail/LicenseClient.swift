@@ -55,21 +55,44 @@ public final class LicenseClient {
         public var transport: Transport?
         /// true: `check()` doesn't write the test license warning to stderr (otherwise written once per process).
         public var suppressTestLicenseWarning = false
+        /// false: when the app passes no `machineName`, no device name is sent (not the computer's name), and the dashboard shows a new
+        /// device as "Unknown" (a device already registered keeps the name it had). A name passed to `activate` / `startTrial` is
+        /// still sent.
+        public var sendMachineName = true
+        /// false: the disk (system volume) identifier is not read (no command runs and no file is read for it) and "none" is sent in
+        /// its place. Decide before you ship: turning the board ID off on a device that is already activated (or turning either one
+        /// off under the strict matching strategy) makes it stop matching (wrong_machine); deactivate first, then activate again.
+        /// With the disk ID off and no board ID (`includeBoardId` false too, or one the device can't read, e.g. Linux without root),
+        /// the device is identified only by machine ID and host name; if either is missing, activation fails with
+        /// device_not_identified. No effect with a custom `fingerprint` (or on iOS, which never reads it).
+        public var includeDiskId = true
+        /// false: the board (platform UUID / SMBIOS) identifier is not read and "none" is sent in its place. Decide before you ship:
+        /// turning the board ID off on a device that is already activated (or turning either one off under the strict matching
+        /// strategy) makes it stop matching (wrong_machine); deactivate first, then activate again. With the disk ID off too, the
+        /// device is identified only by machine ID and host name (see `includeDiskId`). No effect with a custom `fingerprint` (or on
+        /// iOS, which never reads it).
+        public var includeBoardId = true
+        /// Tests: collects the fingerprint (vendor, product, includeDiskId, includeBoardId) when `fingerprint` is nil.
+        var collect: ((String, String, Bool, Bool) -> Fingerprint)?
 
         public init(serverURL: URL, vendor: String, product: String, appVersion: String? = nil, publicKeyPEM: String, storageDirectory: URL? = nil,
                     refreshOnStartup: Bool = false, fingerprint: Fingerprint? = nil, keyId: String? = nil, virtualMachine: Bool? = nil,
-                    detectVirtualMachine: Bool = true, transport: Transport? = nil, suppressTestLicenseWarning: Bool = false) {
+                    detectVirtualMachine: Bool = true, transport: Transport? = nil, suppressTestLicenseWarning: Bool = false,
+                    sendMachineName: Bool = true, includeDiskId: Bool = true, includeBoardId: Bool = true) {
             self.serverURL = serverURL; self.vendor = vendor; self.product = product; self.appVersion = appVersion; self.publicKeyPEM = publicKeyPEM
             self.storageDirectory = storageDirectory; self.refreshOnStartup = refreshOnStartup; self.fingerprint = fingerprint
             self.keyId = keyId; self.virtualMachine = virtualMachine; self.detectVirtualMachine = detectVirtualMachine; self.transport = transport
             self.suppressTestLicenseWarning = suppressTestLicenseWarning
+            self.sendMachineName = sendMachineName; self.includeDiskId = includeDiskId; self.includeBoardId = includeBoardId
         }
     }
 
     private let options: Options
     private let key: LicensePublicKey
     private let dir: URL
-    private lazy var fp: Fingerprint = options.fingerprint ?? LicenseClient.collectFingerprint(vendor: options.vendor, product: options.product)
+    private lazy var fp: Fingerprint = options.fingerprint
+        ?? (options.collect ?? { LicenseClient.collectFingerprint(vendor: $0, product: $1, includeDiskId: $2, includeBoardId: $3) })(
+            options.vendor, options.product, options.includeDiskId, options.includeBoardId)
     public private(set) var lastServerMessage: String?
     /// The error code of the last failed refresh or heartbeat, also the one `check()` makes: "network" when the server couldn't be
     /// reached, otherwise the server's code (e.g. clock_offset, app_version_not_allowed); nil after a successful refresh.
@@ -152,6 +175,11 @@ public final class LicenseClient {
         FileHandle.standardError.write(Data("[licenserail] Test license: not for production use.\n".utf8))
     }()
 
+    /// The device name to send: the app's own, else the computer's name unless `sendMachineName` is false (then nil: not sent).
+    private func deviceName(_ name: String?) -> String? {
+        name ?? (options.sendMachineName ? ProcessInfo.processInfo.hostName : nil)
+    }
+
     public func activate(licenseKey: String, machineName: String? = nil) async -> ActivationResult {
         let k = licenseKey.trimmingCharacters(in: .whitespaces)
         guard !k.isEmpty else { return ActivationResult(success: false, errorCode: "bad_request", message: "Enter the license key.") }
@@ -159,8 +187,8 @@ public final class LicenseClient {
         guard fp.matches(fp) else {
             return ActivationResult(success: false, errorCode: "device_not_identified", message: Licensing.errorMessage(code: "device_not_identified"))
         }
-        var body: [String: Any] = ["licenseKey": k, "product": options.product, "fingerprint": fpJSON(),
-                                   "machineName": machineName ?? ProcessInfo.processInfo.hostName]
+        var body: [String: Any] = ["licenseKey": k, "product": options.product, "fingerprint": fpJSON()]
+        body["machineName"] = deviceName(machineName)
         body["appVersion"] = options.appVersion
         body["virtualMachine"] = await virtualMachineField()
         body["clientTime"] = LicenseClient.clientTime()
@@ -273,7 +301,7 @@ public final class LicenseClient {
     /// Starts (or gets back) this device's keyless trial (needs `keyId` in the options). The trial token is stored and checked like a
     /// license (`isTrial`, the token's `trial: true`); it ends at `expiresAt` and is never refreshed. A keyed license of kind "trial"
     /// refreshes and deactivates like any license. `machineName` is the device name shown to the vendor; the computer's name by
-    /// default (pass your own, for example an empty string, to send less personal data).
+    /// default (pass your own, or set `sendMachineName: false` in the options to send no device name).
     public func startTrial(machineName: String? = nil) async -> ActivationResult {
         guard let keyId = options.keyId, !keyId.trimmingCharacters(in: .whitespaces).isEmpty else {
             return ActivationResult(success: false, errorCode: "bad_request", message: "Set keyId in the options to start a trial.")
@@ -281,8 +309,8 @@ public final class LicenseClient {
         guard fp.matches(fp) else {
             return ActivationResult(success: false, errorCode: "device_not_identified", message: "This device can't be identified, so a trial can't start on it.")
         }
-        var body: [String: Any] = ["keyId": keyId, "product": options.product, "fingerprint": fpJSON(), "machineName": machineName ?? ProcessInfo.processInfo.hostName,
-                                   "clientTime": LicenseClient.clientTime()]
+        var body: [String: Any] = ["keyId": keyId, "product": options.product, "fingerprint": fpJSON(), "clientTime": LicenseClient.clientTime()]
+        body["machineName"] = deviceName(machineName)
         body["appVersion"] = options.appVersion
         body["virtualMachine"] = await virtualMachineField()
         do {
@@ -500,17 +528,52 @@ public final class LicenseClient {
     }
     #endif
 
-    public static func collectFingerprint(vendor: String, product: String) -> Fingerprint {
-        #if os(macOS)
-        func ioreg(_ key: String) -> String? {
-            let service = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("IOPlatformExpertDevice"))
-            defer { IOObjectRelease(service) }
-            return IORegistryEntryCreateCFProperty(service, key as CFString, kCFAllocatorDefault, 0)?.takeRetainedValue() as? String
+    /// What fingerprint collection reads, one source per identifier; tests pass fakes to see which identifiers are read.
+    struct FingerprintSources {
+        /// macOS: an IOPlatformExpertDevice property (serial number or platform UUID), read per key.
+        var ioreg: (String) -> String? = { _ in nil }
+        /// macOS: the system volume's UUID (`diskutil info /`).
+        var systemVolumeUUID: () -> String? = { nil }
+        /// Linux: the first non-empty file of the paths, trimmed.
+        var readFirst: ([String]) -> String? = { _ in nil }
+        /// Linux: the root file system's UUID (/proc/self/mountinfo, then blkid).
+        var rootVolumeUUID: () -> String? = { nil }
+        var hostName: () -> String = { ProcessInfo.processInfo.hostName }
+
+        /// This device.
+        static var system: FingerprintSources {
+            var s = FingerprintSources()
+            #if os(macOS)
+            s.ioreg = LicenseClient.ioreg
+            s.systemVolumeUUID = LicenseClient.systemVolumeUUID
+            #elseif os(Linux)
+            s.readFirst = LicenseClient.readFirst
+            s.rootVolumeUUID = LicenseClient.rootVolumeUUID
+            #endif
+            return s
         }
-        return Fingerprint(machineId: Licensing.hashComponent(vendor: vendor, product: product, part: "machine", raw: ioreg(kIOPlatformSerialNumberKey)),
-                           diskId: Licensing.hashComponent(vendor: vendor, product: product, part: "disk", raw: systemVolumeUUID()),
-                           hostName: Licensing.hashComponent(vendor: vendor, product: product, part: "host", raw: ProcessInfo.processInfo.hostName),
-                           boardId: Licensing.hashComponent(vendor: vendor, product: product, part: "board", raw: ioreg(kIOPlatformUUIDKey)), os: "macos")
+    }
+
+    #if os(macOS)
+    static func ioreg(_ key: String) -> String? {
+        let service = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("IOPlatformExpertDevice"))
+        defer { IOObjectRelease(service) }
+        return IORegistryEntryCreateCFProperty(service, key as CFString, kCFAllocatorDefault, 0)?.takeRetainedValue() as? String
+    }
+    #endif
+
+    /// Collects and hashes this device's fingerprint. With `includeDiskId` / `includeBoardId` false that identifier is not read and
+    /// `Licensing.unavailable` ("none") is sent in its place (see `Options.includeDiskId`).
+    public static func collectFingerprint(vendor: String, product: String, includeDiskId: Bool = true, includeBoardId: Bool = true) -> Fingerprint {
+        collectFingerprint(vendor: vendor, product: product, includeDiskId: includeDiskId, includeBoardId: includeBoardId, sources: .system)
+    }
+
+    static func collectFingerprint(vendor: String, product: String, includeDiskId: Bool, includeBoardId: Bool, sources src: FingerprintSources) -> Fingerprint {
+        #if os(macOS)
+        return Fingerprint(machineId: Licensing.hashComponent(vendor: vendor, product: product, part: "machine", raw: src.ioreg(kIOPlatformSerialNumberKey)),
+                           diskId: Licensing.hashComponent(vendor: vendor, product: product, part: "disk", raw: includeDiskId ? src.systemVolumeUUID() : nil),
+                           hostName: Licensing.hashComponent(vendor: vendor, product: product, part: "host", raw: src.hostName()),
+                           boardId: Licensing.hashComponent(vendor: vendor, product: product, part: "board", raw: includeBoardId ? src.ioreg(kIOPlatformUUIDKey) : nil), os: "macos")
         #elseif canImport(UIKit)
         let installId = UIDevice.current.identifierForVendor?.uuidString
         return Fingerprint(machineId: Licensing.hashComponent(vendor: vendor, product: product, part: "machine", raw: installId), diskId: Licensing.unavailable,
@@ -519,14 +582,14 @@ public final class LicenseClient {
         #elseif os(Linux)
         // The same sources as the Go and .NET SDKs, so one Linux machine gets the same fingerprint from every SDK. Before
         // 2026-12-04 Swift on Linux sent no ids at all, so every activation was refused with device_not_identified.
-        var board = readFirst(["/sys/class/dmi/id/product_uuid"])
+        var board = includeBoardId ? src.readFirst(["/sys/class/dmi/id/product_uuid"]) : nil
         if let b = board, b.replacingOccurrences(of: "-", with: "").allSatisfy({ $0 == "0" || $0 == "F" || $0 == "f" }) {
             board = nil // a placeholder some firmware reports instead of a real id
         }
         return Fingerprint(machineId: Licensing.hashComponent(vendor: vendor, product: product, part: "machine",
-                                                              raw: readFirst(["/etc/machine-id", "/var/lib/dbus/machine-id"])),
-                           diskId: Licensing.hashComponent(vendor: vendor, product: product, part: "disk", raw: rootVolumeUUID()),
-                           hostName: Licensing.hashComponent(vendor: vendor, product: product, part: "host", raw: ProcessInfo.processInfo.hostName),
+                                                              raw: src.readFirst(["/etc/machine-id", "/var/lib/dbus/machine-id"])),
+                           diskId: Licensing.hashComponent(vendor: vendor, product: product, part: "disk", raw: includeDiskId ? src.rootVolumeUUID() : nil),
+                           hostName: Licensing.hashComponent(vendor: vendor, product: product, part: "host", raw: src.hostName()),
                            boardId: Licensing.hashComponent(vendor: vendor, product: product, part: "board", raw: board), os: "linux")
         #else
         return Fingerprint(machineId: Licensing.unavailable, diskId: Licensing.unavailable, hostName: Licensing.unavailable, boardId: Licensing.unavailable)

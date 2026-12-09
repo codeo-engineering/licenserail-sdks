@@ -182,7 +182,7 @@ final class RulesTests: XCTestCase {
         return abs(d.timeIntervalSinceNow) < 120
     }
 
-    private func client(_ server: Server, dir: URL, virtualMachine: Bool? = true, detect: Bool = true, refreshOnStartup: Bool = false) throws -> LicenseClient {
+    private func client(_ server: Server, dir: URL, virtualMachine: Bool? = true, detect: Bool = true, refreshOnStartup: Bool = false, sendMachineName: Bool = true) throws -> LicenseClient {
         try LicenseClient(options: .init(serverURL: URL(string: "https://licensing.test")!, vendor: "ten_x", product: "app", appVersion: "1.2.0",
                                          publicKeyPEM: signer.publicKey.pemRepresentation, storageDirectory: dir, refreshOnStartup: refreshOnStartup,
                                          fingerprint: device, keyId: "key_1", virtualMachine: virtualMachine, detectVirtualMachine: detect,
@@ -191,7 +191,7 @@ final class RulesTests: XCTestCase {
                                              server.calls.append((url, try JSONSerialization.jsonObject(with: body) as! [String: Any]))
                                              let r = server.replies.isEmpty ? (500, ["code": "error"] as [String: Any]) : server.replies.removeFirst()
                                              return (r.0, try JSONSerialization.data(withJSONObject: r.1))
-                                         }))
+                                         }, sendMachineName: sendMachineName))
     }
 
     func testRequests() async throws {
@@ -577,6 +577,111 @@ final class RulesTests: XCTestCase {
                 let key = (0..<keyLength).map { UInt8(truncatingIfNeeded: $0 &+ 3) }
                 XCTAssertEqual(PortableSHA256.hmac(key: key, message: Array(data)), Signing.hmacSHA256(key: key, data: data))
             }
+        }
+    }
+
+    /// sendMachineName false: no computer name in activate and trial bodies; a name the app passes is still sent.
+    func testSendMachineNameOff() async throws {
+        let server = Server()
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("licenserail-rules-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let end = iso(Date() + 14 * 86_400)
+        let trial: [String: Any] = try ["token": sign(["licenseKey": "", "customer": "", "kind": "trial", "trial": true, "expiresAt": end,
+                                                      "refreshAfter": end, "offlineUntil": end])]
+        let off = try client(server, dir: dir.appendingPathComponent("a"), sendMachineName: false)
+        server.replies.append((200, ["token": try sign([:])]))
+        let a = await off.activate(licenseKey: "LR-TEST")
+        XCTAssertTrue(a.success, a.message)
+        XCTAssertNil(server.last["machineName"], "no device name in activate")
+        let offTrial = try client(server, dir: dir.appendingPathComponent("b"), sendMachineName: false)
+        server.replies.append((200, trial))
+        let t = await offTrial.startTrial()
+        XCTAssertTrue(t.success, t.message)
+        XCTAssertNil(server.last["machineName"], "no device name in trial")
+        let named = try client(server, dir: dir.appendingPathComponent("c"), sendMachineName: false)
+        server.replies.append((200, ["token": try sign([:])]))
+        _ = await named.activate(licenseKey: "LR-TEST", machineName: "Front desk")
+        XCTAssertEqual(server.last["machineName"] as? String, "Front desk")
+        let namedTrial = try client(server, dir: dir.appendingPathComponent("d"), sendMachineName: false)
+        server.replies.append((200, trial))
+        _ = await namedTrial.startTrial(machineName: "Front desk")
+        XCTAssertEqual(server.last["machineName"] as? String, "Front desk")
+        let byDefault = try client(server, dir: dir.appendingPathComponent("e"))
+        server.replies.append((200, ["token": try sign([:])]))
+        _ = await byDefault.activate(licenseKey: "LR-TEST")
+        XCTAssertNotNil(server.last["machineName"] as? String, "by default the computer's name is sent")
+    }
+
+    /// Fake fingerprint sources (every platform's) that record which identifier sources were read.
+    private final class FakeSources {
+        var touched: [String] = []
+
+        /// The first source only the disk or board identifier needs; nil when none was read.
+        var diskOrBoardTouched: String? {
+            touched.first { ["ioreg:IOPlatformUUID", "diskutil", "rootVolumeUUID", "/sys/class/dmi/id/product_uuid"].contains($0) }
+        }
+
+        var sources: LicenseClient.FingerprintSources {
+            var s = LicenseClient.FingerprintSources()
+            s.ioreg = { [unowned self] key in
+                touched.append("ioreg:\(key)")
+                return key == "IOPlatformUUID" ? "4C4C4544-0031-3510-8052-B4C04F333232" : "C02X"
+            }
+            s.systemVolumeUUID = { [unowned self] in touched.append("diskutil"); return "1234ABCD-0000-1111-2222-333344445555" }
+            s.readFirst = { [unowned self] paths in
+                touched.append(paths[0])
+                return ["/etc/machine-id": "mid", "/sys/class/dmi/id/product_uuid": "4C4C4544-0031-3510-8052-B4C04F333232"][paths[0]]
+            }
+            s.rootVolumeUUID = { [unowned self] in touched.append("rootVolumeUUID"); return "1234abcd-0000" }
+            s.hostName = { "host-1" }
+            return s
+        }
+    }
+
+    /// includeDiskId / includeBoardId false: those parts are not read (their sources are never called) and are sent as the
+    /// placeholder; the defaults still read them. This platform's branch, with fake sources.
+    func testDiskAndBoardIdsCanBeLeftOut() throws {
+        #if os(macOS) || os(Linux)
+        func collect(_ fake: FakeSources, _ disk: Bool, _ board: Bool) -> Fingerprint {
+            LicenseClient.collectFingerprint(vendor: "ten_x", product: "app", includeDiskId: disk, includeBoardId: board, sources: fake.sources)
+        }
+        let all = collect(FakeSources(), true, true)
+        XCTAssertNotEqual(all.diskId, Licensing.unavailable)
+        XCTAssertNotEqual(all.boardId, Licensing.unavailable)
+        let off = FakeSources()
+        let none = collect(off, false, false)
+        XCTAssertEqual(none.diskId, Licensing.unavailable)
+        XCTAssertEqual(none.boardId, Licensing.unavailable)
+        XCTAssertEqual(none.machineId, all.machineId)
+        XCTAssertEqual(none.hostName, all.hostName)
+        XCTAssertNil(off.diskOrBoardTouched, "an excluded identifier was read")
+        let diskOnly = collect(FakeSources(), true, false)
+        XCTAssertEqual(diskOnly.diskId, all.diskId, "the disk is still read")
+        XCTAssertEqual(diskOnly.boardId, Licensing.unavailable)
+        let boardOnly = collect(FakeSources(), false, true)
+        XCTAssertEqual(boardOnly.boardId, all.boardId, "the board is still read")
+        XCTAssertEqual(boardOnly.diskId, Licensing.unavailable)
+        #else
+        throw XCTSkip("no hardware identifiers on this platform")
+        #endif
+    }
+
+    /// The client passes includeDiskId / includeBoardId to fingerprint collection when no fingerprint is set.
+    func testClientPassesDiskAndBoardOptionsToCollection() async throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("licenserail-rules-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: dir) }
+        for (disk, board) in [(true, true), (false, true), (true, false), (false, false)] {
+            var calls: [(Bool, Bool)] = []
+            var options = LicenseClient.Options(serverURL: URL(string: "https://licensing.test")!, vendor: "ten_x", product: "app",
+                                                publicKeyPEM: signer.publicKey.pemRepresentation, storageDirectory: dir, virtualMachine: false,
+                                                transport: { _, _ in (403, try JSONSerialization.data(withJSONObject: ["code": "device_banned"])) },
+                                                includeDiskId: disk, includeBoardId: board)
+            options.collect = { _, _, d, b in calls.append((d, b)); return self.device }
+            let client = try LicenseClient(options: options)
+            _ = await client.activate(licenseKey: "LR-TEST")
+            XCTAssertEqual(calls.count, 1, "collected once")
+            XCTAssertEqual(calls.first?.0, disk, "includeDiskId reaches collection")
+            XCTAssertEqual(calls.first?.1, board, "includeBoardId reaches collection")
         }
     }
 

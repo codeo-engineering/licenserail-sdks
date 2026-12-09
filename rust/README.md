@@ -61,6 +61,14 @@ let can_export = client.license().map_or(false, |l| l.has_feature("export"));
   created: it starts at the first activation, checkout or trial (which wait for it at most until that timeout), or earlier
   when you call `client.warm_up_virtual_machine_detection()` (returns at once; call it when the app is about to ask for a key
   or start a trial). When it can't tell, nothing is sent.
+- Privacy options (all default `true`): `send_machine_name: false` sends no device name unless the app passes one (to
+  `activate` / `start_trial` or as `machine_name`; the dashboard shows a new device as "Unknown", a device already registered
+  keeps the name it had); `include_disk_id: false` / `include_board_id: false` don't collect that identifier and send "none"
+  instead (no effect with a custom `fingerprint`). Decide before you ship: turning the board id off on a device that is already
+  activated (or turning either one off under the strict matching strategy) makes it stop matching (`wrong_machine`); deactivate
+  first, then activate again. With the disk id off and no board id (the board id off too, or one the device can't read, e.g.
+  Linux without root), the device is identified only by machine id and host name; if either is missing, activation fails with
+  `device_not_identified`.
 - Device fingerprint, as in the other SDKs: the Linux disk id is the root filesystem's UUID (`blkid`); on Windows the disk id
   is the serial of `C:`, or of `%SystemDrive%` when `C:` has none.
 - Activate, refresh, heartbeat, trial and borrow send `clientTime` (UTC); a wrong device clock gives `clock_offset`.

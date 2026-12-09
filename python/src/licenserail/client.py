@@ -199,32 +199,39 @@ def _read(path: str) -> Optional[str]:
         return None
 
 
-def collect_fingerprint(vendor: str, product: str) -> Fingerprint:
-    """Hashed device fingerprint (Windows, macOS, Linux)."""
+def collect_fingerprint(vendor: str, product: str, include_disk_id: bool = True, include_board_id: bool = True) -> Fingerprint:
+    """Hashed device fingerprint (Windows, macOS, Linux). include_disk_id / include_board_id False: that identifier isn't
+    collected or sent (no command runs and no file is read just for it; on macOS the system query that gives the serial number
+    also returns the board ID, and it is discarded) and its part is "none" (see LicenseClient)."""
     system = platform.system()
     if system == "Windows":
         reg = _run(["reg", "query", r"HKLM\SOFTWARE\Microsoft\Cryptography", "/v", "MachineGuid", "/reg:64"]) or ""
         m = re.search(r"MachineGuid\s+REG_SZ\s+(\S+)", reg)
-        vol = _run(["cmd", "/c", "vol", os.environ.get("SystemDrive", "C:")]) or ""
-        s = re.search(r"([0-9A-F]{4})-([0-9A-F]{4})", vol, re.I)
-        board = (_run(["powershell", "-NoProfile", "-Command", "(Get-CimInstance Win32_ComputerSystemProduct).UUID"]) or "").strip()
+        s = None
+        if include_disk_id:
+            vol = _run(["cmd", "/c", "vol", os.environ.get("SystemDrive", "C:")]) or ""
+            s = re.search(r"([0-9A-F]{4})-([0-9A-F]{4})", vol, re.I)
+        board = None
+        if include_board_id:
+            board = (_run(["powershell", "-NoProfile", "-Command", "(Get-CimInstance Win32_ComputerSystemProduct).UUID"]) or "").strip()
         raw = (m.group(1) if m else None, (s.group(1) + s.group(2)).upper() if s else None, socket.gethostname(), board, "windows")
     elif system == "Darwin":
-        io = _run(["ioreg", "-rd1", "-c", "IOPlatformExpertDevice"]) or ""
-        uuid = re.search(r'"IOPlatformUUID"\s*=\s*"([^"]+)"', io)
+        io = _run(["ioreg", "-rd1", "-c", "IOPlatformExpertDevice"]) or ""  # also gives the machine id (serial number)
+        uuid = re.search(r'"IOPlatformUUID"\s*=\s*"([^"]+)"', io) if include_board_id else None
         serial = re.search(r'"IOPlatformSerialNumber"\s*=\s*"([^"]+)"', io)
-        vol = re.search(r"Volume UUID:\s*([0-9A-F-]+)", _run(["diskutil", "info", "/"]) or "", re.I)
+        vol = re.search(r"Volume UUID:\s*([0-9A-F-]+)", _run(["diskutil", "info", "/"]) or "", re.I) if include_disk_id else None
         host = (_run(["scutil", "--get", "LocalHostName"]) or "").strip() or socket.gethostname()
         raw = (serial and serial.group(1), vol and vol.group(1), host, uuid and uuid.group(1), "macos")
     else:
         machine = _read("/etc/machine-id") or _read("/var/lib/dbus/machine-id")
         disk = None
-        for line in (_read("/proc/self/mountinfo") or "").splitlines():
-            f = line.split(" ")
-            if len(f) > 4 and f[4] == "/" and "-" in f:
-                disk = (_run(["blkid", "-s", "UUID", "-o", "value", f[f.index("-") + 2]]) or "").strip() or None
-                break
-        raw = (machine, disk, socket.gethostname(), _read("/sys/class/dmi/id/product_uuid"), "linux")
+        if include_disk_id:
+            for line in (_read("/proc/self/mountinfo") or "").splitlines():
+                f = line.split(" ")
+                if len(f) > 4 and f[4] == "/" and "-" in f:
+                    disk = (_run(["blkid", "-s", "UUID", "-o", "value", f[f.index("-") + 2]]) or "").strip() or None
+                    break
+        raw = (machine, disk, socket.gethostname(), _read("/sys/class/dmi/id/product_uuid") if include_board_id else None, "linux")
     board = raw[3]
     if board and re.fullmatch(r"[0F-]+", board.replace("-", ""), re.I):
         board = None
@@ -249,7 +256,19 @@ class LicenseClient:
                  app_version: Optional[str] = None, refresh_on_startup: bool = False, timeout: float = 10.0,
                  fingerprint: Optional[Callable[[], Fingerprint]] = None, now: Optional[Callable[[], datetime]] = None,
                  machine_name: Optional[str] = None, key_id: Optional[str] = None, virtual_machine: Optional[bool] = None,
-                 detect_virtual_machine: bool = True, suppress_test_license_warning: bool = False):
+                 detect_virtual_machine: bool = True, suppress_test_license_warning: bool = False, send_machine_name: bool = True,
+                 include_disk_id: bool = True, include_board_id: bool = True):
+        """send_machine_name=False: no device name is sent unless the app passes one (machine_name= here or to activate() /
+        start_trial()); the computer's host name is never sent and the dashboard shows a new device as "Unknown" (a device
+        already registered keeps the name it had).
+
+        include_disk_id=False / include_board_id=False: the disk / board identifier isn't collected or sent (on macOS the system
+        query that gives the serial number also returns the board ID, and the SDK discards it) and the fingerprint sends "none"
+        for that part. Decide before you ship: turning the board ID off on a device that is already activated (or turning either
+        one off under the strict matching strategy) makes it stop matching (wrong_machine); deactivate first, then activate
+        again. With the disk ID off and no board ID (the board ID off too, or one the device can't read, e.g. Linux without
+        root), the device is identified only by machine ID and host name; if either is missing, activation fails with
+        device_not_identified. No effect with a custom fingerprint=."""
         if not server_url or not product or not public_key_pem:
             raise ValueError("server_url, vendor, product and public_key_pem are required")
         #: The organization ID from the dashboard (ten_...; part of every device identity).
@@ -261,10 +280,11 @@ class LicenseClient:
         self.app_version = app_version
         self.refresh_on_startup = refresh_on_startup
         self.timeout = timeout
-        self._fingerprint_factory = fingerprint or (lambda: collect_fingerprint(vendor, product))
+        self._fingerprint_factory = fingerprint or (lambda: collect_fingerprint(vendor, product, include_disk_id, include_board_id))
         self._fp: Optional[Fingerprint] = None
         self._now = now or (lambda: datetime.now(timezone.utc))
-        self.machine_name = machine_name or socket.gethostname()
+        #: The device name sent when the call passes none (None: no name is sent; send_machine_name=False without machine_name=).
+        self.machine_name: Optional[str] = machine_name or (socket.gethostname() if send_machine_name else None)
         #: The environment's signing key id from the dashboard (public), needed by start_trial().
         self.key_id = key_id
         #: True/False overrides virtual machine detection; None detects it (unless detect_virtual_machine is False: not sent).
@@ -361,7 +381,9 @@ class LicenseClient:
         if not fingerprint_matches(self.fingerprint, self.fingerprint):  # would only use up a seat
             return ActivationResult(False, ERROR_MESSAGES["device_not_identified"], "device_not_identified")
         body = {"licenseKey": license_key.strip(), "product": self.product, "fingerprint": self.fingerprint.to_json(),
-                "machineName": machine_name or self.machine_name, "appVersion": self.app_version}
+                "appVersion": self.app_version}
+        if machine_name or self.machine_name:  # no name: left out
+            body["machineName"] = machine_name or self.machine_name
         self._add_device_facts(body)
         try:
             ok, data = self._post("/api/client/v2/activate", body)
@@ -382,7 +404,9 @@ class LicenseClient:
         if not fingerprint_matches(self.fingerprint, self.fingerprint):
             return ActivationResult(False, ERROR_MESSAGES["device_not_identified"], "device_not_identified")
         body = {"keyId": key_id, "product": self.product, "fingerprint": self.fingerprint.to_json(),
-                "machineName": machine_name or self.machine_name, "appVersion": self.app_version}
+                "appVersion": self.app_version}
+        if machine_name or self.machine_name:  # no name: left out
+            body["machineName"] = machine_name or self.machine_name
         self._add_device_facts(body)
         try:
             ok, data = self._post("/api/client/v2/trial", body)

@@ -45,6 +45,23 @@ pub struct Options {
     pub detect_virtual_machine: bool,
     /// true: `check()` doesn't print the test-license warning (otherwise once per process, on stderr). Default false.
     pub suppress_test_license_warning: bool,
+    /// false: no device name is sent with activations, checkouts and trials unless the app passes one (the `machine_name`
+    /// argument of `activate` / `start_trial`, or `machine_name` here); the dashboard then shows a new device as "Unknown" (a
+    /// device already registered keeps the name it had). Default true (the host name when none is passed).
+    pub send_machine_name: bool,
+    /// false: the disk id is not read (no command runs and no file is read for it) and is sent as the placeholder "none". Decide
+    /// before you ship: turning the board id off on a device that is already activated (or turning either one off under the
+    /// strict matching strategy) makes it stop matching (wrong_machine); deactivate first, then activate again. With the disk id
+    /// off and no board id (`include_board_id` false too, or one the device can't read, e.g. Linux without root), the device is
+    /// identified only by machine id and host name; if either is missing, activation fails with device_not_identified. No effect
+    /// when `fingerprint` is set. Default true.
+    pub include_disk_id: bool,
+    /// false: the board (hardware) id isn't collected or sent (on macOS the system query that gives the serial number also
+    /// returns it, and the SDK discards it) and is sent as the placeholder "none". Decide before you ship: turning the board id
+    /// off on a device that is already activated (or turning either one off under the strict matching strategy) makes it stop
+    /// matching (wrong_machine); deactivate first, then activate again. With the disk id off too, the device is identified only
+    /// by machine id and host name (see `include_disk_id`). No effect when `fingerprint` is set. Default true.
+    pub include_board_id: bool,
 }
 
 impl Default for Options {
@@ -64,6 +81,9 @@ impl Default for Options {
             virtual_machine: None,
             detect_virtual_machine: true,
             suppress_test_license_warning: false,
+            send_machine_name: true,
+            include_disk_id: true,
+            include_board_id: true,
         }
     }
 }
@@ -150,6 +170,8 @@ pub struct LicenseClient {
     key: VerifyingKey,
     dir: PathBuf,
     fp: Option<Fingerprint>,
+    /// Collects the fingerprint when `Options::fingerprint` is None: (vendor, product, include_disk_id, include_board_id).
+    collect: fn(&str, &str, bool, bool) -> Fingerprint,
     agent: ureq::Agent,
     /// Why the server removed the license (or refused it with `license_expired`), if it did.
     pub last_server_message: Option<String>,
@@ -198,13 +220,13 @@ impl LicenseClient {
         });
         let agent = ureq::AgentBuilder::new().timeout(opts.timeout).build();
         // The virtual machine probe is not started here (never at app start): see warm_up_virtual_machine_detection.
-        Ok(LicenseClient { fp: opts.fingerprint.clone(), opts, key, dir, agent, last_server_message: None, expired_token: None, expired_at: None,
+        Ok(LicenseClient { fp: opts.fingerprint.clone(), collect: crate::collect_fingerprint_with, opts, key, dir, agent, last_server_message: None, expired_token: None, expired_at: None,
             last_error_code: None })
     }
 
     fn fingerprint(&mut self) -> Fingerprint {
         if self.fp.is_none() {
-            self.fp = Some(crate::collect_fingerprint(&self.opts.vendor, &self.opts.product));
+            self.fp = Some((self.collect)(&self.opts.vendor, &self.opts.product, self.opts.include_disk_id, self.opts.include_board_id));
         }
         self.fp.clone().unwrap()
     }
@@ -308,8 +330,8 @@ impl LicenseClient {
             // It would only use up a seat.
             return fail("device_not_identified", &error_message("device_not_identified", None));
         }
-        let name = machine_name.map(str::to_string).or_else(|| self.opts.machine_name.clone()).unwrap_or_else(host_name);
-        let mut body = json!({ "licenseKey": key, "product": self.opts.product, "fingerprint": fp, "machineName": name, "appVersion": self.opts.app_version });
+        let mut body = json!({ "licenseKey": key, "product": self.opts.product, "fingerprint": fp, "appVersion": self.opts.app_version });
+        self.add_machine_name(&mut body, machine_name);
         self.add_device_facts(&mut body);
         let mut res = self.post("/api/client/v2/activate", &body);
         let floating = matches!(&res, Ok((false, v)) if v["code"] == "bad_request"
@@ -333,8 +355,8 @@ impl LicenseClient {
         if !fp.matches(&fp) {
             return fail("device_not_identified", &error_message("device_not_identified", None));
         }
-        let name = machine_name.map(str::to_string).or_else(|| self.opts.machine_name.clone()).unwrap_or_else(host_name);
-        let mut body = json!({ "keyId": key_id, "product": self.opts.product, "fingerprint": fp, "machineName": name, "appVersion": self.opts.app_version });
+        let mut body = json!({ "keyId": key_id, "product": self.opts.product, "fingerprint": fp, "appVersion": self.opts.app_version });
+        self.add_machine_name(&mut body, machine_name);
         self.add_device_facts(&mut body);
         match self.post("/api/client/v2/trial", &body) {
             Err(_) => fail("network", &error_message("network", None)),
@@ -481,6 +503,15 @@ impl LicenseClient {
         Ok(())
     }
 
+    /// Adds `machineName` to an activation, checkout or trial body: the name passed per call, else `machine_name`, else the host
+    /// name; with `send_machine_name` off and no name from the app the field is left out.
+    fn add_machine_name(&self, body: &mut Value, machine_name: Option<&str>) {
+        let name = machine_name.map(str::to_string).or_else(|| self.opts.machine_name.clone());
+        if let Some(name) = name.or_else(|| self.opts.send_machine_name.then(host_name)) {
+            body["machineName"] = json!(name);
+        }
+    }
+
     /// Adds `virtualMachine` (when known) and `clientTime` to an activation, checkout or trial body.
     fn add_device_facts(&mut self, body: &mut Value) {
         if let Some(vm) = self.virtual_machine() {
@@ -617,4 +648,49 @@ fn host_name() -> String {
     std::env::var("COMPUTERNAME").or_else(|_| std::env::var("HOSTNAME")).unwrap_or_else(|_| {
         std::fs::read_to_string("/etc/hostname").map(|s| s.trim().to_string()).unwrap_or_else(|_| "Unknown".into())
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{LicenseClient, Options};
+    use crate::fingerprint::{collect_from, tests::Fake};
+    use crate::{Fingerprint, UNAVAILABLE};
+    use std::cell::RefCell;
+
+    thread_local! {
+        /// The (include_disk_id, include_board_id) pairs the fake collector was called with, and what the fake sources saw.
+        static CALLS: RefCell<Vec<(bool, bool, Option<String>)>> = RefCell::new(Vec::new());
+    }
+
+    /// Collects from fake Linux sources and records the options it got and any disk or board source it read.
+    fn fake_collect(vendor: &str, product: &str, disk: bool, board: bool) -> Fingerprint {
+        let fake = Fake::new("linux");
+        let fp = collect_from(&fake, vendor, product, disk, board);
+        CALLS.with(|c| c.borrow_mut().push((disk, board, fake.disk_or_board_touched())));
+        fp
+    }
+
+    #[test]
+    fn client_passes_disk_and_board_options_to_collection() {
+        let pem = "-----BEGIN PUBLIC KEY-----\nMFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEVInx6mJYsTolYTr6UtiPd6XuJ02w\nu19uq9BZMMxOsT6SWjvwcvOEVDFBQoxd4r3OWgW92LmEIV2td/gauOpJMw==\n-----END PUBLIC KEY-----\n";
+        for (disk, board) in [(true, true), (false, true), (true, false), (false, false)] {
+            CALLS.with(|c| c.borrow_mut().clear());
+            let opts = Options { server_url: "http://127.0.0.1:9".into(), vendor: "ten_x".into(), product: "app".into(), public_key_pem: pem.into(),
+                include_disk_id: disk, include_board_id: board, storage_dir: Some(std::env::temp_dir().join("lr-rust-wiring")), ..Options::default() };
+            let mut client = match LicenseClient::new(opts) {
+                Ok(c) => c,
+                Err(e) => panic!("client: {e}"),
+            };
+            client.collect = fake_collect;
+            let fp = client.fingerprint();
+            let calls = CALLS.with(|c| c.borrow().clone());
+            assert_eq!(calls.len(), 1, "collected once");
+            assert_eq!((calls[0].0, calls[0].1), (disk, board), "the options reach the collector");
+            if !disk && !board {
+                assert_eq!(calls[0].2, None, "an excluded id was read");
+            }
+            assert_eq!(fp.disk_id == UNAVAILABLE, !disk, "disk {disk}");
+            assert_eq!(fp.board_id == UNAVAILABLE, !board, "board {board}");
+        }
+    }
 }

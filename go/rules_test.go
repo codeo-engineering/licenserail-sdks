@@ -914,3 +914,123 @@ func TestTestLicenseWarningCanBeTurnedOff(t *testing.T) {
 		t.Errorf("no warning when suppressed: %q", out)
 	}
 }
+
+func TestOmitMachineName(t *testing.T) {
+	m, s, now := newMockServer(t), newSigner(t), testNow
+	m.respond("/api/client/v2/activate", 200, map[string]string{"token": s.sign(t, testPayload(nil))})
+	m.respond("/api/client/v2/trial", 200, map[string]string{"token": s.sign(t, testPayload(func(p *Payload) { p.Kind, p.Trial, p.LicenseKey = "trial", true, "" }))})
+	off := newTestClient(t, m, s, &now, func(o *Options) { o.MachineName, o.OmitMachineName = "", true })
+	off.Activate(context.Background(), "K-1", "")
+	if b, ok := m.last(t, "/api/client/v2/activate")["machineName"]; ok {
+		t.Errorf("activate sent a host name: %v", b)
+	}
+	off.StartTrial(context.Background(), "")
+	if b, ok := m.last(t, "/api/client/v2/trial")["machineName"]; ok {
+		t.Errorf("trial sent a host name: %v", b)
+	}
+	off.Activate(context.Background(), "K-1", "Desk") // a name the app passes is still sent
+	if b := m.last(t, "/api/client/v2/activate"); b["machineName"] != "Desk" {
+		t.Errorf("explicit name: %v", b)
+	}
+	option := newTestClient(t, m, s, &now, func(o *Options) { o.OmitMachineName = true }) // MachineName "PC"
+	option.StartTrial(context.Background(), "")
+	if b := m.last(t, "/api/client/v2/trial"); b["machineName"] != "PC" {
+		t.Errorf("MachineName option: %v", b)
+	}
+	on := newTestClient(t, m, s, &now, func(o *Options) { o.MachineName = "" })
+	on.Activate(context.Background(), "K-1", "")
+	if host, _ := os.Hostname(); m.last(t, "/api/client/v2/activate")["machineName"] != host {
+		t.Errorf("default sends the host name: %v", m.last(t, "/api/client/v2/activate"))
+	}
+}
+
+// installFingerprintFakes replaces the commands and files fingerprint collection uses with canned output until the test
+// ends; the returned slice records every command run and file read.
+func installFingerprintFakes(t *testing.T) *[]string {
+	savedRun, savedRead := fingerprintRun, fingerprintRead
+	t.Cleanup(func() { fingerprintRun, fingerprintRead = savedRun, savedRead })
+	touched := &[]string{}
+	fingerprintRun = func(name string, args ...string) string {
+		*touched = append(*touched, name)
+		return map[string]string{
+			"reg":        "    MachineGuid    REG_SZ    abc-123",
+			"cmd":        " Volume Serial Number is ABCD-1234",
+			"powershell": "4C4C4544-0031-3510-8052-B4C04F333232",
+			"ioreg":      "\"IOPlatformSerialNumber\" = \"C02X\"\n\"IOPlatformUUID\" = \"4C4C4544-0031-3510-8052-B4C04F333232\"",
+			"diskutil":   "Volume UUID: 1234ABCD-0000-1111-2222-333344445555",
+			"scutil":     "mac",
+			"blkid":      "1234abcd-0000",
+		}[name]
+	}
+	fingerprintRead = func(paths ...string) string {
+		*touched = append(*touched, paths[0])
+		return map[string]string{
+			"/etc/machine-id":                "mid",
+			"/proc/self/mountinfo":           "36 35 98:0 / / rw - ext4 /dev/sda1 rw",
+			"/sys/class/dmi/id/product_uuid": "4C4C4544-0031-3510-8052-B4C04F333232",
+		}[paths[0]]
+	}
+	return touched
+}
+
+// collectWithFakes collects a fingerprint with canned command output and files, recording what was run and read.
+func collectWithFakes(t *testing.T, o FingerprintOptions) (Fingerprint, []string) {
+	touched := installFingerprintFakes(t)
+	return CollectFingerprintWith("ten_x", "app", o), *touched
+}
+
+// readsDiskOrBoard is the command or file in touched that only the disk or board identifier needs ("" when none).
+func readsDiskOrBoard(touched []string) string {
+	for _, v := range touched {
+		switch v {
+		case "cmd", "diskutil", "blkid", "powershell", "/proc/self/mountinfo", "/sys/class/dmi/id/product_uuid":
+			return v
+		}
+	}
+	return ""
+}
+
+func TestClientPassesExcludeOptionsToCollection(t *testing.T) {
+	m, s, now := newMockServer(t), newSigner(t), testNow
+	touched := installFingerprintFakes(t)
+	off := newTestClient(t, m, s, &now, func(o *Options) { o.Fingerprint, o.ExcludeDiskID, o.ExcludeBoardID = nil, true, true })
+	if fp := off.fingerprint(); fp.DiskID != Unavailable || fp.BoardID != Unavailable || fp.MachineID == Unavailable {
+		t.Errorf("excluded through Options: %+v", fp)
+	}
+	if v := readsDiskOrBoard(*touched); v != "" {
+		t.Errorf("client read an excluded identifier: %s", v)
+	}
+	*touched = nil
+	on := newTestClient(t, m, s, &now, func(o *Options) { o.Fingerprint = nil })
+	if fp := on.fingerprint(); fp.DiskID == Unavailable || fp.BoardID == Unavailable {
+		t.Errorf("default client must read disk and board: %+v", fp)
+	}
+	diskOnly := newTestClient(t, m, s, &now, func(o *Options) { o.Fingerprint, o.ExcludeDiskID = nil, true })
+	if fp := diskOnly.fingerprint(); fp.DiskID != Unavailable || fp.BoardID == Unavailable {
+		t.Errorf("ExcludeDiskID only: %+v", fp)
+	}
+	boardOnly := newTestClient(t, m, s, &now, func(o *Options) { o.Fingerprint, o.ExcludeBoardID = nil, true })
+	if fp := boardOnly.fingerprint(); fp.BoardID != Unavailable || fp.DiskID == Unavailable {
+		t.Errorf("ExcludeBoardID only: %+v", fp)
+	}
+}
+
+func TestExcludeDiskAndBoardIDs(t *testing.T) {
+	all, _ := collectWithFakes(t, FingerprintOptions{})
+	if all.DiskID == Unavailable || all.BoardID == Unavailable {
+		t.Fatalf("defaults must read disk and board: %+v", all)
+	}
+	none, touched := collectWithFakes(t, FingerprintOptions{ExcludeDiskID: true, ExcludeBoardID: true})
+	if none.DiskID != Unavailable || none.BoardID != Unavailable || none.MachineID != all.MachineID || none.HostName != all.HostName {
+		t.Errorf("excluded: %+v", none)
+	}
+	if v := readsDiskOrBoard(touched); v != "" {
+		t.Errorf("excluded identifier was read: %s", v)
+	}
+	if fp, _ := collectWithFakes(t, FingerprintOptions{ExcludeDiskID: true}); fp.DiskID != Unavailable || fp.BoardID != all.BoardID {
+		t.Errorf("disk only: %+v", fp)
+	}
+	if fp, _ := collectWithFakes(t, FingerprintOptions{ExcludeBoardID: true}); fp.BoardID != Unavailable || fp.DiskID != all.DiskID {
+		t.Errorf("board only: %+v", fp)
+	}
+}

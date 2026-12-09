@@ -234,6 +234,42 @@
         "os": null
       },
       "matches": false
+    },
+    {
+      "name": "disk and board left out: machine and host match",
+      "registered": {
+        "machineId": "a",
+        "diskId": "none",
+        "hostName": "c",
+        "boardId": "none",
+        "os": null
+      },
+      "presented": {
+        "machineId": "a",
+        "diskId": "none",
+        "hostName": "c",
+        "boardId": "none",
+        "os": null
+      },
+      "matches": true
+    },
+    {
+      "name": "disk and board left out: machine alone is not enough",
+      "registered": {
+        "machineId": "a",
+        "diskId": "none",
+        "hostName": "c",
+        "boardId": "none",
+        "os": null
+      },
+      "presented": {
+        "machineId": "a",
+        "diskId": "none",
+        "hostName": "z",
+        "boardId": "none",
+        "os": null
+      },
+      "matches": false
     }
   ]
 }

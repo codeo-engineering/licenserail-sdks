@@ -55,6 +55,14 @@ bool canExport = client.Current.License?.HasFeature("export") == true;
   floating checkout or trial needs it (those wait for it, at most about 5 seconds), or earlier when the app calls
   `WarmUpVirtualMachineDetection()` (returns at once). Sent with activations, floating checkouts and trials; override with
   `VirtualMachine = true/false`, or `DetectVirtualMachine = false` to not send it.
+- Privacy options (all default `true`): `SendMachineName = false` sends no device name unless you pass one (`MachineName` or the
+  `machineName` argument of `ActivateAsync`; the dashboard shows a new device as "Unknown", a device already registered keeps the
+  name it had); `IncludeDiskId = false` / `IncludeBoardId = false` don't collect the disk / board identifier and send `"none"` for
+  that part. Decide before you ship: turning the board ID off on a device that is already activated (or turning either one off
+  under the strict matching strategy) makes it stop matching (`wrong_machine`); deactivate first, then activate again. With the
+  disk ID off and no board ID (the board ID off too, or one the device can't read, e.g. Linux without root), the device is
+  identified only by machine ID and host name; if either is missing, activation fails with `device_not_identified`. No effect
+  when you supply your own fingerprint.
 - Every request carries the device clock (`clientTime`); the server answers `clock_offset` when it is far off.
 - `LastErrorCode`: why the last refresh failed, also the one `CheckAsync()` makes (the server's code, or `network` when the
   server couldn't be reached); null after a successful refresh. The check result itself is unchanged.

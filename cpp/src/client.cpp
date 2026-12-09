@@ -1,4 +1,5 @@
 #include "licenserail/client.hpp"
+#include "fingerprint_sources.hpp"
 
 #include <array>
 #include <cctype>
@@ -155,12 +156,8 @@ static std::optional<std::string> read_file(const std::string& path) {
 }
 
 #if !defined(_WIN32) && !defined(__APPLE__)
-/// Linux disk id: the filesystem UUID of the root device (blkid, stdout only; nothing on a failure exit), like Go and .NET.
-static std::optional<std::string> linux_root_uuid() {
-    std::ifstream f("/proc/self/mountinfo");
-    if (!f) return std::nullopt;
-    std::string info((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
-    std::string dev = root_device(info);
+/// `blkid -s UUID -o value <device>` (stdout only; nothing on a failure exit), like Go and .NET.
+static std::optional<std::string> blkid_uuid(const std::string& dev) {
     // The device goes through the shell: only plain paths (/dev/sda2, /dev/mapper/vg-root, UUID=...) are passed.
     if (dev.empty() || !std::regex_match(dev, std::regex("[A-Za-z0-9/._:=+-]+"))) return std::nullopt;
     FILE* pipe = popen(("blkid -s UUID -o value " + dev + " 2>/dev/null").c_str(), "r");
@@ -175,48 +172,87 @@ static std::optional<std::string> linux_root_uuid() {
 }
 #endif
 
-Fingerprint collect_fingerprint(const std::string& vendor, const std::string& product) {
+namespace detail {
+
+FingerprintSources system_fingerprint_sources() {
+    FingerprintSources s;
+    s.run = [](const std::string& command) { return run(command); };
+    s.read_file = [](const std::string& path) { return read_file(path); };
+#if !defined(_WIN32) && !defined(__APPLE__)
+    s.blkid = [](const std::string& device) { return blkid_uuid(device); };
+#else
+    s.blkid = [](const std::string&) { return std::optional<std::string>(); };
+#endif
+    s.env = [](const std::string& name) -> std::optional<std::string> {
+        const char* v = std::getenv(name.c_str());
+        return v ? std::optional<std::string>(v) : std::nullopt;
+    };
+    return s;
+}
+
+static std::optional<FingerprintSources>& sources_override() {
+    static std::optional<FingerprintSources> sources;
+    return sources;
+}
+
+void set_fingerprint_sources(std::optional<FingerprintSources> sources) { sources_override() = std::move(sources); }
+
+Fingerprint collect_fingerprint_from(const FingerprintSources& src, const std::string& vendor, const std::string& product, bool include_disk_id,
+                                     bool include_board_id) {
     std::optional<std::string> machine, disk, host, board;
     std::string os;
 #ifdef _WIN32
     os = "windows";
-    machine = find(run("reg query HKLM\\SOFTWARE\\Microsoft\\Cryptography /v MachineGuid /reg:64"), "MachineGuid\\s+REG_SZ\\s+(\\S+)");
-    auto serial = [](const std::string& drive) -> std::optional<std::string> {
-        auto v = find(run("cmd /c vol " + drive), "([0-9A-F]{4}-[0-9A-F]{4})");
+    machine = find(src.run("reg query HKLM\\SOFTWARE\\Microsoft\\Cryptography /v MachineGuid /reg:64"), "MachineGuid\\s+REG_SZ\\s+(\\S+)");
+    auto serial = [&src](const std::string& drive) -> std::optional<std::string> {
+        auto v = find(src.run("cmd /c vol " + drive), "([0-9A-F]{4}-[0-9A-F]{4})");
         if (!v) return std::nullopt;
         std::string s = *v;
         s.erase(4, 1);
         return s;
     };
     // C: first, so devices registered with it keep the same value; the system drive only when C: gives no serial.
-    disk = serial("C:");
-    if (!disk) {
-        const char* sd = std::getenv("SystemDrive");
-        std::string system = sd ? sd : "";
+    if (include_disk_id) disk = serial("C:");
+    if (include_disk_id && !disk) {
+        std::string system = src.env("SystemDrive").value_or("");
         if (system.size() == 2 && std::isalpha(static_cast<unsigned char>(system[0])) && system[1] == ':' &&
             std::toupper(static_cast<unsigned char>(system[0])) != 'C')
             disk = serial(system);
     }
-    board = find(run("powershell -NoProfile -Command \"(Get-CimInstance Win32_ComputerSystemProduct).UUID\""), "([0-9A-F-]{36})");
-    if (const char* h = std::getenv("COMPUTERNAME")) host = h;
+    if (include_board_id) board = find(src.run("powershell -NoProfile -Command \"(Get-CimInstance Win32_ComputerSystemProduct).UUID\""), "([0-9A-F-]{36})");
+    host = src.env("COMPUTERNAME");
 #elif defined(__APPLE__)
     os = "macos";
-    std::string io = run("ioreg -rd1 -c IOPlatformExpertDevice");
+    // Also gives the machine id (serial number), so it runs with the board id off too; the UUID in it is then discarded.
+    std::string io = src.run("ioreg -rd1 -c IOPlatformExpertDevice");
     machine = find(io, "\"IOPlatformSerialNumber\"\\s*=\\s*\"([^\"]+)\"");
-    board = find(io, "\"IOPlatformUUID\"\\s*=\\s*\"([^\"]+)\"");
-    disk = find(run("diskutil info /"), "Volume UUID:\\s*([0-9A-F-]+)");
-    host = find(run("scutil --get LocalHostName"), "(\\S+)");
+    if (include_board_id) board = find(io, "\"IOPlatformUUID\"\\s*=\\s*\"([^\"]+)\"");
+    if (include_disk_id) disk = find(src.run("diskutil info /"), "Volume UUID:\\s*([0-9A-F-]+)");
+    host = find(src.run("scutil --get LocalHostName"), "(\\S+)");
 #else
     os = "linux";
-    machine = read_file("/etc/machine-id");
-    if (!machine) machine = read_file("/var/lib/dbus/machine-id");
-    board = read_file("/sys/class/dmi/id/product_uuid");
-    host = read_file("/etc/hostname");
-    disk = linux_root_uuid();
+    machine = src.read_file("/etc/machine-id");
+    if (!machine) machine = src.read_file("/var/lib/dbus/machine-id");
+    if (include_board_id) board = src.read_file("/sys/class/dmi/id/product_uuid");
+    host = src.read_file("/etc/hostname");
+    // Linux disk id: the filesystem UUID of the root device, like Go and .NET.
+    if (include_disk_id) {
+        std::string dev = root_device(src.read_file("/proc/self/mountinfo").value_or(""));
+        if (!dev.empty()) disk = src.blkid(dev);
+    }
 #endif
     if (board && std::regex_match(std::regex_replace(*board, std::regex("-"), ""), std::regex("[0Ff]*"))) board.reset();
     return {hash_component(vendor, product, "machine", machine), hash_component(vendor, product, "disk", disk), hash_component(vendor, product, "host", host),
             hash_component(vendor, product, "board", board), os};
+}
+
+}  // namespace detail
+
+Fingerprint collect_fingerprint(const std::string& vendor, const std::string& product) { return collect_fingerprint(vendor, product, true, true); }
+
+Fingerprint collect_fingerprint(const std::string& vendor, const std::string& product, bool include_disk_id, bool include_board_id) {
+    const auto& o = detail::sources_override();
+    return detail::collect_fingerprint_from(o ? *o : detail::system_fingerprint_sources(), vendor, product, include_disk_id, include_board_id);
 }
 
 /// The probe itself; empty when nothing could be read (an error or a timeout).
@@ -380,8 +416,16 @@ std::optional<bool> Client::virtual_machine() {
 }
 
 const Fingerprint& Client::fp() {
-    if (!fp_) fp_ = collect_fingerprint(options_.vendor, options_.product);
+    if (!fp_) fp_ = collect_fingerprint(options_.vendor, options_.product, options_.include_disk_id, options_.include_board_id);
     return *fp_;
+}
+
+/// The name passed per call, else Options::machine_name, else "Device"; with send_machine_name off and no name from the app the field
+/// is left out.
+static void add_machine_name(json& body, const Options& o, const std::string& machine_name) {
+    std::string name = !machine_name.empty() ? machine_name : o.machine_name;
+    if (name.empty() && o.send_machine_name) name = "Device";
+    if (!name.empty()) body["machineName"] = name;
 }
 
 static json fp_json(const Fingerprint& f) {
@@ -531,9 +575,8 @@ ActivationResult Client::activate(const std::string& key, const std::string& mac
     if (key.empty()) return {false, "bad_request", "Enter the license key."};
     // It would only use up a seat.
     if (!fp().matches(fp())) return {false, "device_not_identified", error_message("device_not_identified")};
-    std::string name = !machine_name.empty() ? machine_name : !options_.machine_name.empty() ? options_.machine_name : "Device";
-    json body = {{"licenseKey", key}, {"product", options_.product}, {"fingerprint", fp_json(fp())}, {"machineName", name},
-                 {"appVersion", options_.app_version}};
+    json body = {{"licenseKey", key}, {"product", options_.product}, {"fingerprint", fp_json(fp())}, {"appVersion", options_.app_version}};
+    add_machine_name(body, options_, machine_name);
     if (auto v = virtual_machine()) body["virtualMachine"] = *v;
     body["clientTime"] = format_time(now_ms());
     HttpResponse r = post("/api/client/v2/activate", body.dump());
@@ -615,8 +658,8 @@ ActivationResult Client::start_trial(const std::string& key_id) {
     std::string id = !key_id.empty() ? key_id : options_.key_id;
     if (id.empty()) return {false, "bad_request", "Set key_id in the options to start a trial."};
     if (!fp().matches(fp())) return {false, "device_not_identified", "This device can't be identified, so a trial can't start on it."};
-    json body = {{"keyId", id}, {"product", options_.product}, {"fingerprint", fp_json(fp())},
-                 {"machineName", !options_.machine_name.empty() ? options_.machine_name : "Device"}, {"appVersion", options_.app_version}};
+    json body = {{"keyId", id}, {"product", options_.product}, {"fingerprint", fp_json(fp())}, {"appVersion", options_.app_version}};
+    add_machine_name(body, options_, "");
     if (auto v = virtual_machine()) body["virtualMachine"] = *v;
     body["clientTime"] = format_time(now_ms());
     HttpResponse r = post("/api/client/v2/trial", body.dump());

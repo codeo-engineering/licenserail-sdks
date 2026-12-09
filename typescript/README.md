@@ -42,6 +42,13 @@ const canExport = client.license?.hasFeature('export')
   synchronous `isVirtualMachine()` still works but blocks until the probe ends the first time. The probe never runs at import
   or in the constructor: it starts at the first activate, checkout or trial (which waits for it, at most 5 seconds), or earlier
   in the background when you call `client.warmUpVirtualMachineDetection()` (returns at once; once per process).
+- Privacy options: `sendMachineName: false` sends no device name unless you pass one (the `machineName` option, or the name
+  argument of `activate()`; the dashboard shows a new device as "Unknown", a device already registered keeps the name it had);
+  `includeDiskId: false` / `includeBoardId: false` don't collect that identifier and send "none" instead. Decide before you ship:
+  turning the board ID off on a device that is already activated (or turning either one off under the strict matching strategy)
+  makes it stop matching (`wrong_machine`); deactivate first, then activate again. With the disk ID off and no board ID (the board
+  ID off too, or one the device can't read, e.g. Linux without root), the device is identified only by machine ID and host name;
+  if either is missing, activation fails with `device_not_identified`. No effect with a custom `fingerprint`.
 - Every request carries the device clock (`clientTime`); the server answers `clock_offset` when it is far off.
 - `lastErrorCode`: why the last refresh failed, also the one `check()` makes (the server's code, or `network` when the server
   couldn't be reached); null after a successful refresh. The check result itself is unchanged.

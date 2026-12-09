@@ -102,6 +102,7 @@ final class LicenseClient
      */
     public ?string $lastErrorCode = null;
     private bool $suppressTestLicenseWarning;
+    private bool $sendMachineName;
     /** The test-license warning goes to error_log once per process. */
     private static bool $testLicenseWarned = false;
     /** The token the server last refused with license_expired: kept, but Expired until a fresh token replaces it. */
@@ -121,8 +122,13 @@ final class LicenseClient
      * virtual machine or a container (with it on, a product that refuses virtual machines would refuse nearly every site); off sends
      * no virtualMachine field. transport: fn(string $url, string $json, int $timeout): ?array [status, body] or [status, body, headers], null when
      * the server couldn't be reached (default: wp_remote_post or PHP streams).
+     * sendMachineName: true (default) sends the server's host name as the device name when the app passes none to activate() or
+     * startTrial(); false sends no device name unless the app passes one, and the dashboard shows a new device as "Unknown" (a
+     * device already registered keeps the name it had).
+     * The site fingerprint never reads disk or board identifiers (they are always sent as the "none" placeholder), so there are no
+     * includeDiskId / includeBoardId options here.
      *
-     * @param array{serverUrl:string,vendor:string,product:string,publicKeyPem:string,storageDir?:string,appVersion?:string,refreshOnStartup?:bool,fingerprint?:array,siteUrl?:string,timeout?:int,keyId?:string,virtualMachine?:bool,detectVirtualMachine?:bool,transport?:callable,suppressTestLicenseWarning?:bool} $options
+     * @param array{serverUrl:string,vendor:string,product:string,publicKeyPem:string,storageDir?:string,appVersion?:string,refreshOnStartup?:bool,fingerprint?:array,siteUrl?:string,timeout?:int,keyId?:string,virtualMachine?:bool,detectVirtualMachine?:bool,transport?:callable,suppressTestLicenseWarning?:bool,sendMachineName?:bool} $options
      */
     public function __construct(array $options)
     {
@@ -143,6 +149,7 @@ final class LicenseClient
         $this->detectVirtualMachine = $options['detectVirtualMachine'] ?? false; // server-side: off by default (license-rules.md)
         $this->transport = $options['transport'] ?? null;
         $this->suppressTestLicenseWarning = $options['suppressTestLicenseWarning'] ?? false;
+        $this->sendMachineName = $options['sendMachineName'] ?? true;
         $this->clock = $options['clock'] ?? static fn(): int => time();
         $this->dir = $options['storageDir'] ?? sys_get_temp_dir() . '/licenserail/' . $this->product;
         if (!isset($options['storageDir']) && function_exists('get_option') && function_exists('update_option')) {
@@ -152,7 +159,7 @@ final class LicenseClient
         $this->fingerprint = $options['fingerprint'] ?? $this->siteFingerprint($options['siteUrl'] ?? null);
     }
 
-    /** Site-bound fingerprint: the normalized site host and an install id (WordPress: home_url() and wp_salt()). */
+    /** Site-bound fingerprint: the normalized site host and an install id (WordPress: home_url() and wp_salt()); disk and board are always "none". */
     private function siteFingerprint(?string $siteUrl): array
     {
         $url = $siteUrl ?? (function_exists('home_url') ? home_url() : ($_SERVER['HTTP_HOST'] ?? gethostname()));
@@ -248,6 +255,12 @@ final class LicenseClient
         return $r;
     }
 
+    /** The device name to send: the app's own, else the host name unless sendMachineName is off (then null: not sent). */
+    private function machineName(?string $name): ?string
+    {
+        return $name ?? ($this->sendMachineName ? (string) gethostname() : null);
+    }
+
     public function activate(string $licenseKey, ?string $machineName = null): ActivationResult
     {
         if (trim($licenseKey) === '') {
@@ -257,7 +270,10 @@ final class LicenseClient
             return new ActivationResult(false, "This device can't be identified, so a license can't be activated on it.", 'device_not_identified');
         }
         $body = ['licenseKey' => trim($licenseKey), 'product' => $this->product, 'fingerprint' => $this->fingerprint,
-            'machineName' => $machineName ?? (string) gethostname(), 'appVersion' => $this->appVersion];
+            'machineName' => $this->machineName($machineName), 'appVersion' => $this->appVersion];
+        if ($body['machineName'] === null) {
+            unset($body['machineName']); // sendMachineName off and no name from the app: none is sent
+        }
         if ($this->virtualMachine() !== null) {
             $body['virtualMachine'] = $this->virtualMachine();
         }
@@ -368,7 +384,7 @@ final class LicenseClient
 
     /**
      * Starts (or gets back) this site's keyless trial (needs the keyId option); stored and checked like a license, kind 'trial'.
-     * $machineName is the name shown to the vendor; the server's host name by default.
+     * $machineName is the name shown to the vendor; the server's host name by default (none with sendMachineName off).
      */
     public function startTrial(?string $machineName = null): ActivationResult
     {
@@ -378,8 +394,11 @@ final class LicenseClient
         if (!Licensing::matches($this->fingerprint, $this->fingerprint)) {
             return new ActivationResult(false, "This device can't be identified, so a trial can't start on it.", ErrorCodes::DEVICE_NOT_IDENTIFIED);
         }
-        $body = ['keyId' => $this->keyId, 'product' => $this->product, 'fingerprint' => $this->fingerprint, 'machineName' => $machineName ?? (string) gethostname(),
+        $body = ['keyId' => $this->keyId, 'product' => $this->product, 'fingerprint' => $this->fingerprint, 'machineName' => $this->machineName($machineName),
             'appVersion' => $this->appVersion];
+        if ($body['machineName'] === null) {
+            unset($body['machineName']); // sendMachineName off and no name from the app: none is sent
+        }
         if ($this->virtualMachine() !== null) {
             $body['virtualMachine'] = $this->virtualMachine();
         }

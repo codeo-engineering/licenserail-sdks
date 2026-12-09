@@ -250,6 +250,31 @@ $banned = $off->activate('LR-TEST');
 $check(!$banned->success && $banned->errorCode === ErrorCodes::DEVICE_BANNED && $off->license() !== null, 'device_banned surfaced');
 $check(ErrorCodes::message('seat_cooling_down') !== null && ErrorCodes::message('license_locked') !== null, 'default messages');
 
+// sendMachineName off: no host name in activate and trial bodies; a name the app passes is still sent.
+$dirNames = $dir . '-names';
+$unnamed = static fn() => new LicenseClient(['serverUrl' => 'https://licensing.test', 'vendor' => 'ten_x', 'product' => 'app', 'publicKeyPem' => $pem,
+    'keyId' => 'key_1', 'sendMachineName' => false, 'storageDir' => $dirNames, 'fingerprint' => $device, 'transport' => $transport]);
+$trialToken = [200, json_encode(['token' => $sign($payload(['licenseKey' => '', 'customer' => '', 'kind' => 'trial', 'trial' => true,
+    'expiresAt' => $end, 'refreshAfter' => $end, 'offlineUntil' => $end]))])];
+$replies[] = [200, json_encode(['token' => $sign($payload([]))])];
+$check($unnamed()->activate('LR-TEST')->success && !array_key_exists('machineName', $last()['body']), 'sendMachineName off: no machineName in activate');
+$replies[] = $trialToken;
+$check($unnamed()->startTrial()->success && !array_key_exists('machineName', $last()['body']), 'sendMachineName off: no machineName in trial');
+$replies[] = [200, json_encode(['token' => $sign($payload([]))])];
+$unnamed()->activate('LR-TEST', 'Front desk');
+$check(($last()['body']['machineName'] ?? null) === 'Front desk', 'sendMachineName off: an app-given name is sent in activate');
+$replies[] = $trialToken;
+$unnamed()->startTrial('Front desk');
+$check(($last()['body']['machineName'] ?? null) === 'Front desk', 'sendMachineName off: an app-given name is sent in trial');
+// The site fingerprint never reads disk or board ids: always the placeholder.
+$site = new LicenseClient(['serverUrl' => 'https://licensing.test', 'vendor' => 'ten_x', 'product' => 'app', 'publicKeyPem' => $pem,
+    'siteUrl' => 'https://www.example.com', 'storageDir' => $dirNames, 'transport' => $transport]);
+$replies[] = [200, json_encode(['token' => $sign($payload([]))])];
+$site->activate('LR-TEST');
+$fpSent = $last()['body']['fingerprint'];
+$check($fpSent['diskId'] === Licensing::UNAVAILABLE && $fpSent['boardId'] === Licensing::UNAVAILABLE && $fpSent['hostName'] !== Licensing::UNAVAILABLE,
+    'site fingerprint: disk and board are the placeholder');
+
 // Server-side SDK: virtual machine detection is off unless the vendor turns it on.
 $dir3 = $dir . '-3';
 $k = new LicenseClient(['serverUrl' => 'https://licensing.test', 'vendor' => 'ten_x', 'product' => 'app', 'publicKeyPem' => $pem,
@@ -418,7 +443,7 @@ $check(substr_count($logged, '[licenserail] Test license: not for production use
 ini_set('error_log', $previousLog === false ? '' : $previousLog);
 @unlink($logFile);
 
-foreach ([$dir, $dir2, $dir3, $dir4, $dir5, $dir6, $dir7, $dir8] as $d) {
+foreach ([$dir, $dir2, $dir3, $dir4, $dir5, $dir6, $dir7, $dir8, $dirNames] as $d) {
     array_map('unlink', glob("$d/*") ?: []);
     @rmdir($d);
 }

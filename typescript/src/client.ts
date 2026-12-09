@@ -38,7 +38,7 @@ export interface LicenseClientOptions {
   refreshOnStartup?: boolean
   /** Request timeout in milliseconds (default 10 s). */
   timeoutMs?: number
-  /** Overrides device fingerprinting (tests, custom hardware ids). */
+  /** Overrides device fingerprinting (tests, custom hardware ids); `includeDiskId` and `includeBoardId` then have no effect. */
   fingerprint?: () => Fingerprint
   /** Overrides the clock (tests). */
   now?: () => Date
@@ -49,6 +49,29 @@ export interface LicenseClientOptions {
   virtualMachine?: boolean | (() => boolean | null | Promise<boolean | null>)
   /** Detect virtual machines and containers and send the result (default true). false: `virtualMachine` is not sent. */
   detectVirtualMachine?: boolean
+  /**
+   * Send the computer's host name as the device name when the app passes none (default true). false: no device name is sent
+   * unless the app passes one (`machineName` here or in `activate()`), and the dashboard shows a new device as "Unknown" (a
+   * device already registered keeps the name it had).
+   */
+  sendMachineName?: boolean
+  /**
+   * Read the disk (system volume) identifier into the fingerprint (default true). false: it is not read (no command runs and no
+   * file is read for it) and "none" is sent instead. Decide before you ship: turning the board ID off on a device that is already
+   * activated (or turning either one off under the strict matching strategy) makes it stop matching (`wrong_machine`); deactivate
+   * first, then activate again. With the disk ID off and no board ID (`includeBoardId` false too, or one the device can't read,
+   * e.g. Linux without root), the device is identified only by machine ID and host name; if either is missing, activation fails
+   * with `device_not_identified`. No effect with a custom `fingerprint`.
+   */
+  includeDiskId?: boolean
+  /**
+   * Collect the board (SMBIOS / platform UUID) identifier into the fingerprint (default true). false: it isn't collected or sent
+   * (on macOS the system query that gives the serial number also returns it, and the SDK discards it) and "none" is sent instead.
+   * Decide before you ship: turning the board ID off on a device that is already activated (or turning either one off under the
+   * strict matching strategy) makes it stop matching (`wrong_machine`); deactivate first, then activate again. With the disk ID
+   * off too, the device is identified only by machine ID and host name (see `includeDiskId`). No effect with a custom `fingerprint`.
+   */
+  includeBoardId?: boolean
   /** Don't write the "Test license" warning (default false: written once per process with console.warn, to stderr). */
   suppressTestLicenseWarning?: boolean
 }
@@ -184,7 +207,8 @@ export class LicenseClient {
   private now(): Date { return this.options.now?.() ?? new Date() }
   /** The device clock (UTC, ISO 8601) sent as `clientTime`; the server refuses requests whose clock is too far off. */
   private clientTime(): string { return this.now().toISOString() }
-  private fingerprint(): Fingerprint { return (this.fp ??= this.options.fingerprint?.() ?? collectFingerprint(this.options.vendor, this.options.product)) }
+  private fingerprint(): Fingerprint { return (this.fp ??= this.options.fingerprint?.() ??
+    collectFingerprint(this.options.vendor, this.options.product, { includeDiskId: this.options.includeDiskId, includeBoardId: this.options.includeBoardId })) }
   /** Whether a license for this device would match it again; if not, activating would only use up a seat. */
   private identified(): boolean { return fingerprintMatches(this.fingerprint(), this.fingerprint()) }
   private get tokenPath() { return join(this.dir, 'license.lic') }
@@ -281,11 +305,16 @@ export class LicenseClient {
     return result
   }
 
+  /** The device name to send: the app's own, else the host name unless `sendMachineName` is false (then left out). */
+  private machineName(name?: string): string | undefined {
+    return name ?? this.options.machineName ?? (this.options.sendMachineName === false ? undefined : hostname())
+  }
+
   private async activationBody(licenseKey: string, machineName?: string) {
     const virtualMachine = await this.virtualMachineField()
     return {
       licenseKey: licenseKey.trim(), product: this.options.product, fingerprint: this.fingerprint(),
-      machineName: machineName ?? this.options.machineName ?? hostname(), appVersion: this.options.appVersion ?? null,
+      machineName: this.machineName(machineName), appVersion: this.options.appVersion ?? null,
       virtualMachine, clientTime: this.clientTime(),
     }
   }
@@ -326,7 +355,7 @@ export class LicenseClient {
     const virtualMachine = await this.virtualMachineField()
     const r = await this.post('/api/client/v2/trial', {
       keyId: this.options.keyId, product: this.options.product, fingerprint: this.fingerprint(),
-      machineName: this.options.machineName ?? hostname(), appVersion: this.options.appVersion ?? null,
+      machineName: this.machineName(), appVersion: this.options.appVersion ?? null,
       virtualMachine, clientTime: this.clientTime(),
     }).catch(() => null)
     if (!r) return offline()

@@ -46,6 +46,13 @@ if client.license and client.license.has_feature("export"):
   `client.warm_up_virtual_machine_detection()` (returns at once; call it when the app is about to ask for a key or start a trial).
   When it can't tell, nothing is sent.
   Override with `virtual_machine=True|False`, or pass `detect_virtual_machine=False` to send nothing.
+- Privacy options (all default `True`): `send_machine_name=False` sends no device name unless you pass `machine_name` (the
+  dashboard shows a new device as "Unknown", a device already registered keeps the name it had); `include_disk_id=False` /
+  `include_board_id=False` don't collect the disk / board identifier and send `"none"` for that part. Decide before you ship:
+  turning the board ID off on a device that is already activated (or turning either one off under the strict matching strategy)
+  makes it stop matching (`wrong_machine`); deactivate first, then activate again. With the disk ID off and no board ID (the board
+  ID off too, or one the device can't read, e.g. Linux without root), the device is identified only by machine ID and host name;
+  if either is missing, activation fails with `device_not_identified`. No effect with a custom `fingerprint=`.
 - Every activate, refresh, heartbeat, trial and borrow sends `clientTime` (UTC); a wrong device clock gives `clock_offset`.
 - `last_error_code`: why the last refresh failed, also the one `check()` makes (the server's code, or `"network"` when the
   server couldn't be reached); `None` after a successful refresh. The check result itself is unchanged.

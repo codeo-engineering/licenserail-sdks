@@ -5,9 +5,10 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { test } from 'node:test'
 import {
-  appVersionAllowed, cgroupIsContainer, compareVersions, cpuInfoHasHypervisor, detectVirtualMachine, ERROR_CODES, ERROR_MESSAGES, errorMessage, evaluate, fingerprintMatches,
+  appVersionAllowed, cgroupIsContainer, collectFingerprint, compareVersions, cpuInfoHasHypervisor, detectVirtualMachine, ERROR_CODES, ERROR_MESSAGES, errorMessage, evaluate, fingerprintMatches,
   isVersion, isVirtualHardware, isVirtualMachine, isWsl, License, LicenseClient, linuxIsVirtual, parseWindowsComputerSystem, sysctlSaysVirtual,
 } from '../dist/index.js'
+import { fingerprintSources } from '../dist/fingerprint.js'
 
 // License rules (license-rules.md): matching strategies, app versions, expiry flags, VM detection and the new requests.
 
@@ -220,6 +221,119 @@ test('virtual machine override and detection off', async () => {
   await later.client.activate('KEY')
   assert.equal(later.sent[0].body.virtualMachine, true)
   later.done()
+})
+
+test('sendMachineName false: no host name in activate and trial; an app-given name is still sent', async () => {
+  const end = at(14 * 24).toISOString()
+  const trial = payload({ kind: 'trial', trial: true, licenseKey: '', expiresAt: end, refreshAfter: end, offlineUntil: end })
+  const off = harness({ machineName: undefined, sendMachineName: false })
+  off.reply(payload())
+  await off.client.activate('KEY')
+  assert.equal('machineName' in off.sent[0].body, false)   // checkout uses the same activation body
+  off.done()
+  const offTrial = harness({ machineName: undefined, sendMachineName: false })
+  offTrial.reply(trial)
+  await offTrial.client.startTrial()
+  assert.equal('machineName' in offTrial.sent[0].body, false)
+  offTrial.done()
+  const named = harness({ machineName: undefined, sendMachineName: false })
+  named.reply(payload())
+  await named.client.activate('KEY', 'Front desk')
+  assert.equal(named.sent[0].body.machineName, 'Front desk')
+  named.done()
+  const option = harness({ sendMachineName: false })   // machineName option 'PC'
+  option.reply(trial)
+  await option.client.startTrial()
+  assert.equal(option.sent[0].body.machineName, 'PC')
+  option.done()
+  const byDefault = harness({ machineName: undefined })
+  byDefault.reply(payload())
+  await byDefault.client.activate('KEY')
+  assert.equal(typeof byDefault.sent[0].body.machineName, 'string')
+  byDefault.done()
+})
+
+/** Canned command output and files for each platform; records every command run and file read. */
+function fakeSources(os) {
+  const touched = []
+  const outputs = {
+    reg: '    MachineGuid    REG_SZ    abc-123',
+    cmd: ' Volume Serial Number is ABCD-1234',
+    powershell: '4C4C4544-0031-3510-8052-B4C04F333232',
+    ioreg: '"IOPlatformSerialNumber" = "C02X"\n"IOPlatformUUID" = "4C4C4544-0031-3510-8052-B4C04F333232"',
+    diskutil: 'Volume UUID: 1234ABCD-0000-1111-2222-333344445555',
+    scutil: 'mac',
+    blkid: '1234abcd-0000',
+  }
+  const files = {
+    '/etc/machine-id': 'mid',
+    '/proc/self/mountinfo': '36 35 98:0 / / rw - ext4 /dev/sda1 rw',
+    '/sys/class/dmi/id/product_uuid': '4C4C4544-0031-3510-8052-B4C04F333232',
+  }
+  return {
+    touched,
+    sources: {
+      run: (cmd) => { touched.push(cmd); return outputs[cmd] ?? null },
+      readFirst: (...paths) => { touched.push(paths[0]); return files[paths[0]] ?? null },
+      platform: () => os,
+      hostname: () => 'host-1',
+    },
+  }
+}
+
+const DISK_OR_BOARD = ['cmd', 'diskutil', 'blkid', 'powershell', '/proc/self/mountinfo', '/sys/class/dmi/id/product_uuid']
+
+/** Runs fn with the fingerprint sources replaced by fakeSources(os); returns fn's result and what was touched. */
+async function withFakeSources(os, fn) {
+  const saved = { ...fingerprintSources }
+  const fake = fakeSources(os)
+  Object.assign(fingerprintSources, fake.sources)
+  try {
+    return { result: await fn(), touched: fake.touched }
+  } finally {
+    Object.assign(fingerprintSources, saved)
+  }
+}
+
+test('includeDiskId / includeBoardId false: those parts are not collected and sent as "none"', async () => {
+  for (const os of ['win32', 'darwin', 'linux']) {
+    const { result: all } = await withFakeSources(os, () => collectFingerprint('ten_x', 'app'))
+    assert.notEqual(all.diskId, 'none', os)
+    assert.notEqual(all.boardId, 'none', os)
+    const { result: off, touched } = await withFakeSources(os, () => collectFingerprint('ten_x', 'app', { includeDiskId: false, includeBoardId: false }))
+    assert.equal(off.diskId, 'none', os)
+    assert.equal(off.boardId, 'none', os)
+    assert.equal(off.machineId, all.machineId, os)
+    assert.equal(off.hostName, all.hostName, os)
+    assert.deepEqual(touched.filter((v) => DISK_OR_BOARD.includes(v)), [], os)   // no command or file just for them
+    const { result: noBoard } = await withFakeSources(os, () => collectFingerprint('ten_x', 'app', { includeBoardId: false }))
+    assert.deepEqual([noBoard.diskId, noBoard.boardId], [all.diskId, 'none'], os)
+    const { result: noDisk } = await withFakeSources(os, () => collectFingerprint('ten_x', 'app', { includeDiskId: false, includeBoardId: true }))
+    assert.deepEqual([noDisk.diskId, noDisk.boardId], ['none', all.boardId], os)
+  }
+})
+
+test('the client passes includeDiskId / includeBoardId to fingerprint collection', async () => {
+  const { result: body, touched } = await withFakeSources('linux', async () => {
+    const h = harness({ fingerprint: undefined, includeDiskId: false, includeBoardId: false })
+    h.reply(payload())
+    await h.client.activate('KEY')
+    h.done()
+    return h.sent[0].body
+  })
+  assert.equal(body.fingerprint.diskId, 'none')
+  assert.equal(body.fingerprint.boardId, 'none')
+  assert.notEqual(body.fingerprint.machineId, 'none')
+  assert.deepEqual(touched.filter((v) => DISK_OR_BOARD.includes(v)), [])
+  const { result: onBody } = await withFakeSources('linux', async () => {
+    const h = harness({ fingerprint: undefined })
+    h.reply(payload())
+    await h.client.activate('KEY')
+    h.done()
+    return h.sent[0].body
+  })
+  assert.notEqual(onBody.fingerprint.diskId, 'none')
+  assert.notEqual(onBody.fingerprint.boardId, 'none')
 })
 
 test('startTrial: request, stored like a license, never refreshed', async () => {

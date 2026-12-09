@@ -41,6 +41,10 @@ $canExport = $client->license()?->hasFeature('export');
   sends a value of your own. Detection never runs in the constructor: the first activation, checkout or trial runs it (a few file
   reads, no shell command, so there is no warm-up method: nothing would run in the background in PHP). Every call sends the
   server's clock as `clientTime`. `check()` refreshes online at once when the offline check gives `AppVersionNotAllowed`.
+- `'sendMachineName' => false` sends no device name unless you pass one to `activate()` / `startTrial()` (the dashboard shows a
+  new device as "Unknown", a device already registered keeps the name it had). The site fingerprint (site host + install id)
+  never reads disk or board identifiers: they are always sent as "none",
+  so there are no disk/board options.
 - Server refusals come back as `errorCode` (constants in `ErrorCodes`, e.g. `device_banned`, `license_locked`, `clock_offset`,
   `app_version_not_allowed`, `location_not_allowed`, `seat_cooling_down`, `deactivation_limit_reached`, `virtual_machine_not_allowed`,
   `ip_blocked`); they keep the local license. `$client->lastErrorCode` holds the last refused refresh (`network`

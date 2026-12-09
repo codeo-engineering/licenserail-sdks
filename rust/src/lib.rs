@@ -19,7 +19,7 @@ mod fingerprint;
 pub mod virtualization;
 
 pub use client::{error_message, ActivationResult, CheckResult, LicenseClient, Options, UseResult, ERROR_MESSAGES, EXPIRED_RETRY};
-pub use fingerprint::collect_fingerprint;
+pub use fingerprint::{collect_fingerprint, collect_fingerprint_with};
 pub use virtualization::detect_virtual_machine;
 
 use std::cmp::Ordering;

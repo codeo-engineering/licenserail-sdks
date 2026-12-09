@@ -37,6 +37,14 @@ boolean canExport = client.license() != null && client.license().hasFeature("exp
   `.virtualMachine(true|false)` overrides it, `.detectVirtualMachine(false)` turns it off. `VirtualMachines.tryDetect()` returns
   `Optional<Boolean>` (empty = unknown); `VirtualMachines.detect()` never returns null (false when unknown). Every call sends the
   device clock as `clientTime`.
+- Privacy options: `.sendMachineName(false)` sends no device name (host name or Android model) unless you set `.machineName(...)`
+  (`activate()` and `startTrial()` take no name of their own; the dashboard shows a new device as "Unknown", a device already
+  registered keeps the name it had); `.includeDiskId(false)` / `.includeBoardId(false)` don't collect that identifier and send
+  "none" instead. Decide before you ship: turning the board ID off on a device that is already activated (or turning either one
+  off under the strict matching strategy) makes it stop matching (`wrong_machine`); deactivate first, then activate again. With
+  the disk ID off and no board ID (the board ID off too, or one the device can't read, e.g. Linux without root), the device is
+  identified only by machine ID and host name; if either is missing, activation fails with `device_not_identified`. No effect with
+  a custom `fingerprint`.
 - New in this version: `Licensing.Status.AppVersionNotAllowed`; an exhaustive `switch` over `Status` needs a case for it. The
   0.1.3 `LicenseOptions` constructor (10 parameters) still works; prefer `LicenseOptions.builder()`.
 - Server refusals come back as `errorCode` (constants in `ErrorCodes`, e.g. `device_banned`, `license_locked`, `clock_offset`,

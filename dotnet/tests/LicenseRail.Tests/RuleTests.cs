@@ -227,19 +227,28 @@ public class RuleTests
         public readonly LicenseClient Client;
         public int Probes;
 
-        public Harness(bool? vmOverride = null, bool detect = true, bool detected = true, string? keyId = "kid-1")
+        public Harness(bool? vmOverride = null, bool detect = true, bool detected = true, string? keyId = "kid-1", string? machineName = "PC",
+            bool sendMachineName = true, bool includeDiskId = true, bool includeBoardId = true,
+            Func<string, string, bool, bool, MachineFingerprint>? collect = null)
         {
-            Client = NewClient(vmOverride, detect, detected, keyId);
+            Client = NewClient(vmOverride, detect, detected, keyId, machineName, sendMachineName, includeDiskId, includeBoardId, collect);
         }
 
-        /// <summary>Another client on the same storage, server and clock: the app started again.</summary>
-        public LicenseClient NewClient(bool? vmOverride = null, bool detect = true, bool detected = true, string? keyId = "kid-1")
+        /// <summary>
+        /// Another client on the same storage, server and clock: the app started again. With <paramref name="collect"/> the client
+        /// collects its own fingerprint through it (as with no fingerprint given); otherwise it uses the fixed <see cref="Machine"/>.
+        /// </summary>
+        public LicenseClient NewClient(bool? vmOverride = null, bool detect = true, bool detected = true, string? keyId = "kid-1",
+            string? machineName = "PC", bool sendMachineName = true, bool includeDiskId = true, bool includeBoardId = true,
+            Func<string, string, bool, bool, MachineFingerprint>? collect = null)
         {
             return new LicenseClient(new LicenseClientOptions
             {
                 ServerUrl = new Uri("https://api.example/"), Vendor = "ten_x", Product = "app", PublicKeyPem = Key.ExportSubjectPublicKeyInfoPem(),
-                KeyId = keyId, StorageDirectory = Dir, AppVersion = "2.0.0", MachineName = "PC", VirtualMachine = vmOverride, DetectVirtualMachine = detect,
-            }, () => Machine, Clock, Server, () => { Probes++; return detected; });
+                KeyId = keyId, StorageDirectory = Dir, AppVersion = "2.0.0", MachineName = machineName, VirtualMachine = vmOverride, DetectVirtualMachine = detect,
+                SendMachineName = sendMachineName, IncludeDiskId = includeDiskId, IncludeBoardId = includeBoardId,
+            }, collect is null ? () => Machine : null, Clock, Server, () => { Probes++; return detected; },
+                collect ?? ((_, _, _, _) => throw new InvalidOperationException("the fixed machine is used")));
         }
 
         public string Token(LicensePayload p) => LicenseToken.Sign(p, Key);
@@ -288,6 +297,111 @@ public class RuleTests
         await off.Client.ActivateAsync("KEY");
         Assert.Null(off.Server.Requests[0].Body["virtualMachine"]);
         Assert.False(off.Client.IsVirtualMachine());
+    }
+
+    [Fact]
+    public async Task SendMachineNameOff()
+    {
+        using var off = new Harness(machineName: null, sendMachineName: false);
+        off.Reply(Payload());
+        await off.Client.ActivateAsync("KEY");
+        // .NET sends the field as an explicit null (no host name), not a missing property
+        Assert.True(off.Server.Requests[0].Body.TryGetPropertyValue("machineName", out JsonNode? activateName));
+        Assert.Null(activateName);
+        off.Reply(Payload(p => p with { Kind = LicenseKinds.Trial, Trial = true, LicenseKey = "", ExpiresAt = T0.AddDays(14), RefreshAfter = T0.AddDays(14), OfflineUntil = T0.AddDays(14) }));
+        await off.Client.StartTrialAsync();
+        Assert.True(off.Server.Requests[1].Body.TryGetPropertyValue("machineName", out JsonNode? trialName));
+        Assert.Null(trialName);
+
+        off.Reply(Payload());
+        await off.Client.ActivateAsync("KEY", "Desk"); // a name the app passes is still sent
+        Assert.Equal("Desk", off.Server.Requests[2].Body["machineName"]!.GetValue<string>());
+
+        using var option = new Harness(machineName: "PC", sendMachineName: false);
+        option.Reply(Payload());
+        await option.Client.ActivateAsync("KEY");
+        Assert.Equal("PC", option.Server.Requests[0].Body["machineName"]!.GetValue<string>());
+
+        using var on = new Harness(machineName: null);
+        on.Reply(Payload());
+        await on.Client.ActivateAsync("KEY");
+        Assert.Equal(Environment.MachineName, on.Server.Requests[0].Body["machineName"]!.GetValue<string>());
+    }
+
+    private static readonly string[] DiskCommands = ["cmd", "diskutil", "blkid"];
+    private const string BoardFile = "/sys/class/dmi/id/product_uuid";
+
+    private static (MachineFingerprint Fp, List<string> Commands, List<string> Files) CollectWithFakes(bool disk, bool board)
+    {
+        var commands = new List<string>();
+        var files = new List<string>();
+        string? Run(string file, string args)
+        {
+            commands.Add(file);
+            return file switch
+            {
+                "reg" => "    MachineGuid    REG_SZ    abc-123",
+                "cmd" => " Volume Serial Number is ABCD-1234",
+                "powershell" => "4C4C4544-0031-3510-8052-B4C04F333232",
+                "ioreg" => "\"IOPlatformSerialNumber\" = \"C02X\"\n\"IOPlatformUUID\" = \"4C4C4544-0031-3510-8052-B4C04F333232\"",
+                "diskutil" => "Volume UUID: 1234ABCD-0000-1111-2222-333344445555",
+                "scutil" => "mac",
+                "blkid" => "1234abcd-0000",
+                _ => null,
+            };
+        }
+        string? Read(string[] paths)
+        {
+            files.AddRange(paths);
+            return paths[0] switch
+            {
+                "/etc/machine-id" => "mid",
+                "/proc/self/mountinfo" => "36 35 98:0 / / rw - ext4 /dev/sda1 rw",
+                BoardFile => "4C4C4544-0031-3510-8052-B4C04F333232",
+                _ => null,
+            };
+        }
+        return (Fingerprints.Collect("ten_x", "app", disk, board, Run, Read), commands, files);
+    }
+
+    [Fact]
+    public void DiskAndBoardIdsCanBeLeftOut()
+    {
+        var (all, _, _) = CollectWithFakes(true, true);
+        Assert.NotEqual(MachineFingerprint.Unavailable, all.DiskId);
+        Assert.NotEqual(MachineFingerprint.Unavailable, all.BoardId);
+
+        var (none, commands, files) = CollectWithFakes(false, false);
+        Assert.Equal(MachineFingerprint.Unavailable, none.DiskId);
+        Assert.Equal(MachineFingerprint.Unavailable, none.BoardId);
+        Assert.Equal(all.MachineId, none.MachineId);
+        Assert.Equal(all.HostName, none.HostName);
+        Assert.DoesNotContain(commands, c => DiskCommands.Contains(c) || c == "powershell"); // nothing run or read just for them
+        Assert.DoesNotContain(files, f => f is "/proc/self/mountinfo" or BoardFile);
+
+        var (noDisk, _, _) = CollectWithFakes(false, true);
+        Assert.Equal((MachineFingerprint.Unavailable, all.BoardId), (noDisk.DiskId, noDisk.BoardId));
+        var (noBoard, _, _) = CollectWithFakes(true, false);
+        Assert.Equal((all.DiskId, MachineFingerprint.Unavailable), (noBoard.DiskId, noBoard.BoardId));
+    }
+
+    [Theory]
+    [InlineData(true, true)]
+    [InlineData(false, true)]
+    [InlineData(true, false)]
+    [InlineData(false, false)]
+    public async Task ClientPassesDiskAndBoardOptionsToTheCollector(bool includeDisk, bool includeBoard)
+    {
+        var calls = new List<(string Vendor, string Product, bool Disk, bool Board)>();
+        MachineFingerprint Collect(string vendor, string product, bool disk, bool board)
+        {
+            calls.Add((vendor, product, disk, board));
+            return Machine;
+        }
+        using var h = new Harness(includeDiskId: includeDisk, includeBoardId: includeBoard, collect: Collect);
+        h.Reply(Payload());
+        await h.Client.ActivateAsync("KEY");
+        Assert.Equal([("ten_x", "app", includeDisk, includeBoard)], calls); // collected once, with the options
     }
 
     [Fact]

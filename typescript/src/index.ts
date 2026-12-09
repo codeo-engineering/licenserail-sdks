@@ -1,5 +1,5 @@
 export * from './core.js'
-export { collectFingerprint } from './fingerprint.js'
+export { collectFingerprint, type FingerprintOptions } from './fingerprint.js'
 export {
   detectVirtualMachine, isVirtualMachine, isVirtualHardware, cpuInfoHasHypervisor, cgroupIsContainer, sysctlSaysVirtual, isWsl, linuxIsVirtual,
   parseWindowsComputerSystem, VM_PROBE_TIMEOUT_MS, type LinuxProbe,

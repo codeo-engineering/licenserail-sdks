@@ -113,6 +113,21 @@ public final class RulesTests {
         check("box".equals(Fingerprints.hostNameFallback("box\n", "env")) && "env".equals(Fingerprints.hostNameFallback(null, " env "))
             && "env".equals(Fingerprints.hostNameFallback("  \n", "env")) && Fingerprints.hostNameFallback(null, null) == null, "host name fallbacks");
         check(VirtualMachines.fromLinux("Microsoft Corporation", "Virtual Machine", cpuHost, false, "0::/", "6.5.0-azure"), "linux hyper-v guest");
+        // includeDiskId / includeBoardId off: not collected (no command or file just for them), sent as the placeholder; the
+        // defaults still read them. Fake command output and files for each OS, so this runs the same on every machine.
+        for (String os : List.of("windows 11", "mac os x", "linux")) {
+            Licensing.Fingerprint all = Fingerprints.collect("ten_x", "app", true, true, new FakeSources(os));
+            check(!Licensing.UNAVAILABLE.equals(all.diskId) && !Licensing.UNAVAILABLE.equals(all.boardId), os + ": defaults read disk and board");
+            FakeSources off = new FakeSources(os);
+            Licensing.Fingerprint none = Fingerprints.collect("ten_x", "app", false, false, off);
+            check(Licensing.UNAVAILABLE.equals(none.diskId) && Licensing.UNAVAILABLE.equals(none.boardId), os + ": disk/board off: placeholder");
+            check(none.machineId.equals(all.machineId) && none.hostName.equals(all.hostName), os + ": disk/board off: machine and host unchanged");
+            check(off.diskOrBoardTouched() == null, os + ": disk/board off: not read (" + off.diskOrBoardTouched() + ")");
+            Licensing.Fingerprint diskOnly = Fingerprints.collect("ten_x", "app", true, false, new FakeSources(os));
+            check(diskOnly.diskId.equals(all.diskId) && Licensing.UNAVAILABLE.equals(diskOnly.boardId), os + ": board off only: disk still read");
+            Licensing.Fingerprint boardOnly = Fingerprints.collect("ten_x", "app", false, true, new FakeSources(os));
+            check(boardOnly.boardId.equals(all.boardId) && Licensing.UNAVAILABLE.equals(boardOnly.diskId), os + ": disk off only: board still read");
+        }
     }
 
     private static void versions() {
@@ -405,6 +420,54 @@ public final class RulesTests {
             reply(200, Map.of("token", sign(payload(Map.of()))));
             check(d.activate("LR-TEST").success() && !last().body().containsKey("virtualMachine") && d.virtualMachine() == null,
                 "detection off: no virtualMachine sent");
+
+            // sendMachineName(false): no host name / model in activate and trial; a machineName set by the app is still sent
+            Instant trialEnd = Instant.now().plus(Duration.ofDays(14));
+            Map<String, Object> trialToken = Map.of("token", sign(payload(Map.of("licenseKey", "", "customer", "", "kind", "trial", "trial", true,
+                "expiresAt", trialEnd.toString(), "refreshAfter", trialEnd.toString(), "offlineUntil", trialEnd.toString()))));
+            LicenseClient unnamed = new LicenseClient(LicenseOptions.builder().serverUrl(url).vendor("ten_x").product("app").publicKeyPem(pem).keyId("key_1")
+                .sendMachineName(false).virtualMachine(false).storageDir(Files.createTempDirectory("licenserail-rules")).fingerprint(() -> DEVICE).build());
+            reply(200, Map.of("token", sign(payload(Map.of()))));
+            check(unnamed.activate("LR-TEST").success() && !last().body().containsKey("machineName"), "sendMachineName off: no machineName in activate");
+            LicenseClient unnamedTrial = new LicenseClient(LicenseOptions.builder().serverUrl(url).vendor("ten_x").product("app").publicKeyPem(pem).keyId("key_1")
+                .sendMachineName(false).virtualMachine(false).storageDir(Files.createTempDirectory("licenserail-rules")).fingerprint(() -> DEVICE).build());
+            reply(200, trialToken);
+            check(unnamedTrial.startTrial().success() && !last().body().containsKey("machineName"), "sendMachineName off: no machineName in trial");
+            LicenseClient named = new LicenseClient(LicenseOptions.builder().serverUrl(url).vendor("ten_x").product("app").publicKeyPem(pem).keyId("key_1")
+                .sendMachineName(false).machineName("Front desk").virtualMachine(false).storageDir(Files.createTempDirectory("licenserail-rules"))
+                .fingerprint(() -> DEVICE).build());
+            reply(200, Map.of("token", sign(payload(Map.of()))));
+            check(named.activate("LR-TEST").success() && "Front desk".equals(last().body().get("machineName")), "sendMachineName off: an app-set name is sent");
+            reply(200, trialToken);
+            check(named.startTrial().success() && "Front desk".equals(last().body().get("machineName")), "sendMachineName off: an app-set name is sent in trial");
+            LicenseOptions defaults = LicenseOptions.builder().serverUrl(url).vendor("ten_x").product("app").publicKeyPem(pem).build();
+            check(defaults.sendMachineName() && defaults.includeDiskId() && defaults.includeBoardId(), "privacy options default on");
+
+            // The client passes includeDiskId / includeBoardId to fingerprint collection (no custom fingerprint).
+            Fingerprints.Sources savedSources = Fingerprints.sources;
+            try {
+                FakeSources fake = new FakeSources("linux");
+                Fingerprints.sources = fake;
+                LicenseClient bare = new LicenseClient(LicenseOptions.builder().serverUrl(url).vendor("ten_x").product("app").publicKeyPem(pem)
+                    .includeDiskId(false).includeBoardId(false).virtualMachine(false).storageDir(Files.createTempDirectory("licenserail-rules")).build());
+                reply(200, Map.of("token", sign(payload(Map.of()))));
+                bare.activate("LR-TEST");
+                @SuppressWarnings("unchecked") Map<String, Object> sentFp = (Map<String, Object>) last().body().get("fingerprint");
+                check(Licensing.UNAVAILABLE.equals(sentFp.get("diskId")) && Licensing.UNAVAILABLE.equals(sentFp.get("boardId"))
+                    && !Licensing.UNAVAILABLE.equals(sentFp.get("machineId")), "client: disk/board off reach collection");
+                check(fake.diskOrBoardTouched() == null, "client: disk/board off: not read (" + fake.diskOrBoardTouched() + ")");
+                FakeSources fakeOn = new FakeSources("linux");
+                Fingerprints.sources = fakeOn;
+                LicenseClient bareOn = new LicenseClient(LicenseOptions.builder().serverUrl(url).vendor("ten_x").product("app").publicKeyPem(pem)
+                    .virtualMachine(false).storageDir(Files.createTempDirectory("licenserail-rules")).build());
+                reply(200, Map.of("token", sign(payload(Map.of()))));
+                bareOn.activate("LR-TEST");
+                @SuppressWarnings("unchecked") Map<String, Object> sentOn = (Map<String, Object>) last().body().get("fingerprint");
+                check(!Licensing.UNAVAILABLE.equals(sentOn.get("diskId")) && !Licensing.UNAVAILABLE.equals(sentOn.get("boardId")),
+                    "client: defaults collect disk and board");
+            } finally {
+                Fingerprints.sources = savedSources;
+            }
             reply(200, Map.of("token", sign(payload(Map.of()))));
             d.refresh(List.of("clock_rollback"));
             check(last().path().equals("/api/client/v2/refresh") && isClientTime(last().body().get("clientTime")), "refresh clientTime");
@@ -644,6 +707,44 @@ public final class RulesTests {
             if (vendorProp == null) System.clearProperty("java.vm.vendor"); else System.setProperty("java.vm.vendor", vendorProp);
         }
         check(!Fingerprints.isAndroid(), "android: not detected on the desktop JVM");
+    }
+
+    /** Canned command output and files for one OS; records every command run and file read. */
+    private static final class FakeSources implements Fingerprints.Sources {
+        private static final List<String> DISK_OR_BOARD = List.of("cmd", "diskutil", "blkid", "powershell", "/proc/self/mountinfo",
+            "/sys/class/dmi/id/product_uuid");
+        private final String os;
+        final List<String> touched = new ArrayList<>();
+
+        FakeSources(String os) { this.os = os; }
+
+        /** The first command or file only the disk or board identifier needs; null when none was touched. */
+        String diskOrBoardTouched() { return touched.stream().filter(DISK_OR_BOARD::contains).findFirst().orElse(null); }
+
+        @Override public String run(String... cmd) {
+            touched.add(cmd[0]);
+            switch (cmd[0]) {
+                case "reg": return "    MachineGuid    REG_SZ    abc-123";
+                case "cmd": return " Volume Serial Number is ABCD-1234";
+                case "powershell": return "4C4C4544-0031-3510-8052-B4C04F333232";
+                case "ioreg": return "\"IOPlatformSerialNumber\" = \"C02X\"\n\"IOPlatformUUID\" = \"4C4C4544-0031-3510-8052-B4C04F333232\"";
+                case "diskutil": return "Volume UUID: 1234ABCD-0000-1111-2222-333344445555";
+                case "blkid": return "1234abcd-0000";
+                default: return null;
+            }
+        }
+        @Override public String runChecked(String... cmd) { return run(cmd); }
+        @Override public String file(String path) {
+            touched.add(path);
+            switch (path) {
+                case "/etc/machine-id": return "mid";
+                case "/proc/self/mountinfo": return "36 35 98:0 / / rw - ext4 /dev/sda1 rw";
+                case "/sys/class/dmi/id/product_uuid": return "4C4C4544-0031-3510-8052-B4C04F333232";
+                default: return null;
+            }
+        }
+        @Override public String hostName() { return "host-1"; }
+        @Override public String osName() { return os; }
     }
 
     private static void check(boolean ok, String what) {

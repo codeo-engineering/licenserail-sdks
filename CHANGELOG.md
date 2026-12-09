@@ -6,6 +6,7 @@ when they are released).
 
 ## Unreleased
 
+- All SDKs: an option to send no device name (`sendMachineName`; Go `OmitMachineName`): when off, no name from the computer is sent and a name the app passes is still sent (YouTrack 26007-175). Options to leave the disk and board ids out of the fingerprint (`includeDiskId`, `includeBoardId`; Go `ExcludeDiskID`, `ExcludeBoardID`): the SDK doesn't read them and sends `none` (YouTrack 26007-176); PHP has only the first, as its site fingerprint never reads them. Defaults unchanged. Test vectors: two match cases for a device without disk and board ids. Compatibility: new fields on Rust `Options` (use `..Default::default()` in struct literals), three new components on the Java `LicenseOptions` record (constructors kept), C++ `Options`/`Client` layout changed (rebuild; the C ABI only gains setters), Python `client.machine_name` may be `None`
 - Copyright and author: the LICENSE files, package metadata (npm, NuGet, Maven, Composer, PyPI, crates.io), the YouTrack package README and the bundle banner name Codeo Mühendislik ve Bilişim Teknolojileri Sanayi Ticaret Limited Şirketi, the owner of LicenseRail, instead of Codeo Solutions Limited (YouTrack 26007-270). Takes effect on each package's next release
 
 Ships with the next CLI release:

@@ -18,6 +18,7 @@
 
 #include "licenserail/client.hpp"
 #include "licenserail/licenserail_c.h"
+#include "../src/fingerprint_sources.hpp"
 
 using nlohmann::json;
 using namespace licenserail;
@@ -509,6 +510,140 @@ static void warm_up() {
     licenserail_destroy(c2);
 }
 
+/// Canned command output and files (every platform's); records every command run and file read.
+struct FakeSources {
+    std::vector<std::string> touched;
+
+    /// The first command or file only the disk or board id needs; empty when none was touched.
+    std::string disk_or_board_touched() const {
+        static const std::vector<std::string> disk_or_board = {"cmd /c vol", "powershell", "diskutil", "blkid", "/proc/self/mountinfo",
+                                                               "/sys/class/dmi/id/product_uuid"};
+        for (const auto& t : touched)
+            for (const auto& d : disk_or_board)
+                if (t.rfind(d, 0) == 0) return t;
+        return "";
+    }
+
+    detail::FingerprintSources sources() {
+        detail::FingerprintSources s;
+        s.run = [this](const std::string& command) -> std::string {
+            touched.push_back(command);
+            if (command.rfind("reg ", 0) == 0) return "    MachineGuid    REG_SZ    abc-123";
+            if (command.rfind("cmd /c vol", 0) == 0) return " Volume Serial Number is ABCD-1234";
+            if (command.rfind("powershell", 0) == 0) return "4C4C4544-0031-3510-8052-B4C04F333232";
+            if (command.rfind("ioreg", 0) == 0) return "\"IOPlatformSerialNumber\" = \"C02X\"\n\"IOPlatformUUID\" = \"4C4C4544-0031-3510-8052-B4C04F333232\"";
+            if (command.rfind("diskutil", 0) == 0) return "Volume UUID: 1234ABCD-0000-1111-2222-333344445555";
+            if (command.rfind("scutil", 0) == 0) return "mac";
+            return "";
+        };
+        s.read_file = [this](const std::string& path) -> std::optional<std::string> {
+            touched.push_back(path);
+            if (path == "/etc/machine-id") return "mid";
+            if (path == "/etc/hostname") return "host-1";
+            if (path == "/proc/self/mountinfo") return "36 35 98:0 / / rw - ext4 /dev/sda1 rw";
+            if (path == "/sys/class/dmi/id/product_uuid") return "4C4C4544-0031-3510-8052-B4C04F333232";
+            return std::nullopt;
+        };
+        s.blkid = [this](const std::string& device) -> std::optional<std::string> {
+            touched.push_back("blkid " + device);
+            return "1234abcd-0000";
+        };
+        s.env = [](const std::string& name) -> std::optional<std::string> {
+            if (name == "COMPUTERNAME") return "host-1";
+            return std::nullopt;
+        };
+        return s;
+    }
+};
+
+/// send_machine_name, include_disk_id and include_board_id (all default true).
+static void privacy_options() {
+    Options defaults;
+    check(defaults.send_machine_name && defaults.include_disk_id && defaults.include_board_id, "privacy options default on");
+    std::vector<json> bodies;
+    Options o;
+    o.server_url = "https://licensing.test";
+    o.vendor = "ten_x";
+    o.product = "app";
+    o.public_key_pem = Signer().pem;
+    o.storage_dir = (std::filesystem::temp_directory_path() /
+                     ("licenserail-privacy-" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()))).string();
+    o.fingerprint = Fingerprint{"m", "d", "h", "b", "linux"};
+    o.key_id = "key_1";
+    o.detect_virtual_machine = false;
+    o.transport = [&](const std::string&, const std::string& body, int) {
+        bodies.push_back(json::parse(body));
+        return HttpResponse{403, R"({"code":"device_banned","message":"No."})"};
+    };
+    Client on(o);
+    on.activate("LR-TEST");
+    check(bodies.back()["machineName"] == "Device", "default: Device when no name is passed");
+
+    o.send_machine_name = false;
+    Client off(o);
+    off.activate("LR-TEST");
+    check(!bodies.back().contains("machineName"), "send_machine_name off: no machineName in activate");
+    off.start_trial();
+    check(!bodies.back().contains("machineName"), "send_machine_name off: no machineName in trial");
+    off.activate("LR-TEST", "Desk");
+    check(bodies.back()["machineName"] == "Desk", "send_machine_name off: a name passed per call is sent");
+    Options named = o;
+    named.machine_name = "PC";
+    Client n(named);
+    n.start_trial();
+    check(bodies.back()["machineName"] == "PC", "send_machine_name off: Options::machine_name is sent");
+    Client later(o);
+    later.set_send_machine_name(true);
+    later.activate("LR-TEST");
+    check(bodies.back()["machineName"] == "Device", "set_send_machine_name (C ABI) turns it back on");
+
+    // A custom fingerprint is sent as it is: include_* change nothing.
+    o.include_disk_id = o.include_board_id = false;
+    Client custom(o);
+    custom.activate("LR-TEST", "Desk");
+    check(bodies.back()["fingerprint"]["diskId"] == "d" && bodies.back()["fingerprint"]["boardId"] == "b", "include_* off: custom fingerprint unchanged");
+
+    // Collection (this platform's branch, with fake commands and files): excluded parts are the placeholder and nothing is run or
+    // read just for them; the defaults read every part.
+    {
+        FakeSources fake_all, fake_none, fake_disk, fake_board;
+        Fingerprint all = detail::collect_fingerprint_from(fake_all.sources(), "ten_x", "app", true, true);
+        check(all.disk_id != kUnavailable && all.board_id != kUnavailable, "defaults read disk and board ids");
+        Fingerprint none = detail::collect_fingerprint_from(fake_none.sources(), "ten_x", "app", false, false);
+        check(none.disk_id == kUnavailable && none.board_id == kUnavailable, "include_disk_id/include_board_id off: placeholder");
+        check(none.machine_id == all.machine_id && none.host_name == all.host_name, "machine id and host name still read");
+        check(fake_none.disk_or_board_touched().empty(), "include_* off: nothing read for disk or board (" + fake_none.disk_or_board_touched() + ")");
+        Fingerprint no_disk = detail::collect_fingerprint_from(fake_disk.sources(), "ten_x", "app", false, true);
+        Fingerprint no_board = detail::collect_fingerprint_from(fake_board.sources(), "ten_x", "app", true, false);
+        check(no_disk.disk_id == kUnavailable && no_disk.board_id == all.board_id, "disk only left out");
+        check(no_board.board_id == kUnavailable && no_board.disk_id == all.disk_id, "board only left out");
+    }
+
+    // The client passes include_disk_id / include_board_id to collection (no custom fingerprint).
+    {
+        FakeSources fake;
+        detail::set_fingerprint_sources(fake.sources());
+        Options bare = o;
+        bare.fingerprint.reset();
+        bare.include_disk_id = bare.include_board_id = false;
+        Client c(bare);
+        c.activate("LR-TEST", "Desk");
+        check(bodies.back()["fingerprint"]["diskId"] == kUnavailable && bodies.back()["fingerprint"]["boardId"] == kUnavailable &&
+                  bodies.back()["fingerprint"]["machineId"] != kUnavailable, "client: include_* off reach collection");
+        check(fake.disk_or_board_touched().empty(), "client: nothing read for disk or board (" + fake.disk_or_board_touched() + ")");
+        FakeSources fake_on;
+        detail::set_fingerprint_sources(fake_on.sources());
+        bare.include_disk_id = bare.include_board_id = true;
+        Client on_client(bare);
+        on_client.activate("LR-TEST", "Desk");
+        check(bodies.back()["fingerprint"]["diskId"] != kUnavailable && bodies.back()["fingerprint"]["boardId"] != kUnavailable,
+              "client: defaults collect disk and board");
+        detail::set_fingerprint_sources(std::nullopt);
+    }
+    std::error_code ec;
+    std::filesystem::remove_all(o.storage_dir, ec);
+}
+
 /// The C ABI sets licenserail_last_error_code on check and refresh refusals too (no server here: the transport is the default).
 static void c_api() {
     auto dir = std::filesystem::temp_directory_path() /
@@ -517,6 +652,22 @@ static void c_api() {
     licenserail_client* c = licenserail_create("http://127.0.0.1:9", "ten_x", "app", signer.pem.c_str(), "1.0", dir.string().c_str());
     check(c != nullptr, "c api create");
     licenserail_set_virtual_machine(c, -1);
+    // The privacy setters (their effect is tested through Client in privacy_options); NULL is ignored.
+    licenserail_set_send_machine_name(nullptr, 0);
+    licenserail_set_include_disk_id(nullptr, 0);
+    licenserail_set_include_board_id(nullptr, 0);
+    licenserail_set_send_machine_name(c, 0);
+    licenserail_set_include_disk_id(c, 0);
+    licenserail_set_include_board_id(c, 0);
+    {
+        // The setters reach collection: the activation (refused: no server) collects without reading disk or board.
+        FakeSources fake;
+        detail::set_fingerprint_sources(fake.sources());
+        licenserail_activate(c, "LR-TEST");
+        check(!fake.touched.empty() && fake.disk_or_board_touched().empty(),
+              "c api include_* 0: nothing read for disk or board (" + fake.disk_or_board_touched() + ")");
+        detail::set_fingerprint_sources(std::nullopt);
+    }
     check(licenserail_refresh(c) == 0 && std::string(licenserail_last_error_code(c)) == "no_license", "c api refresh without a license: no_license");
     check(licenserail_check(c) == LICENSERAIL_MISSING && std::string(licenserail_last_error_code(c)).empty(), "c api check missing: no refresh, no code");
     std::filesystem::create_directories(dir);
@@ -558,6 +709,7 @@ int main(int argc, char** argv) {
     error_messages_table(dir);
     tokens();
     client();
+    privacy_options();
     c_api();
     warm_up();
     std::cout << (failures == 0 ? "All " + std::to_string(checks) + " rule checks passed.\n"
