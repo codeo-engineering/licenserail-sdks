@@ -2,7 +2,7 @@
   "openapi": "3.1.1",
   "info": {
     "title": "LicenseRail API",
-    "description": "Licensing API. Authenticate with 'Authorization: Bearer <API key or access token>'. Live/Test: API keys are bound to one environment; access tokens use the X-Environment header (default test).",
+    "description": "Licensing API. Authenticate with `Authorization: Bearer <API key or access token>`. Live/Test: API keys are bound to one environment; access tokens use the X-Environment header (default test).",
     "version": "2"
   },
   "servers": [
