@@ -1,9 +1,9 @@
 {
   "name": "licenserail-youtrack",
-  "version": "0.1.1",
-  "description": "Placeholder. The LicenseRail package is @codeo-solutions/licenserail-youtrack.",
+  "version": "0.1.2",
+  "description": "Placeholder. The LicenseRail package is @codeo-engineering/licenserail-youtrack.",
   "license": "MIT",
-  "author": "Codeo Solutions Limited",
+  "author": "Codeo Mühendislik ve Bilişim Teknolojileri Sanayi Ticaret Limited Şirketi",
   "homepage": "https://licenserail.com",
   "repository": {
     "type": "git",

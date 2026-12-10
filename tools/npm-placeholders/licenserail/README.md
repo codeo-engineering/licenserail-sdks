@@ -1,9 +1,9 @@
 # licenserail
 
-This name is held by Codeo Solutions so nobody else can publish under it. It contains no code.
+This name is held by Codeo, the developer of LicenseRail, so nobody else can publish under it. It contains no code.
 
-The LicenseRail package is [`@codeo-solutions/licenserail`](https://www.npmjs.com/package/@codeo-solutions/licenserail):
+The LicenseRail package is [`@codeo-engineering/licenserail`](https://www.npmjs.com/package/@codeo-engineering/licenserail):
 
 ```
-npm install @codeo-solutions/licenserail
+npm install @codeo-engineering/licenserail
 ```
