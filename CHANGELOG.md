@@ -4,12 +4,10 @@ One version per working day with changes. All packages share the version; only t
 others stay on their last published version. The day's last commit carries the tag `vX.Y.Z` (Go: `go/vX.Y.Z`, CLI: `cli/vX.Y.Z`
 when they are released).
 
-## Unreleased
+## 0.1.9 — 2026-12-10
 
 - All SDKs: an option to send no device name (`sendMachineName`; Go `OmitMachineName`): when off, no name from the computer is sent and a name the app passes is still sent (YouTrack 26007-175). Options to leave the disk and board ids out of the fingerprint (`includeDiskId`, `includeBoardId`; Go `ExcludeDiskID`, `ExcludeBoardID`): the SDK doesn't read them and sends `none` (YouTrack 26007-176); PHP has only the first, as its site fingerprint never reads them. Defaults unchanged. Test vectors: two match cases for a device without disk and board ids. Compatibility: new fields on Rust `Options` (use `..Default::default()` in struct literals), three new components on the Java `LicenseOptions` record (constructors kept), C++ `Options`/`Client` layout changed (rebuild; the C ABI only gains setters), Python `client.machine_name` may be `None`
-- Copyright and author: the LICENSE files, package metadata (npm, NuGet, Maven, Composer, PyPI, crates.io), the YouTrack package README and the bundle banner name Codeo Mühendislik ve Bilişim Teknolojileri Sanayi Ticaret Limited Şirketi, the owner of LicenseRail, instead of Codeo Solutions Limited (YouTrack 26007-270). Takes effect on each package's next release
-
-Ships with the next CLI release:
+- Copyright and author: the LICENSE files, package metadata (npm, NuGet, Maven, Composer, PyPI, crates.io), the YouTrack package README and the bundle banner name Codeo Mühendislik ve Bilişim Teknolojileri Sanayi Ticaret Limited Şirketi, the owner of LicenseRail, instead of Codeo Solutions Limited (YouTrack 26007-270)
 
 - CLI: `licenserail login` with an email says that a new address gets an account, what creating one confirms, and links to the Terms and the Privacy Policy (YouTrack 26007-179)
 - CLI: `licenserail connector stripe` for the no-code Stripe connector: `status`, `connect` / `replace-key` (separate `--consent`, key from a hidden prompt; a warning when it is passed with `--api-key`), `rotate-webhook`, `settings`, `disconnect`, `prices`, `map` / `unmap`, `events`, `retry` (26007-252, 26007-258)
