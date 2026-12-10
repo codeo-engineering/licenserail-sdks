@@ -98,7 +98,11 @@
             <groupId>org.apache.maven.plugins</groupId>
             <artifactId>maven-javadoc-plugin</artifactId>
             <version>3.11.2</version>
-            <configuration><doclint>none</doclint></configuration>
+            <!-- The default footer takes the organization name as is, which javadoc can't write on a Windows code page without Turkish letters. -->
+            <configuration>
+              <doclint>none</doclint>
+              <bottom><![CDATA[Copyright &#169; Codeo M&#252;hendislik ve Bili&#351;im Teknolojileri Sanayi Ticaret Limited &#350;irketi]]></bottom>
+            </configuration>
             <executions><execution><id>javadoc</id><goals><goal>jar</goal></goals></execution></executions>
           </plugin>
           <plugin>
