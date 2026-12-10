@@ -11,6 +11,7 @@ when they are released).
 
 Ships with the next CLI release:
 
+- CLI: `licenserail login` with an email says that a new address gets an account, what creating one confirms, and links to the Terms and the Privacy Policy (YouTrack 26007-179)
 - CLI: `licenserail connector stripe` for the no-code Stripe connector: `status`, `connect` / `replace-key` (separate `--consent`, key from a hidden prompt; a warning when it is passed with `--api-key`), `rotate-webhook`, `settings`, `disconnect`, `prices`, `map` / `unmap`, `events`, `retry` (26007-252, 26007-258)
 
 - CLI: `licenserail import lemonsqueezy` imports license keys, activations, customers and products from Lemon Squeezy through

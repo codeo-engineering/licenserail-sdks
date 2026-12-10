@@ -430,6 +430,8 @@ func login(c *client, a args) error {
 			line, _ := in.ReadString('\n')
 			email = strings.TrimSpace(line)
 		}
+		// A new address gets an account: the same note as the dashboard's sign-up screen. On stderr, so --json output stays clean.
+		fmt.Fprintln(os.Stderr, accountTermsNote)
 		r, err := c.do("POST", "/api/auth/login-code", map[string]interface{}{"email": email, "purpose": "cli"})
 		if err != nil {
 			return err
@@ -568,3 +570,8 @@ func productID(c *client, v string) (string, error) {
 	}
 	return "", fmt.Errorf("no product with id or code %q (run `licenserail products list`)", v)
 }
+
+// accountTermsNote repeats the dashboard (AccountTermsNote) and the Terms, "Who may use the service"; change them together.
+const accountTermsNote = `If this email has no account yet, signing in creates one. By creating an account you accept the Terms
+(https://licenserail.com/legal/terms/) and confirm that you are at least 18 and acting for a business or in your trade, craft
+or profession, not as a consumer. Privacy Policy: https://licenserail.com/legal/privacy/`
