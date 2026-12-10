@@ -6,6 +6,8 @@ when they are released).
 
 ## 0.1.9 — 2026-12-10
 
+Published: npm (`@codeo-engineering/licenserail`, `-embedded`, `-youtrack`), PyPI, NuGet, crates.io, Maven Central, Packagist, Swift (licenserail-swift `0.1.9`), Go (`go/v0.1.9`), C++ (`v0.1.9`) and the CLI release (`cli/v0.1.9`).
+
 - npm packages are back under `@codeo-engineering/licenserail`, `-embedded` and `-youtrack`, the developer's organization; only 0.1.8 was published as `@codeo-solutions/...`
 - Java: the javadoc footer builds on any Windows code page
 - All SDKs: an option to send no device name (`sendMachineName`; Go `OmitMachineName`): when off, no name from the computer is sent and a name the app passes is still sent (YouTrack 26007-175). Options to leave the disk and board ids out of the fingerprint (`includeDiskId`, `includeBoardId`; Go `ExcludeDiskID`, `ExcludeBoardID`): the SDK doesn't read them and sends `none` (YouTrack 26007-176); PHP has only the first, as its site fingerprint never reads them. Defaults unchanged. Test vectors: two match cases for a device without disk and board ids. Compatibility: new fields on Rust `Options` (use `..Default::default()` in struct literals), three new components on the Java `LicenseOptions` record (constructors kept), C++ `Options`/`Client` layout changed (rebuild; the C ABI only gains setters), Python `client.machine_name` may be `None`
