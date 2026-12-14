@@ -434,6 +434,12 @@ public class RuleTests
         h.Reply(Payload(p => p with { Kind = LicenseKinds.Trial, Trial = true, LicenseKey = "", ExpiresAt = T0.AddDays(14), RefreshAfter = T0.AddDays(14), OfflineUntil = T0.AddDays(14) }));
         ActivationResult r = await h.Client.StartTrialAsync();
         Assert.True(r.Success, r.Message);
+        if (!OperatingSystem.IsWindows()) // the license file: this user only (26007-312)
+        {
+            Assert.Equal(UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute, File.GetUnixFileMode(h.Dir));
+            Assert.Equal(UnixFileMode.UserRead | UnixFileMode.UserWrite, File.GetUnixFileMode(Path.Combine(h.Dir, "license.lic")));
+            Assert.Empty(Directory.GetFiles(h.Dir, "*.tmp"));
+        }
         var (path, body) = h.Server.Requests[0];
         Assert.Equal("/api/client/v2/trial", path);
         Assert.Equal("kid-1", body["keyId"]!.GetValue<string>());

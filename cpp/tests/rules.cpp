@@ -347,6 +347,12 @@ static void client() {
     Client k(ko);
     replies.push_back(token_reply({{"kind", "trial"}}));
     check(k.activate("LR-TRIAL").success && k.license() && !k.license()->is_trial(), "keyed trial: activated, not a keyless trial");
+#ifndef _WIN32
+    using perms = std::filesystem::perms;
+    check((std::filesystem::status(dir).permissions() & perms::all) == perms::owner_all
+              && (std::filesystem::status(dir / "license.lic").permissions() & perms::all) == (perms::owner_read | perms::owner_write),
+          "the folder is 0700 and license.lic 0600 (26007-312)");
+#endif
     replies.push_back(token_reply({{"kind", "trial"}}));
     n = calls.size();
     check(k.check().valid() && calls.size() == n + 1 && ends_with(calls.back().url, "/api/client/v2/refresh"), "keyed trial: check() refreshes");

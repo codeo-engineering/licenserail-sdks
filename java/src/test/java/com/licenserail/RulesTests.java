@@ -328,6 +328,9 @@ public final class RulesTests {
             check(isClientTime(trial.body().get("clientTime")), "trial body clientTime");
             check(trial.body().get("fingerprint") instanceof Map && trial.body().get("machineName") instanceof String, "trial body fingerprint/machineName");
             check(c.license() != null && c.license().isTrial() && "trial".equals(c.license().kind()), "trial stored as kind trial");
+            if (storage.getFileSystem().supportedFileAttributeViews().contains("posix")) // the license file: this user only (26007-312)
+                check("rw-------".equals(java.nio.file.attribute.PosixFilePermissions.toString(Files.getPosixFilePermissions(storage.resolve("license.lic"))))
+                    && Files.list(storage).noneMatch(f -> f.toString().endsWith(".tmp")), "license.lic is 0600, no temporary file left");
             int before = calls.size();
             LicenseClient refreshing = new LicenseClient(LicenseOptions.builder().serverUrl(url).vendor("ten_x").product("app").publicKeyPem(pem)
                 .appVersion("1.2.0").keyId("key_1").refreshOnStartup(true).storageDir(storage).fingerprint(() -> DEVICE).build());

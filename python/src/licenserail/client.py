@@ -7,6 +7,7 @@ import json
 import os
 import platform
 import re
+import secrets
 import socket
 import subprocess
 import threading
@@ -635,8 +636,18 @@ class LicenseClient:
         return _read(str(self._dir / name))
 
     def _write(self, name: str, value: str) -> None:
-        self._dir.mkdir(parents=True, exist_ok=True)
-        (self._dir / name).write_text(value)
+        # Only this user can read the files (the license key is in them): the folder 0700, each file written 0600 to a new name
+        # and moved into place, so an existing file's wider mode, or a link planted under its name, is replaced, not followed.
+        self._dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+        temp = self._dir / f"{name}.{os.getpid()}.{secrets.token_hex(4)}.tmp"
+        fd = os.open(temp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0), 0o600)
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as f:
+                f.write(value)
+            os.replace(temp, self._dir / name)
+        except BaseException:
+            temp.unlink(missing_ok=True)
+            raise
 
     def _delete(self, name: str) -> None:
         try:

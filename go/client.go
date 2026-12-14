@@ -690,9 +690,19 @@ func (c *Client) read(name string) string {
 	return strings.TrimSpace(string(b))
 }
 
+// write keeps the files readable by this user only (the license key is in them): a new file (0600) moved into place, so an
+// existing file's wider mode, or a link planted under its name, is replaced rather than followed.
 func (c *Client) write(name, value string) {
 	_ = os.MkdirAll(c.dir, 0o700)
-	_ = os.WriteFile(filepath.Join(c.dir, name), []byte(value), 0o600)
+	f, err := os.CreateTemp(c.dir, name+".*.tmp")
+	if err != nil {
+		return
+	}
+	_, werr := f.WriteString(value)
+	cerr := f.Close()
+	if werr != nil || cerr != nil || os.Rename(f.Name(), filepath.Join(c.dir, name)) != nil {
+		_ = os.Remove(f.Name())
+	}
 }
 
 func (c *Client) remove(name string) { _ = os.Remove(filepath.Join(c.dir, name)) }

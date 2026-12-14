@@ -543,8 +543,32 @@ public final class LicenseClient {
         try { Path f = dir.resolve(name); return Files.exists(f) ? new String(Files.readAllBytes(f), StandardCharsets.UTF_8).trim() : null; } catch (IOException e) { return null; }
     }
 
+    /**
+     * Only this user can read the files (the license key is in them): the folder 0700, each file written 0600 to a new name and
+     * moved into place, so an existing file's wider mode, or a link planted under its name, is replaced rather than followed.
+     */
     private void write(String name, String value) {
-        try { Files.createDirectories(dir); Files.write(dir.resolve(name), value.getBytes(StandardCharsets.UTF_8)); } catch (IOException e) { throw new IllegalStateException(e); }
+        try { writePrivate(dir, name, value); } catch (IOException e) { throw new IllegalStateException(e); }
+    }
+
+    /** See write(); also used for the Android install id. */
+    static void writePrivate(Path dir, String name, String value) throws IOException {
+        boolean posix = dir.getFileSystem().supportedFileAttributeViews().contains("posix");
+        {
+            if (posix && !Files.isDirectory(dir))
+                Files.createDirectories(dir, java.nio.file.attribute.PosixFilePermissions.asFileAttribute(java.nio.file.attribute.PosixFilePermissions.fromString("rwx------")));
+            else
+                Files.createDirectories(dir);
+            Path temp = posix
+                ? Files.createTempFile(dir, name + ".", ".tmp", java.nio.file.attribute.PosixFilePermissions.asFileAttribute(java.nio.file.attribute.PosixFilePermissions.fromString("rw-------")))
+                : Files.createTempFile(dir, name + ".", ".tmp");
+            try {
+                Files.write(temp, value.getBytes(StandardCharsets.UTF_8));
+                Files.move(temp, dir.resolve(name), java.nio.file.StandardCopyOption.REPLACE_EXISTING, java.nio.file.StandardCopyOption.ATOMIC_MOVE);
+            } finally {
+                Files.deleteIfExists(temp);
+            }
+        }
     }
 
     private void delete(String name) { try { Files.deleteIfExists(dir.resolve(name)); } catch (IOException ignored) { } }

@@ -30,6 +30,11 @@
 #include <sys/sysctl.h>
 #include <sys/types.h>
 #endif
+#ifndef _WIN32
+#include <fcntl.h>
+#include <sys/stat.h>
+#include <unistd.h>
+#endif
 
 #ifdef LICENSERAIL_WITH_CURL
 #include <curl/curl.h>
@@ -734,10 +739,42 @@ bool Client::save_if_valid(const std::string& token) {
 
 std::string Client::read(const std::string& name) const { return read_file((fs::path(dir_) / name).string()).value_or(""); }
 
+// Only this user can read the files (the license key is in them): the folder 0700, each file written 0600 to a new name and
+// moved into place, so an existing file's wider mode, or a link planted under its name, is replaced rather than followed.
 void Client::write(const std::string& name, const std::string& value) const {
     std::error_code ec;
-    fs::create_directories(dir_, ec);
-    std::ofstream(fs::path(dir_) / name, std::ios::trunc) << value;
+    if (fs::create_directories(dir_, ec))
+        fs::permissions(dir_, fs::perms::owner_all, fs::perm_options::replace, ec);
+    static std::atomic<unsigned> counter{0};
+    fs::path temp = fs::path(dir_) / (name + "." + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()) + "."
+                                      + std::to_string(counter++) + ".tmp");
+#ifdef _WIN32
+    {
+        std::ofstream out(temp, std::ios::binary | std::ios::trunc);
+        out << value;
+        if (!out) {
+            out.close();
+            fs::remove(temp, ec);
+            return;
+        }
+    }
+#else
+    int fd = ::open(temp.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
+    if (fd < 0) return;
+    size_t done = 0;
+    while (done < value.size()) {
+        ssize_t n = ::write(fd, value.data() + done, value.size() - done);
+        if (n <= 0) break;
+        done += static_cast<size_t>(n);
+    }
+    ::close(fd);
+    if (done < value.size()) {
+        fs::remove(temp, ec);
+        return;
+    }
+#endif
+    fs::rename(temp, fs::path(dir_) / name, ec);
+    if (ec) fs::remove(temp, ec);
 }
 
 void Client::remove(const std::string& name) const {

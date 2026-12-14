@@ -658,10 +658,29 @@ public sealed class LicenseClient : IDisposable
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { return null; }
     }
 
+    // Only this user can read the files (the license key is in them): the folder 0700, each file written 0600 to a new name and
+    // moved into place, so an existing file's wider mode, or a link planted under its name, is replaced rather than followed.
     private void Write(string name, string value)
     {
-        Directory.CreateDirectory(_dir);
-        File.WriteAllText(Path.Combine(_dir, name), value);
+        if (OperatingSystem.IsWindows())
+            Directory.CreateDirectory(_dir);
+        else
+            Directory.CreateDirectory(_dir, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
+        string temp = Path.Combine(_dir, $"{name}.{Environment.ProcessId}.{Guid.NewGuid():N}.tmp");
+        var options = new FileStreamOptions { Mode = FileMode.CreateNew, Access = FileAccess.Write };
+        if (!OperatingSystem.IsWindows())
+            options.UnixCreateMode = UnixFileMode.UserRead | UnixFileMode.UserWrite;
+        try
+        {
+            using (var writer = new StreamWriter(temp, new System.Text.UTF8Encoding(false), options))
+                writer.Write(value);
+            File.Move(temp, Path.Combine(_dir, name), overwrite: true);
+        }
+        catch
+        {
+            File.Delete(temp);
+            throw;
+        }
     }
 
     private void Delete(string name)

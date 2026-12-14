@@ -353,6 +353,9 @@ class Requests(unittest.TestCase):
         self.assertIsNone(c.refresh())
         self.assertEqual([p for p, _ in self.server.requests], ["/api/client/v2/trial"])
         self.assertEqual((pathlib.Path(self.dir.name) / "license.lic").read_text(), trial)  # unchanged
+        if sys.platform != "win32":  # the license file: this user only (26007-312)
+            self.assertEqual((pathlib.Path(self.dir.name) / "license.lic").stat().st_mode & 0o777, 0o600)
+            self.assertEqual(list(pathlib.Path(self.dir.name).glob("*.tmp")), [])
 
     def test_trial_consume_and_borrow_are_refused_locally(self):
         trial = sign(payload(kind="trial", trial=True, licenseKey=""))

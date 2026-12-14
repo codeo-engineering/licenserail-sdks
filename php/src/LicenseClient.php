@@ -81,6 +81,13 @@ final class LicenseClient
     private string $product;
     private string $publicKey;
     private string $dir;
+    /** The default folder (no storageDir): in the shared temp folder, so only used when it is this user's own (26007-312). */
+    private bool $sharedTemp = false;
+    /** Up to 0.1.9 the default folder was <temp>/licenserail/<product> for every user; files there are read once if they are ours. */
+    private ?string $legacyDir = null;
+    /** Why the last write failed (the folder isn't usable): returned by activate, startTrial and borrow instead of an exception. */
+    private ?string $storageError = null;
+    private static ?int $uid = null;
     /** WordPress: option name prefix the license is stored under (no storageDir given); null stores files in $dir. */
     private ?string $optionPrefix = null;
     private ?string $appVersion;
@@ -151,7 +158,13 @@ final class LicenseClient
         $this->suppressTestLicenseWarning = $options['suppressTestLicenseWarning'] ?? false;
         $this->sendMachineName = $options['sendMachineName'] ?? true;
         $this->clock = $options['clock'] ?? static fn(): int => time();
-        $this->dir = $options['storageDir'] ?? sys_get_temp_dir() . '/licenserail/' . $this->product;
+        if (isset($options['storageDir'])) {
+            $this->dir = $options['storageDir'];
+        } else {
+            $this->dir = sys_get_temp_dir() . '/licenserail-' . self::uid() . '/' . $this->product;
+            $this->legacyDir = sys_get_temp_dir() . '/licenserail/' . $this->product;
+            $this->sharedTemp = true;
+        }
         if (!isset($options['storageDir']) && function_exists('get_option') && function_exists('update_option')) {
             $this->optionPrefix = 'licenserail_' . preg_replace('/[^a-z0-9_-]/', '_', strtolower($this->vendor . '_' . $this->product)) . '_';
             $this->moveFromUploads();
@@ -225,7 +238,7 @@ final class LicenseClient
             $status = 'Expired';
         }
         if (in_array($status, ['Valid', 'Expired', 'OfflineTooLong'], true) && ($last === null || $now > $last)) {
-            $this->write('license.seen', $this->encodeHistory($now));
+            $this->tryWrite('license.seen', $this->encodeHistory($now));
         }
         return new CheckResult($status, $p === null ? null : new License($p));
     }
@@ -288,8 +301,10 @@ final class LicenseClient
         if (!$ok) {
             return new ActivationResult(false, ErrorCodes::messageOr($data['code'] ?? null, $data['message'] ?? null), $data['code'] ?? null, $this->retryAfter);
         }
+        $this->storageError = null;
         if (!$this->saveIfValid($data['token'] ?? '')) {
-            return new ActivationResult(false, 'The server returned an invalid license.', 'invalid_token');
+            return $this->storageError !== null ? new ActivationResult(false, $this->storageError)
+                : new ActivationResult(false, 'The server returned an invalid license.', 'invalid_token');
         }
         $r = $this->evaluateLocal();
         return $r->isValid() ? new ActivationResult(true, 'The license has been activated.') : new ActivationResult(false, $r->status, $r->status);
@@ -363,7 +378,7 @@ final class LicenseClient
         } elseif ($code === ErrorCodes::LICENSE_EXPIRED) {
             $this->expiredToken = $token;
             $this->lastServerMessage = $data['message'] ?? null;
-            $this->write('license.expired', json_encode(['token' => hash('sha256', $token), 'at' => ($this->clock)()]));
+            $this->tryWrite('license.expired', json_encode(['token' => hash('sha256', $token), 'at' => ($this->clock)()]));
         }
     }
 
@@ -410,8 +425,10 @@ final class LicenseClient
         if (!$ok) {
             return new ActivationResult(false, ErrorCodes::messageOr($data['code'] ?? null, $data['message'] ?? null), $data['code'] ?? null, $this->retryAfter);
         }
+        $this->storageError = null;
         if (!$this->saveIfValid($data['token'] ?? '')) {
-            return new ActivationResult(false, 'The server returned an invalid license.', ErrorCodes::INVALID_TOKEN);
+            return $this->storageError !== null ? new ActivationResult(false, $this->storageError)
+                : new ActivationResult(false, 'The server returned an invalid license.', ErrorCodes::INVALID_TOKEN);
         }
         $r = $this->evaluateLocal();
         return $r->isValid() ? new ActivationResult(true, 'The trial has started.') : new ActivationResult(false, $r->status, $r->status);
@@ -446,8 +463,10 @@ final class LicenseClient
             $this->forgetIfRevoked($data, $token);
             return new ActivationResult(false, ErrorCodes::messageOr($data['code'] ?? null, $data['message'] ?? null), $data['code'] ?? null, $this->retryAfter);
         }
+        $this->storageError = null;
         if (!$this->saveIfValid($data['token'] ?? '')) {
-            return new ActivationResult(false, 'The server returned an invalid license.', ErrorCodes::INVALID_TOKEN);
+            return $this->storageError !== null ? new ActivationResult(false, $this->storageError)
+                : new ActivationResult(false, 'The server returned an invalid license.', ErrorCodes::INVALID_TOKEN);
         }
         return new ActivationResult(true, 'The license is borrowed for offline use.');
     }
@@ -552,9 +571,24 @@ final class LicenseClient
         if ($p === null || strcasecmp($p['product'], $this->product) !== 0) {
             return false;
         }
-        $this->write('license.lic', $token);
-        $this->write('license.seen', $this->encodeHistory(new \DateTimeImmutable('now', new \DateTimeZone('UTC'))));
+        if (!$this->tryWrite('license.lic', $token)) {
+            return false;
+        }
+        $this->tryWrite('license.seen', $this->encodeHistory(new \DateTimeImmutable('now', new \DateTimeZone('UTC'))));
         return true;
+    }
+
+    /** write() that doesn't throw: false (and storageError set) when the folder can't be used. */
+    private function tryWrite(string $name, string $value): bool
+    {
+        try {
+            $this->write($name, $value);
+            $this->storageError = null;
+            return true;
+        } catch (\RuntimeException $e) {
+            $this->storageError = $e->getMessage();
+            return false;
+        }
     }
 
     private function mac(string $ms): string
@@ -584,9 +618,60 @@ final class LicenseClient
             $v = is_string($v) ? trim($v) : '';
         } else {
             $f = $this->dir . '/' . $name;
-            $v = is_file($f) ? trim((string) file_get_contents($f)) : '';
+            if ($this->sharedTemp && (file_exists($this->dir) || is_link($this->dir)) && !$this->ownFolders($this->dir)) {
+                $v = ''; // someone else's folder: nothing in it is trusted
+            } elseif (is_file($f)) {
+                $v = trim((string) file_get_contents($f));
+            } else {
+                $old = $this->legacyDir === null || DIRECTORY_SEPARATOR === '\\' ? null : $this->legacyDir . '/' . $name;
+                $v = $old !== null && $this->ownFolders($this->legacyDir) && !is_link($old) && is_file($old) && @fileowner($old) === self::uid()
+                    ? trim((string) file_get_contents($old)) : '';
+                if ($v !== '') {
+                    try {
+                        $this->write($name, $v); // moved to the new folder (the install id with it, so the site stays the same device)
+                        @unlink($old);
+                    } catch (\Throwable) {
+                        // not writable: read from the old folder again next time
+                    }
+                }
+            }
         }
         return $v === '' ? null : $v;
+    }
+
+    /** The current user's id (the web server's user under PHP-FPM or mod_php). */
+    private static function uid(): int
+    {
+        if (self::$uid === null) {
+            // Without the posix extension: the owner of a file this process creates (getmyuid() is the script file's owner).
+            $probe = function_exists('posix_geteuid') ? null : @tempnam(sys_get_temp_dir(), 'lr');
+            self::$uid = function_exists('posix_geteuid') ? posix_geteuid() : (is_string($probe) ? (int) fileowner($probe) : (int) getmyuid());
+            if (is_string($probe)) {
+                @unlink($probe);
+            }
+        }
+        return self::$uid;
+    }
+
+    /**
+     * True when the folder and its parent are this user's own, not links, and closed to others (0700). Creates them that way
+     * when missing; on Windows the temp folder is already per user.
+     */
+    private function ownFolders(string $dir, bool $create = false): bool
+    {
+        if (DIRECTORY_SEPARATOR === '\\') {
+            return !$create || is_dir($dir) || @mkdir($dir, 0700, true);
+        }
+        foreach ([dirname($dir), $dir] as $d) {
+            if ($create && !file_exists($d) && !is_link($d)) {
+                @mkdir($d, 0700);
+            }
+            clearstatcache(true, $d);
+            if (is_link($d) || !is_dir($d) || @fileowner($d) !== self::uid() || (@fileperms($d) & 0077) !== 0) {
+                return false;
+            }
+        }
+        return true;
     }
 
     private function write(string $name, string $value): void
@@ -595,12 +680,28 @@ final class LicenseClient
             update_option($this->optionPrefix . str_replace('.', '_', $name), $value, false); // not autoloaded
             return;
         }
-        if (!is_dir($this->dir)) {
-            mkdir($this->dir, 0700, true);
+        if ($this->sharedTemp) {
+            if (!$this->ownFolders($this->dir, true)) {
+                throw new \RuntimeException("The license folder {$this->dir} belongs to another user or is open to others: pass 'storageDir' (a folder only this site's user can read, outside the web root).");
+            }
+        } elseif (!is_dir($this->dir)) {
+            @mkdir($this->dir, 0700, true);
         }
+        // Only this user can read the file (the license key is in it): written 0600 to a new name and moved into place, so an
+        // existing file's wider mode, or a link planted under its name, is replaced rather than followed.
         $f = $this->dir . '/' . $name;
-        file_put_contents($f, $value);
-        @chmod($f, 0600);
+        $temp = $f . '.' . bin2hex(random_bytes(6)) . '.tmp';
+        $h = @fopen($temp, 'x');
+        if ($h === false) {
+            throw new \RuntimeException("Can't write the license file in {$this->dir}.");
+        }
+        @chmod($temp, 0600);
+        $ok = fwrite($h, $value) === strlen($value);
+        $ok = fclose($h) && $ok;
+        if (!$ok || !@rename($temp, $f)) {
+            @unlink($temp);
+            throw new \RuntimeException("Can't write the license file in {$this->dir}.");
+        }
     }
 
     private function remove(string $name): void
@@ -614,6 +715,9 @@ final class LicenseClient
             return;
         }
         @unlink($this->dir . '/' . $name);
+        if ($this->legacyDir !== null && $this->ownFolders($this->legacyDir)) {
+            @unlink($this->legacyDir . '/' . $name);
+        }
     }
 
     /**

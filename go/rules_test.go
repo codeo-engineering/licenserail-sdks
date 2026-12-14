@@ -14,7 +14,9 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"path/filepath"
 	"reflect"
+	"runtime"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -527,6 +529,14 @@ func TestTrialConsumeAndBorrowAreLocal(t *testing.T) {
 	}
 	if c.read("license.lic") != trial || m.count() != 1 {
 		t.Errorf("the trial must stay unchanged and nothing sent: requests %d", m.count())
+	}
+	if runtime.GOOS != "windows" { // the license file: this user only (26007-312)
+		if st, err := os.Stat(filepath.Join(c.dir, "license.lic")); err != nil || st.Mode().Perm() != 0o600 {
+			t.Errorf("license.lic mode: %v %v", st, err)
+		}
+		if tmp, _ := filepath.Glob(filepath.Join(c.dir, "*.tmp")); len(tmp) != 0 {
+			t.Errorf("temporary files left: %v", tmp)
+		}
 	}
 }
 

@@ -456,9 +456,20 @@ public final class LicenseClient {
         (try? String(contentsOf: dir.appendingPathComponent(name), encoding: .utf8))?.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty
     }
 
+    /// Only this user can read the files (the license key is in them): the folder 0700, each file written 0600 to a new name and
+    /// moved into place, so an existing file's wider mode, or a link planted under its name, is replaced rather than followed.
     private func write(_ name: String, _ value: String) {
-        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
-        try? value.write(to: dir.appendingPathComponent(name), atomically: true, encoding: .utf8)
+        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+        let temp = dir.appendingPathComponent("\(name).\(ProcessInfo.processInfo.processIdentifier).\(UUID().uuidString).tmp")
+        guard FileManager.default.createFile(atPath: temp.path, contents: nil, attributes: [.posixPermissions: 0o600]) else { return }
+        do {
+            let handle = try FileHandle(forWritingTo: temp)
+            handle.write(Data(value.utf8))
+            try handle.close()
+            guard rename(temp.path, dir.appendingPathComponent(name).path) == 0 else { throw CocoaError(.fileWriteUnknown) }
+        } catch {
+            try? FileManager.default.removeItem(at: temp)
+        }
     }
 
     private func delete(_ name: String) { try? FileManager.default.removeItem(at: dir.appendingPathComponent(name)) }

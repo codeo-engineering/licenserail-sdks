@@ -1,6 +1,6 @@
 import { strict as assert } from 'node:assert'
 import { generateKeyPairSync, sign } from 'node:crypto'
-import { mkdtempSync, readFileSync, rmSync } from 'node:fs'
+import { mkdtempSync, readdirSync, readFileSync, rmSync, statSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { test } from 'node:test'
@@ -472,6 +472,10 @@ test('a keyless trial is never sent to the server', async () => {
   h.reply(payload({ kind: 'trial', trial: true, licenseKey: '', expiresAt: end, refreshAfter: end, offlineUntil: end }))
   assert.equal((await h.client.startTrial()).success, true)
   const stored = readFileSync(join(h.dir, 'license.lic'), 'utf8')
+  if (process.platform !== 'win32') {
+    assert.equal(statSync(join(h.dir, 'license.lic')).mode & 0o777, 0o600)   // the license file: this user only (26007-312)
+    assert.deepEqual(readdirSync(h.dir).filter((f) => f.endsWith('.tmp')), [])
+  }
   assert.equal((await h.client.consume()).errorCode, 'bad_request')
   assert.equal((await h.client.borrow(8)).errorCode, 'bad_request')
   await h.client.refresh()

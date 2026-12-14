@@ -205,6 +205,10 @@ final class RulesTests: XCTestCase {
                                                        "refreshAfter": end, "offlineUntil": end])]))
         let t = await c.startTrial()
         XCTAssertTrue(t.success, t.message)
+        // The license file: this user only (26007-312).
+        let mode = try FileManager.default.attributesOfItem(atPath: dir.appendingPathComponent("license.lic").path)[.posixPermissions] as? NSNumber
+        XCTAssertEqual(mode?.intValue, 0o600)
+        XCTAssertFalse(try FileManager.default.contentsOfDirectory(atPath: dir.path).contains { $0.hasSuffix(".tmp") })
         XCTAssertEqual(server.lastPath, "/api/client/v2/trial")
         XCTAssertEqual(server.last["keyId"] as? String, "key_1")
         XCTAssertEqual(server.last["product"] as? String, "app")

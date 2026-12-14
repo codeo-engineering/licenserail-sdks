@@ -140,6 +140,7 @@ jobs:
       - run: php tests/vectors.php
       - run: php tests/rules.php
       - run: php tests/wordpress.php
+      - run: php tests/storage.php
 
   cli:
     runs-on: ubuntu-latest

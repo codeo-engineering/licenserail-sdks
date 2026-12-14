@@ -75,7 +75,23 @@ func (c *config) save() error {
 		return err
 	}
 	b, _ := json.MarshalIndent(c, "", "  ")
-	return os.WriteFile(configPath(), b, 0o600)
+	// The token is in it: a new 0600 file moved into place, so an existing file's wider mode, or a link planted under its
+	// name, is replaced rather than followed (26007-312).
+	f, err := os.CreateTemp(filepath.Dir(configPath()), "config.*.tmp")
+	if err != nil {
+		return err
+	}
+	_, werr := f.Write(b)
+	if cerr := f.Close(); werr == nil {
+		werr = cerr
+	}
+	if werr == nil {
+		werr = os.Rename(f.Name(), configPath())
+	}
+	if werr != nil {
+		_ = os.Remove(f.Name())
+	}
+	return werr
 }
 
 // ---------------------------------------------------------------- arguments

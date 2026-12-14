@@ -21,7 +21,9 @@ $canExport = $client->license()?->hasFeature('export');
 - `deactivate()` frees the seat (needs internet).
 - Storage: in WordPress the license is kept in the site's options (database), never under `wp-content/uploads`, which web servers
   often serve to anyone; versions up to 0.1.7 stored files there and they are moved on first use. Elsewhere, or with `'storageDir'`,
-  files are written to that folder (default: the system temp folder): keep it outside the web root.
+  files are written to that folder, readable by the site's user only (default: `licenserail-<user id>/<product>` in the system
+  temp folder, used only when it is that user's own; the temp folder is often cleared on restart, and on Windows it can be
+  shared (IIS), so set `'storageDir'` to a lasting folder only the site's user can read): keep it outside the web root.
 - `startTrial()` starts (or gets back) this site's keyless trial; pass `'keyId'` (the environment's public key id). The trial token is
   stored and checked like a license: `license()->isTrial()` (the token says `trial: true`), valid until `expiresAt`, never refreshed.
   A keyed license of kind `trial` is an ordinary license: it refreshes and `deactivate()` frees its seat on the server.

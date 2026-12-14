@@ -623,9 +623,25 @@ impl LicenseClient {
         std::fs::read_to_string(self.dir.join(name)).ok().map(|s| s.trim().to_string()).filter(|s| !s.is_empty())
     }
 
+    /// Only this user can read the files (the license key is in them): the folder 0700, each file written 0600 to a new name and
+    /// moved into place, so an existing file's wider mode, or a link planted under its name, is replaced rather than followed.
     fn write(&self, name: &str, value: &str) {
-        let _ = std::fs::create_dir_all(&self.dir);
-        let _ = std::fs::write(self.dir.join(name), value);
+        use std::io::Write;
+        let mut dir = std::fs::DirBuilder::new();
+        dir.recursive(true);
+        #[cfg(unix)]
+        std::os::unix::fs::DirBuilderExt::mode(&mut dir, 0o700);
+        let _ = dir.create(&self.dir);
+        let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
+        let temp = self.dir.join(format!("{name}.{}.{nanos:x}.tmp", std::process::id()));
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+        let written = options.open(&temp).and_then(|mut f| f.write_all(value.as_bytes()));
+        if written.and_then(|_| std::fs::rename(&temp, self.dir.join(name))).is_err() {
+            let _ = std::fs::remove_file(&temp);
+        }
     }
 
     fn remove(&self, name: &str) {

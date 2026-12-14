@@ -586,8 +586,16 @@ fn return_borrow_and_revoking_codes() {
     assert_eq!(n.return_borrow().error_code.as_deref(), Some("borrow_not_allowed"));
     assert!(n.license().is_some(), "a node-locked license is kept");
     local.respond("/api/client/v2/trial", 200, json!({ "token": sign(&payload_json(now, json!({ "kind": "trial", "trial": true, "licenseKey": "", "floating": true }))) }));
-    let mut t = client(&local, "return-borrow-trial", |_| {});
+    let modes = temp_dir("return-borrow-trial-modes");
+    let mut t = client(&local, "return-borrow-trial", |o| o.storage_dir = Some(modes.clone()));
     assert!(t.start_trial(None).success);
+    #[cfg(unix)]
+    {
+        // The license file: this user only (26007-312).
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(std::fs::metadata(modes.join("license.lic")).unwrap().permissions().mode() & 0o777, 0o600);
+        assert!(std::fs::read_dir(&modes).unwrap().all(|e| !e.unwrap().file_name().to_string_lossy().ends_with(".tmp")));
+    }
     assert_eq!(t.return_borrow().error_code.as_deref(), Some("borrow_not_allowed"));
     assert!(t.license().is_some(), "a trial is kept");
     let dir = temp_dir("return-borrow-bad-token");

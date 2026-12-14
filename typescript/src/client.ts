@@ -1,5 +1,5 @@
 import { createHash, type KeyObject } from 'node:crypto'
-import { mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs'
 import { homedir, hostname, platform } from 'node:os'
 import { join } from 'node:path'
 import {
@@ -587,9 +587,18 @@ export class LicenseClient {
     try { return readFileSync(path, 'utf8').trim() || null } catch { return null }
   }
 
+  // Only this user can read the files (the license key is in them): the folder 0700, each file written 0600 to a new name and
+  // moved into place, so an existing file's wider mode, or a link planted under its name, is replaced rather than followed.
   private write(path: string, value: string) {
-    mkdirSync(this.dir, { recursive: true })
-    writeFileSync(path, value, 'utf8')
+    mkdirSync(this.dir, { recursive: true, mode: 0o700 })
+    const temp = path + '.' + process.pid + '.' + Math.random().toString(36).slice(2) + '.tmp'
+    try {
+      writeFileSync(temp, value, { encoding: 'utf8', mode: 0o600, flag: 'wx' })
+      renameSync(temp, path)
+    } catch (e) {
+      rmSync(temp, { force: true })
+      throw e
+    }
   }
 }
 

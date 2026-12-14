@@ -38,7 +38,7 @@ public final class Fingerprints {
         String id = file(f.toString());
         if (id == null) {
             id = java.util.UUID.randomUUID().toString();
-            try { Files.createDirectories(storageDir); Files.write(f, id.getBytes(StandardCharsets.UTF_8)); }
+            try { LicenseClient.writePrivate(storageDir, "install.id", id); }
             catch (IOException e) { throw new IllegalStateException("Can't store the install id in " + storageDir, e); }
         }
         return new Licensing.Fingerprint(Licensing.hashComponent(vendor, product, "machine", id), Licensing.UNAVAILABLE,
