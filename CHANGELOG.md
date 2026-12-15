@@ -4,7 +4,7 @@ One version per working day with changes. All packages share the version; only t
 others stay on their last published version. The day's last commit carries the tag `vX.Y.Z` (Go: `go/vX.Y.Z`, CLI: `cli/vX.Y.Z`
 when they are released).
 
-## Unreleased
+## 0.1.10 — 2026-12-15
 
 - All SDKs: the stored license files (they hold the license key) are readable by this user only: the folder is created 0700 and each file is written 0600 under a new name and moved into place, so a file left with a wider mode, or a link planted under its name, is replaced rather than followed (TypeScript, Python, Go, Rust, Java including the Android install id, .NET, Swift, C++, PHP; YouTrack 26007-312). The CLI writes its config (which holds the token) the same way
 - PHP outside WordPress: the default folder is `<temp>/licenserail-<user id>/<product>` instead of one shared by every user, and it is used only when it is this user's own and closed to others (otherwise activation fails with a message asking for `storageDir`; checks don't throw). Files in the old `<temp>/licenserail/<product>` are moved on first use if they are this user's, keeping the install id so the site stays the same device (YouTrack 26007-312)
