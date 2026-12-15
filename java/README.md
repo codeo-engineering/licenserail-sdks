@@ -3,7 +3,7 @@
 Client SDK for [LicenseRail](https://licenserail.com) licensing. MIT.
 
 ```kotlin
-implementation("com.licenserail:licenserail:0.1.0")
+implementation("com.licenserail:licenserail:0.1.10")
 ```
 
 ```java

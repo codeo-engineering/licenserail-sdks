@@ -6,6 +6,8 @@ when they are released).
 
 ## 0.1.10 — 2026-12-15
 
+Published: npm (`@codeo-engineering/licenserail`, `-embedded`, `-youtrack`), PyPI, NuGet, crates.io, Maven Central, Packagist, Swift (licenserail-swift `0.1.10`), Go (`go/v0.1.10`), C++ (`v0.1.10`) and the CLI release (`cli/v0.1.10`).
+
 - All SDKs: the stored license files (they hold the license key) are readable by this user only: the folder is created 0700 and each file is written 0600 under a new name and moved into place, so a file left with a wider mode, or a link planted under its name, is replaced rather than followed (TypeScript, Python, Go, Rust, Java including the Android install id, .NET, Swift, C++, PHP; YouTrack 26007-312). The CLI writes its config (which holds the token) the same way
 - PHP outside WordPress: the default folder is `<temp>/licenserail-<user id>/<product>` instead of one shared by every user, and it is used only when it is this user's own and closed to others (otherwise activation fails with a message asking for `storageDir`; checks don't throw). Files in the old `<temp>/licenserail/<product>` are moved on first use if they are this user's, keeping the install id so the site stays the same device (YouTrack 26007-312)
 

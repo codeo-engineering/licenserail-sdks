@@ -3,7 +3,7 @@
 Client SDK for [LicenseRail](https://licenserail.com) licensing. MIT.
 
 ```swift
-.package(url: "https://github.com/codeo-engineering/licenserail-swift", from: "0.1.0")
+.package(url: "https://github.com/codeo-engineering/licenserail-swift", from: "0.1.10")
 ```
 
 ```swift
