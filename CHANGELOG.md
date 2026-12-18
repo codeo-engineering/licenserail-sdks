@@ -4,6 +4,10 @@ One version per working day with changes. All packages share the version; only t
 others stay on their last published version. The day's last commit carries the tag `vX.Y.Z` (Go: `go/vX.Y.Z`, CLI: `cli/vX.Y.Z`
 when they are released).
 
+## Unreleased
+
+- Go and C++: a README in each folder (install line and links to the docs), so GitHub and pkg.go.dev show one; the CLI README links the site and the CLI docs (YouTrack 26007-335)
+
 ## 0.1.10 — 2026-12-15
 
 Published: npm (`@codeo-engineering/licenserail`, `-embedded`, `-youtrack`), PyPI, NuGet, crates.io, Maven Central, Packagist, Swift (licenserail-swift `0.1.10`), Go (`go/v0.1.10`), C++ (`v0.1.10`) and the CLI release (`cli/v0.1.10`).

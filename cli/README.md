@@ -1,6 +1,7 @@
 # licenserail CLI
 
-Single static binary (Go, no dependencies). Command `licenserail`, alias `lr`.
+Command-line tool for [LicenseRail](https://licenserail.com) licensing. Single static binary (Go, no dependencies). Command
+`licenserail`, alias `lr`. Full reference: [CLI docs](https://licenserail.com/docs/cli/).
 
 ```
 go install github.com/codeo-engineering/licenserail-sdks/cli/cmd/licenserail@latest   # or download a release binary
