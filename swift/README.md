@@ -4,9 +4,14 @@ Client SDK for [LicenseRail](https://licenserail.com) licensing. MIT.
 
 ```swift
 .package(url: "https://github.com/codeo-engineering/licenserail-swift", from: "0.1.10")
+// and in your target's dependencies:
+.product(name: "LicenseRail", package: "licenserail-swift")
 ```
 
 ```swift
+import Foundation
+import LicenseRail
+
 let client = try LicenseClient(options: .init(serverURL: URL(string: "https://api.licenserail.com")!, vendor: "ten_6f1a7e2c3b4d4e5f8a9b0c1d2e3f4a5b", product: "my-app",
                                               appVersion: "1.0.0", publicKeyPEM: publicKey))
 let result = await client.check()           // offline check, refreshed online when due

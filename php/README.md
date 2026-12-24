@@ -7,6 +7,8 @@ composer require licenserail/licenserail
 ```
 
 ```php
+require __DIR__ . '/vendor/autoload.php';   // Composer; leave out if your app already loads it
+
 use LicenseRail\LicenseClient;
 
 $client = new LicenseClient(['serverUrl' => 'https://api.licenserail.com', 'vendor' => 'ten_6f1a7e2c3b4d4e5f8a9b0c1d2e3f4a5b', 'product' => 'my-plugin', 'publicKeyPem' => $pem]);

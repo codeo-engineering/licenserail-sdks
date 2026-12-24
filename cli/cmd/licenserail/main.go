@@ -415,7 +415,7 @@ func usage() {
   test activate [--product <code>] [--key <license-key>]   exits 1 when the activation fails
   init <dotnet|typescript|python|go|rust|java|swift|cpp|php> [--product <code>]
   mcp config [--client claude|cursor|vscode]
-  billing balance | usage | top-up <dollars>
+  billing balance | usage   (credit is added in the dashboard)
   docs search <query>
 
 <product> is a product id (prod_...) or its code. Repeat a flag to pass several values. Unknown flags are refused.

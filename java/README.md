@@ -7,6 +7,9 @@ implementation("com.licenserail:licenserail:0.1.10")
 ```
 
 ```java
+import com.licenserail.LicenseClient;
+import com.licenserail.LicenseOptions;
+
 LicenseClient client = new LicenseClient(LicenseOptions.builder()
     .serverUrl("https://api.licenserail.com").vendor("ten_6f1a7e2c3b4d4e5f8a9b0c1d2e3f4a5b").product("my-app").publicKeyPem(publicKey).appVersion("1.0.0").build());
 var result = client.check();                // offline check, refreshed online when due

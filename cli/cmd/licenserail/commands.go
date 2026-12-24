@@ -6,9 +6,6 @@ import (
 	"errors"
 	"fmt"
 	"os"
-	"os/exec"
-	"runtime"
-	"strconv"
 	"strings"
 	"time"
 )
@@ -392,7 +389,7 @@ func env(c *client, a args) error {
 		}
 		// A CLI session can't use Live: switching anyway answered every later command with live_not_allowed (2026-12-04).
 		if a.arg(1) == "live" && !c.cfg.TokenIsKey {
-			return errors.New("CLI sessions work in Test only. For Live, create a Live API key in the dashboard (API keys page) and run `licenserail login --token lr_live_...`")
+			return errors.New("CLI sessions work in Test only. For Live, create a Live API key in the dashboard (Developers page) and run `licenserail login --token lr_live_...`")
 		}
 		c.cfg.Environment = a.arg(1)
 		return c.cfg.save()
@@ -408,14 +405,17 @@ func env(c *client, a args) error {
 
 func login(c *client, a args) error {
 	if token := a.get("token"); token != "" {
-		c.cfg.Token, c.cfg.TokenIsKey = token, true
+		c.cfg.Token, c.cfg.TokenIsKey, c.cfg.Environment = token, true, "test"
+		if strings.Contains(token, "_live_") {
+			c.cfg.Environment = "live" // the key decides; `env show` said test
+		}
 		if err := c.cfg.save(); err != nil {
 			return err
 		}
 		return show(c, "GET", "/environment", nil)
 	}
 	if a.bools["live"] {
-		fmt.Println("Live access for agents and the CLI goes through Live API keys: create one in the dashboard (API keys page),")
+		fmt.Println("Live access for agents and the CLI goes through Live API keys: create one in the dashboard (Developers page),")
 		fmt.Println("then run `licenserail login --token lr_live_...`. Irreversible Live actions still ask a person to approve.")
 		return nil
 	}
@@ -524,34 +524,12 @@ func billing(c *client, a args) error {
 	case "usage":
 		return list(c, "/billing/usage", []string{"day", "environment", "meter", "count", "amountMicro"})
 	case "top-up":
-		dollars, err := strconv.ParseFloat(a.arg(1), 64)
-		if err != nil {
-			return errors.New("usage: licenserail billing top-up <dollars>")
-		}
-		r, err := c.do("POST", "/billing/top-ups", map[string]interface{}{"amountMicro": int64(dollars*100) * 10000})
-		if err != nil {
-			return err
-		}
-		checkout := fmt.Sprint(r["checkoutUrl"])
-		fmt.Println("Complete the payment in your browser:", checkout)
-		openBrowser(checkout)
-		return nil
+		// Payments need a signed-in Owner; no CLI session or API key can start one.
+		return errors.New("credit is added in the dashboard: https://app.licenserail.com/billing")
 	}
 	return fmt.Errorf("unknown billing command %q", a.arg(0))
 }
 
-func openBrowser(u string) {
-	var cmd *exec.Cmd
-	switch runtime.GOOS {
-	case "windows":
-		cmd = exec.Command("rundll32", "url.dll,FileProtocolHandler", u)
-	case "darwin":
-		cmd = exec.Command("open", u)
-	default:
-		cmd = exec.Command("xdg-open", u)
-	}
-	_ = cmd.Start()
-}
 
 // productID accepts a product id (prod_...) or a product code, as people type the code they just created.
 func productID(c *client, v string) (string, error) {

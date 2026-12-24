@@ -6,6 +6,9 @@ when they are released).
 
 ## Unreleased
 
+- CLI: `billing top-up` points to the dashboard; it could never start a payment (that needs a signed-in Owner) (YouTrack 26007-353)
+- CLI: `env show` follows the API key given to `login --token` (YouTrack 26007-353)
+- READMEs of C++, Java, PHP and Swift: complete install lines and imports (YouTrack 26007-353)
 - Go and C++: a README in each folder (install line and links to the docs), so GitHub and pkg.go.dev show one; the CLI README links the site and the CLI docs (YouTrack 26007-335)
 
 ## 0.1.10 — 2026-12-15
