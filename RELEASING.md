@@ -55,16 +55,18 @@ run and cancels an older waiting one.
 4. `maven`: the workflow uploads and validates; press Publish on central.sonatype.com.
 5. `go` (tag `go/v0.1.0`), `cpp` (tag `v0.1.0`), `swift`, `php`.
 6. `cli`: the workflow makes a draft GitHub release; publishing the draft creates the tag `cli/vX.Y.Z` (0.1.6 published 2026-12-02, linked from the CLI docs page).
-7. Install each package in an empty project with the command from the docs.
+7. Install each package in an empty project with the command from the docs. For C++ and the CLI on Windows and macOS run
+   the workflow "Install check" with the published version.
 
 The CLI's program lives in `cli/cmd/licenserail`, so `go install .../licenserail-sdks/cli/cmd/licenserail@latest` installs a
 program called `licenserail` (Go names it after the last folder).
 
 ## A new version
 
-Every working day with changes is a new version (patch while on 0.x for fixes and small additions). Add the day to
+Every working day with changes is a new version (breaking change: major, new feature: minor, fix: patch). Add the day to
 `CHANGELOG.md` with the packages that were published, then tag the day's last commit `vX.Y.Z`.
 
 
 Change the version everywhere (the check lists the places; also `npm install --package-lock-only` in the three npm folders),
-merge to `main`, then run the workflow per package.
+merge to `main`, then run the workflow per package. The end-to-end tests run against the published API image: when an SDK
+needs a server change, release the API first. Integration code and docs that name the new version follow after the packages are out.

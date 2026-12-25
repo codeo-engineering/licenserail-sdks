@@ -219,6 +219,7 @@ class Requests(unittest.TestCase):
         self.assertTrue(r.success, r.message)
         body = self.server.last("/api/client/v2/activate")
         self.assertEqual(body["virtualMachine"], True)
+        self.assertEqual(body["publicKey"], "".join(PEM.split("\n")[1:-2]))
         self.assertEqual(body["clientTime"], "2026-12-01T12:00:00.000Z")
         self.assertEqual((body["licenseKey"], body["appVersion"], body["machineName"]), ("K-1", "1.2.0", "PC"))
 
@@ -682,7 +683,7 @@ class FingerprintCollection(unittest.TestCase):
 class ErrorMessages(unittest.TestCase):
     def test_table_matches_the_shared_one(self):
         v = json.loads((pathlib.Path(__file__).resolve().parents[2] / "test-vectors" / "error-messages.json").read_text(encoding="utf-8"))
-        self.assertEqual(len(v["serverCodes"]), 32)
+        self.assertEqual(len(v["serverCodes"]), 33)
         want = {**v["serverCodes"], **{c: v["clientCodes"][c] for c in ("network", "no_license")}}  # the codes this SDK returns itself
         self.assertEqual(ERROR_MESSAGES, want)
         for code, message in v["serverCodes"].items():

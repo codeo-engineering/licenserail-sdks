@@ -384,11 +384,12 @@ const scenarios = {
     await is(a, 'Valid', 'original')
   },
 
-  'a token signed by another vendor is not accepted': async ({ app, v }) => {
+  'a key of another environment is refused before it takes a seat': async ({ app, v }) => {
     const l = await v.license()
     const a = app({ pem: v.otherPem })
-    refused(await a.activate(l.key), 'invalid_token', 'activate')
+    refused(await a.activate(l.key), 'wrong_environment', 'activate')
     same(a.token(), null, 'license file')
+    same((await activations(l)).length, 0, 'seats used')
     const b = a.with({ pem: v.pem })
     ok(await b.activate(l.key), 'activate with the right key')
     await is(offline(b).with({ pem: v.otherPem }), 'InvalidSignature', 'file checked with another key')

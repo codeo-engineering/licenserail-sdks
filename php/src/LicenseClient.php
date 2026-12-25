@@ -284,6 +284,11 @@ final class LicenseClient
         }
         $body = ['licenseKey' => trim($licenseKey), 'product' => $this->product, 'fingerprint' => $this->fingerprint,
             'machineName' => $this->machineName($machineName), 'appVersion' => $this->appVersion];
+        // With it the server refuses a key of the other environment (Test or Live) before it takes a seat. Only
+        // the base64 between the PEM lines: other text in the file may not even be valid UTF-8.
+        if (preg_match('~-----BEGIN PUBLIC KEY-----([A-Za-z0-9+/=\s]+)-----END PUBLIC KEY-----~', $this->publicKey, $m) === 1) {
+            $body['publicKey'] = preg_replace('/\s+/', '', $m[1]);
+        }
         if ($body['machineName'] === null) {
             unset($body['machineName']); // sendMachineName off and no name from the app: none is sent
         }

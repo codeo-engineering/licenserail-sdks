@@ -315,6 +315,10 @@ func TestActivateAndCheckoutBodies(t *testing.T) {
 	if b["virtualMachine"] != true || b["clientTime"] != wantClientTime || b["licenseKey"] != "K-1" || b["appVersion"] != "1.2.0" || b["machineName"] != "PC" {
 		t.Errorf("activate body: %v", b)
 	}
+	lines := strings.Split(strings.TrimSpace(s.pem), "\n")
+	if want := strings.Join(lines[1:len(lines)-1], ""); b["publicKey"] != want {
+		t.Errorf("activate body: publicKey %v, want %s", b["publicKey"], want)
+	}
 
 	m2 := newMockServer(t)
 	m2.respond("/api/client/v2/activate", 400, map[string]string{"code": "bad_request", "message": "This is a floating license."})
@@ -703,7 +707,7 @@ func TestErrorMessagesMatchTheSharedTable(t *testing.T) {
 		ClientCodes    map[string]string `json:"clientCodes"`
 	}
 	load(t, "error-messages.json", &v)
-	if len(v.ServerCodes) != 32 {
+	if len(v.ServerCodes) != 33 {
 		t.Fatalf("server codes in the table: %d", len(v.ServerCodes))
 	}
 	want := map[string]string{}

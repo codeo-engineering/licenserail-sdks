@@ -105,6 +105,7 @@ test('activation sends the key as a secret header, the installation and the user
   const body = JSON.parse(call.payload)
   assert.equal(body.fingerprint.os, 'youtrack')
   assert.equal(body.hostUsers, 12)
+  assert.match(body.publicKey, /^[A-Za-z0-9+/]{122}==$/)   // a P-256 key: 91 bytes
   assert.equal(body.licenseKey, undefined)
   assert.ok(Math.abs(Date.parse(body.clientTime) - Date.now()) < 60_000)   // the server checks the clock
   assert.ok(call.headers['LicenseRail-Installation'].startsWith('youtrack:'))

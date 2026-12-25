@@ -292,6 +292,8 @@ public sealed class LicenseClient : IDisposable
             licenseKey = licenseKey.Trim(), product = _options.Product, fingerprint = _fingerprint.Value,
             machineName = MachineNameField(machineName), appVersion = _options.AppVersion,
             virtualMachine, clientTime = ClientTime,
+            // With it the server refuses a key of the other environment (Test or Live) before it takes a seat.
+            publicKey = Convert.ToBase64String(_key.ExportSubjectPublicKeyInfo()),
         };
         try
         {

@@ -364,6 +364,7 @@ public final class RulesTests {
             for (Call k : List.of(act, checkout)) {
                 check(Boolean.TRUE.equals(k.body().get("virtualMachine")), k.path() + " virtualMachine");
                 check(isClientTime(k.body().get("clientTime")), k.path() + " clientTime");
+                check(pem.replaceAll("-----[A-Z ]+-----", "").replaceAll("\\s", "").equals(k.body().get("publicKey")), k.path() + " publicKey");
                 check("LR-TEST".equals(k.body().get("licenseKey")), k.path() + " licenseKey");
             }
 

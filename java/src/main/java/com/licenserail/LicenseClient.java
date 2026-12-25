@@ -16,6 +16,7 @@ import java.security.PublicKey;
 import java.time.Duration;
 import java.time.Instant;
 import java.util.Arrays;
+import java.util.Base64;
 import java.util.Collections;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -218,6 +219,8 @@ public final class LicenseClient {
         body.put("appVersion", options.appVersion());
         if (virtualMachine() != null) body.put("virtualMachine", virtualMachine());
         body.put("clientTime", clientTime());
+        // With it the server refuses a key of the other environment (Test or Live) before it takes a seat.
+        body.put("publicKey", Base64.getEncoder().encodeToString(key.getEncoded()));
         try {
             Map<String, Object> r = post("/api/client/v2/activate", body);
             if (r.get("error") != null && String.valueOf(r.get("message")).toLowerCase().contains("floating"))

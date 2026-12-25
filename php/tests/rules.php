@@ -190,8 +190,14 @@ $a = $client->activate('LR-TEST');
 $check($a->success, 'activate floating succeeds: ' . $a->message);
 foreach ([$calls[count($calls) - 2], $last()] as $k) {
     $check($k['body']['virtualMachine'] === true && $isClientTime($k['body']['clientTime']) && $k['body']['licenseKey'] === 'LR-TEST', $k['url'] . ' body');
+    $check(($k['body']['publicKey'] ?? null) === preg_replace('/-----[^-]+-----|\s+/', '', $pem), $k['url'] . ' publicKey');
 }
 $check(str_ends_with($last()['url'], '/api/client/v2/floating/checkout'), 'checkout after activate');
+// Text around the key that isn't UTF-8 (a comment saved in Windows-1254) must not break the request.
+$commented = new LicenseClient(['serverUrl' => 'https://licensing.test/', 'vendor' => 'ten_x', 'product' => 'app', 'publicKeyPem' => "Anahtar: \xC7a\xF0atay\n" . $pem,
+    'storageDir' => sys_get_temp_dir() . '/lr-commented-' . bin2hex(random_bytes(4)), 'fingerprint' => $device, 'transport' => $transport]);
+$replies[] = [200, json_encode(['token' => $sign($payload([]))])];
+$check($commented->activate('LR-TEST')->success && $last()['body']['publicKey'] === $k['body']['publicKey'], 'comment around the public key');
 
 $replies[] = [200, json_encode(['token' => $sign($payload(['floating' => true]))])];
 $client->refresh();

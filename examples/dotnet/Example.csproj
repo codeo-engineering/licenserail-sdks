@@ -6,7 +6,7 @@
     <ImplicitUsings>enable</ImplicitUsings>
   </PropertyGroup>
   <ItemGroup>
-    <!-- In your app: <PackageReference Include="LicenseRail" Version="0.1.0" /> -->
+    <!-- In your app: <PackageReference Include="LicenseRail" Version="1.0.0" /> -->
     <ProjectReference Include="..\..\dotnet\src\LicenseRail\LicenseRail.csproj" />
   </ItemGroup>
 </Project>

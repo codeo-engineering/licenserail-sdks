@@ -21,7 +21,7 @@ let package = Package(
         )
     ],
     dependencies: [
-        .package(url: "https://github.com/codeo-engineering/licenserail-swift", from: "0.1.6")
+        .package(url: "https://github.com/codeo-engineering/licenserail-swift", from: "1.0.0")
     ],
     targets: [
         .executableTarget(

@@ -30,6 +30,15 @@ enum Signing {
         try LicensePublicKey(pemRepresentation: pem)
     }
 
+    /// The key in base64 (DER); nil without a crypto library.
+    static func text(of key: LicensePublicKey) -> String? {
+        #if canImport(CryptoKit) || canImport(Crypto)
+        return key.derRepresentation.base64EncodedString()
+        #else
+        return nil
+        #endif
+    }
+
     /// ECDSA P-256 / SHA-256 over `message`, the signature in IEEE P1363 (r||s); always false without a crypto library.
     static func isValid(signature: Data, message: Data, key: LicensePublicKey) -> Bool {
         #if canImport(CryptoKit) || canImport(Crypto)

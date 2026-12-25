@@ -68,7 +68,7 @@ request, so it never uses up a deactivation.
 | `evaluate(payload, product, fingerprint, now, lastSeen, appVersion?)` | Offline status, identical in every LicenseRail SDK (token `matching`, `maxAppVersion`) |
 | `fingerprintMatches(registered, presented, strategy?)`, `compareVersions(a, b)`, `isVersion(v)` | Device matching (`default`, `strict`, `loose`) and the server's version rules (`test-vectors/versions.json`) |
 | `summarize(payload, hostUsers?)`, `hasFeature(payload, code)` | What to show and which features to unlock |
-| `activateRequest`, `refreshRequest`, `deactivateRequest`, `trialRequest`, `borrowRequest`, `consumeRequest` | `{method, url, headers, body}` to send; `clientTime` defaults to now (`null`, an invalid Date or a string that isn't a date leaves it out) |
+| `activateRequest`, `refreshRequest`, `deactivateRequest`, `trialRequest`, `borrowRequest`, `consumeRequest` | `{method, url, headers, body}` to send; give `activateRequest` your `publicKeyPem`, so that a license key of the other environment is refused before it uses a seat; `clientTime` defaults to now (`null`, an invalid Date or a string that isn't a date leaves it out) |
 | `readResponse(status, body, retryAfter?)` | Token, or an error `{ code, message, revokesLocalLicense, retryLater, retryAfterSeconds? }` (`retryAfter`: the Retry-After header, if the host can read it) |
 | `readUseResponse(status, body, retryAfter?)` | The answer to `consumeRequest`: `{ ok: true, uses, maxUses }` or the same error shape |
 | `ERROR_MESSAGES`, `errorMessage(code, serverMessage?)` | The English fallback text for every server error code, the same in every LicenseRail SDK (`test-vectors/error-messages.json`); used when a response has no message |

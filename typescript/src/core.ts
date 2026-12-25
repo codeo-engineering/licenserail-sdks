@@ -90,6 +90,8 @@ export const ERROR_CODES = {
   network: 'network',
   licenseNotFound: 'license_not_found',
   wrongProduct: 'wrong_product',
+  /** The key and the public key in the app are from different environments (Test and Live). */
+  wrongEnvironment: 'wrong_environment',
   licenseSuspended: 'license_suspended',
   licenseExpired: 'license_expired',
   licenseRevoked: 'license_revoked',
@@ -144,6 +146,7 @@ export type ErrorCode = (typeof ERROR_CODES)[keyof typeof ERROR_CODES]
 export const ERROR_MESSAGES: Readonly<Record<ErrorCode, string>> = {
   license_not_found: 'The license key was not found.',
   wrong_product: 'This license key is not for this product.',
+  wrong_environment: "This license key doesn't work with this build of the app: one is for testing, the other for release. Contact your software vendor.",
   license_suspended: 'The license has been suspended.',
   license_expired: 'The license has expired.',
   license_in_use: 'The license is already in use on another device.',

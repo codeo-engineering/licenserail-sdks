@@ -13,6 +13,8 @@ public final class ErrorCodes {
     public static final String BAD_REQUEST = "bad_request";
     public static final String LICENSE_NOT_FOUND = "license_not_found";
     public static final String WRONG_PRODUCT = "wrong_product";
+    /** The key and the public key in the app are from different environments (Test and Live). */
+    public static final String WRONG_ENVIRONMENT = "wrong_environment";
     public static final String LICENSE_SUSPENDED = "license_suspended";
     public static final String LICENSE_EXPIRED = "license_expired";
     public static final String LICENSE_IN_USE = "license_in_use";
@@ -55,6 +57,7 @@ public final class ErrorCodes {
         Map<String, String> m = new java.util.LinkedHashMap<>();
         m.put(LICENSE_NOT_FOUND, "The license key was not found.");
         m.put(WRONG_PRODUCT, "This license key is not for this product.");
+        m.put(WRONG_ENVIRONMENT, "This license key doesn't work with this build of the app: one is for testing, the other for release. Contact your software vendor.");
         m.put(LICENSE_SUSPENDED, "The license has been suspended.");
         m.put(LICENSE_EXPIRED, "The license has expired.");
         m.put(LICENSE_IN_USE, "The license is already in use on another device.");

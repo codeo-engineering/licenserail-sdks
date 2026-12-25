@@ -192,6 +192,8 @@ public final class LicenseClient {
         body["appVersion"] = options.appVersion
         body["virtualMachine"] = await virtualMachineField()
         body["clientTime"] = LicenseClient.clientTime()
+        // With it the server refuses a key of the other environment (Test or Live) before it takes a seat.
+        body["publicKey"] = Signing.text(of: key)
         do {
             var (ok, data) = try await post("/api/client/v2/activate", body)
             if !ok, data["code"] as? String == "bad_request", (data["message"] as? String ?? "").lowercased().contains("floating") {

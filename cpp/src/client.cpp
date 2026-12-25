@@ -464,6 +464,7 @@ const std::vector<std::pair<std::string, std::string>>& error_messages() {
     static const std::vector<std::pair<std::string, std::string>> table = {
         {"license_not_found", "The license key was not found."},
         {"wrong_product", "This license key is not for this product."},
+        {"wrong_environment", "This license key doesn't work with this build of the app: one is for testing, the other for release. Contact your software vendor."},
         {"license_suspended", "The license has been suspended."},
         {"license_expired", "The license has expired."},
         {"license_in_use", "The license is already in use on another device."},
@@ -511,6 +512,24 @@ std::string error_message(const std::string& code, const std::string& server_mes
 static std::string refusal_message(const json& j, const std::string& code) { return error_message(code, text(j, "message")); }
 
 static bool is_ok(int status) { return status >= 200 && status < 300; }
+
+/// The base64 between the PEM lines, without anything around them (it may not even be valid UTF-8, which JSON needs); empty when there is none.
+static std::string public_key_text(const std::string& pem) {
+    const std::string begin = "-----BEGIN PUBLIC KEY-----";
+    auto from = pem.find(begin);
+    if (from == std::string::npos) return "";
+    from += begin.size();
+    auto to = pem.find("-----END PUBLIC KEY-----", from);
+    if (to == std::string::npos) return "";
+    std::string out;
+    for (auto i = from; i < to; ++i) {
+        auto c = static_cast<unsigned char>(pem[i]);
+        if (std::isspace(c)) continue;
+        if (c > 127 || !(std::isalnum(c) || c == '+' || c == '/' || c == '=')) return "";
+        out += pem[i];
+    }
+    return out;
+}
 
 /// When `token` was refused with license_expired (ms), from the license.expired record; nullopt for another token or an unreadable record.
 static std::optional<int64_t> stored_expired_refusal(const std::string& raw, const std::string& token) {
@@ -584,6 +603,8 @@ ActivationResult Client::activate(const std::string& key, const std::string& mac
     add_machine_name(body, options_, machine_name);
     if (auto v = virtual_machine()) body["virtualMachine"] = *v;
     body["clientTime"] = format_time(now_ms());
+    // With it the server refuses a key of the other environment (Test or Live) before it takes a seat.
+    if (auto k = public_key_text(options_.public_key_pem); !k.empty()) body["publicKey"] = k;
     HttpResponse r = post("/api/client/v2/activate", body.dump());
     json j = json::parse(r.body, nullptr, false);
     if (r.status == 400 && text(j, "message").find("floating") != std::string::npos) {

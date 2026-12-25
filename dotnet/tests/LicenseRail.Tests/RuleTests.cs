@@ -273,6 +273,7 @@ public class RuleTests
         Assert.Equal("/api/client/v2/activate", path);
         Assert.True(body["virtualMachine"]!.GetValue<bool>());
         Assert.Equal(T0, DateTimeOffset.Parse(body["clientTime"]!.GetValue<string>()));
+        Assert.Equal(Convert.ToBase64String(h.Key.ExportSubjectPublicKeyInfo()), body["publicKey"]!.GetValue<string>());
         Assert.Equal("2.0.0", body["appVersion"]!.GetValue<string>());
         Assert.True(h.Client.IsVirtualMachine());
 

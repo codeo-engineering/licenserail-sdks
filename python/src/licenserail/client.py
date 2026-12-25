@@ -1,6 +1,7 @@
 """The licensing client for a vendor's app (no secrets: only the environment's public key)."""
 from __future__ import annotations
 
+import base64
 import hashlib
 import http.client
 import json
@@ -18,6 +19,8 @@ from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Callable, Optional
+
+from cryptography.hazmat.primitives import serialization
 
 from .core import (
     REVOKING_CODES, Fingerprint, decode_run_history, encode_run_history, evaluate, fingerprint_matches, hash_component, load_public_key, parse_time,
@@ -47,6 +50,7 @@ MESSAGES = {
 ERROR_MESSAGES = {
     "license_not_found": "The license key was not found.",
     "wrong_product": "This license key is not for this product.",
+    "wrong_environment": "This license key doesn't work with this build of the app: one is for testing, the other for release. Contact your software vendor.",
     "license_suspended": "The license has been suspended.",
     "license_expired": "The license has expired.",
     "license_in_use": "The license is already in use on another device.",
@@ -386,6 +390,9 @@ class LicenseClient:
         if machine_name or self.machine_name:  # no name: left out
             body["machineName"] = machine_name or self.machine_name
         self._add_device_facts(body)
+        # With it the server refuses a key of the other environment (Test or Live) before it takes a seat.
+        body["publicKey"] = base64.b64encode(self._key.public_bytes(
+            serialization.Encoding.DER, serialization.PublicFormat.SubjectPublicKeyInfo)).decode("ascii")
         try:
             ok, data = self._post("/api/client/v2/activate", body)
             if not ok and data.get("code") == "bad_request" and "floating" in data.get("message", "").lower():

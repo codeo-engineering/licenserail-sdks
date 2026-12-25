@@ -292,7 +292,7 @@ fn error_messages_match_the_shared_table() {
     let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../test-vectors/error-messages.json");
     let v: Value = serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
     let server = v["serverCodes"].as_object().unwrap();
-    assert_eq!(server.len(), 32);
+    assert_eq!(server.len(), 33);
     let mut expected: HashMap<String, String> = HashMap::new();
     for (c, m) in server.iter().chain(v["clientCodes"].as_object().unwrap().iter()) {
         expected.insert(c.clone(), m.as_str().unwrap().to_string());
@@ -318,6 +318,8 @@ fn activate_and_checkout_bodies() {
     assert!(r.success, "{}", r.message);
     let b = server.last("/api/client/v2/activate");
     assert_eq!(b["virtualMachine"], json!(true));
+    let key: String = PUBLIC_KEY.lines().map(str::trim).filter(|l| !l.contains("-----")).collect();
+    assert_eq!(b["publicKey"], json!(key));
     assert_eq!((b["licenseKey"].as_str(), b["appVersion"].as_str(), b["machineName"].as_str()), (Some("K-1"), Some("1.2.0"), Some("PC")));
     assert_client_time(&b["clientTime"]);
 

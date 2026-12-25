@@ -6,6 +6,12 @@ when they are released).
 
 ## Unreleased
 
+## 1.0.0 — 2026-12-25
+
+All packages are published with this version.
+
+- All SDKs send the app's public key with an activation or checkout, so the server can refuse a license key of the other environment (a Test key in a Live build, or the other way round) with the new code `wrong_environment`, before it uses a seat or is charged. Before, the server registered the device and the SDK then rejected the license with "The server returned an invalid license". No code change is needed, except where an app calls `activateRequest` of the embedded package itself: pass `publicKeyPem`. Apps with earlier versions work as before (YouTrack 26007-353)
+- TypeScript: `checkout()` returns `invalid_token` when the license from the server isn't signed with the app's public key (a Test key in a Live build), as `activate()` does. It said "Floating license checked out" though nothing was stored. The other SDKs were right already (YouTrack 26007-353)
 - CLI: `billing top-up` points to the dashboard; it could never start a payment (that needs a signed-in Owner) (YouTrack 26007-353)
 - CLI: `env show` follows the API key given to `login --token` (YouTrack 26007-353)
 - READMEs of C++, Java, PHP and Swift: complete install lines and imports (YouTrack 26007-353)

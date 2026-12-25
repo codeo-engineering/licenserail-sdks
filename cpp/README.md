@@ -9,7 +9,7 @@ include(FetchContent)
 set(LICENSERAIL_BUILD_TESTS OFF)
 FetchContent_Declare(licenserail
   GIT_REPOSITORY https://github.com/codeo-engineering/licenserail-sdks.git
-  GIT_TAG v0.1.10
+  GIT_TAG v1.0.0
   SOURCE_SUBDIR cpp)
 FetchContent_MakeAvailable(licenserail)
 target_compile_features(my-app PRIVATE cxx_std_17)

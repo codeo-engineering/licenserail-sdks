@@ -161,7 +161,7 @@ function activate(ctx) {
   const t = target(ctx);
   if (!t.fingerprint) throw new Error('Open the license page once so the app knows this YouTrack instance.');
   writeState(ctx, { pending: 'activate', lastAttemptAt: new Date().toISOString() });
-  send(ctx, core.activateRequest(Object.assign(t, common(ctx))), RESPONSE, true);
+  send(ctx, core.activateRequest(Object.assign(t, common(ctx), { publicKeyPem: config.publicKeyPem })), RESPONSE, true);
 }
 
 /**

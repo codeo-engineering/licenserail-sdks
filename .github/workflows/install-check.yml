@@ -1,0 +1,99 @@
+name: Install check
+
+# After a release: the install steps of the docs for C++ and the CLI, on real Windows and macOS (RELEASING.md, step 7).
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: Published version (x.y.z)
+        type: string
+        required: true
+
+permissions:
+  contents: read
+
+env:
+  VERSION: ${{ inputs.version }}
+
+jobs:
+  cpp:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 40
+    defaults: { run: { shell: bash } }
+    steps:
+      - name: Write an app with the lines of the docs
+        run: |
+          cat > CMakeLists.txt <<EOF
+          cmake_minimum_required(VERSION 3.18)
+          project(my-app LANGUAGES C CXX)
+          add_executable(my-app main.cpp)
+          include(FetchContent)
+          set(LICENSERAIL_BUILD_TESTS OFF)
+          FetchContent_Declare(licenserail
+            GIT_REPOSITORY https://github.com/codeo-engineering/licenserail-sdks.git
+            GIT_TAG v$VERSION
+            SOURCE_SUBDIR cpp)
+          FetchContent_MakeAvailable(licenserail)
+          target_compile_features(my-app PRIVATE cxx_std_17)
+          target_link_libraries(my-app PRIVATE licenserail)
+          EOF
+          cat > main.cpp <<'EOF'
+          #include <iostream>
+          #include <licenserail/client.hpp>
+          int main() {
+              licenserail::Options o;
+              o.server_url = "http://127.0.0.1:9";
+              o.vendor = "ten_1";
+              o.product = "my-app";
+              o.public_key_pem = "none";
+              o.storage_dir = "store";
+              licenserail::Client client(o);
+              bool valid = client.check().valid();
+              std::cout << (valid ? "valid" : "no license") << "\n";
+              return valid ? 1 : 0;
+          }
+          EOF
+      - if: runner.os == 'Windows'
+        run: |
+          vcpkg install curl:x64-windows
+          cmake -S . -B build -A x64 "-DCMAKE_TOOLCHAIN_FILE=$VCPKG_INSTALLATION_ROOT/scripts/buildsystems/vcpkg.cmake"
+      - if: runner.os != 'Windows'
+        run: cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
+      - run: cmake --build build --config Release -j 4
+      - run: if [ "$RUNNER_OS" = Windows ]; then build/Release/my-app.exe; else build/my-app; fi
+
+  cli:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: macos-latest, file: licenserail-darwin-arm64 }
+          - { os: windows-latest, file: licenserail-windows-amd64.exe }
+    runs-on: ${{ matrix.os }}
+    defaults: { run: { shell: bash } }
+    env:
+      FILE: ${{ matrix.file }}
+    steps:
+      - run: |
+          curl -fLO "https://github.com/codeo-engineering/licenserail-sdks/releases/latest/download/$FILE"
+          curl -fLO https://github.com/codeo-engineering/licenserail-sdks/releases/latest/download/SHA256SUMS
+      - if: runner.os == 'macOS'
+        run: |
+          grep "$(shasum -a 256 "$FILE" | cut -d' ' -f1)" SHA256SUMS
+          chmod +x "$FILE"
+          sudo mv "$FILE" /usr/local/bin/licenserail
+          licenserail --version | tee version.txt
+          grep -F "$VERSION" version.txt
+      - if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          Rename-Item $env:FILE licenserail.exe
+          $hash = (Get-FileHash licenserail.exe).Hash.ToLower()
+          if (-not (Select-String -Path SHA256SUMS -Pattern $hash -Quiet)) { throw "Checksum not in SHA256SUMS" }
+          $v = ./licenserail.exe --version
+          $v
+          if ("$v" -notlike "*$env:VERSION*") { throw "Not version $env:VERSION" }

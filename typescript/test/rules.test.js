@@ -149,7 +149,7 @@ test('error codes include the license rule codes', () => {
 
 test('error codes: every server code is known and has the shared fallback message (shared vectors)', () => {
   const v = load('error-messages.json')
-  assert.equal(Object.keys(v.serverCodes).length, 32)
+  assert.equal(Object.keys(v.serverCodes).length, 33)
   const all = { ...v.serverCodes, ...v.clientCodes }
   assert.deepEqual(Object.values(ERROR_CODES).sort(), Object.keys(all).sort())
   assert.deepEqual({ ...ERROR_MESSAGES }, all)
@@ -193,6 +193,7 @@ test('activate and refresh send virtualMachine and clientTime', async () => {
   assert.equal((await h.client.activate('KEY')).success, true)
   assert.equal(h.sent[0].path, '/api/client/v2/activate')
   assert.equal(h.sent[0].body.virtualMachine, true)
+  assert.equal(h.sent[0].body.publicKey, pem.replace(/-----[^-]+-----|\s/g, ''))
   assert.equal(h.sent[0].body.clientTime, t0.toISOString())
   assert.equal(h.client.isVirtualMachine(), true)
   assert.equal(await h.client.isVirtualMachineAsync(), true)
@@ -725,4 +726,26 @@ test('a refusal without a message gets the fallback text; Retry-After becomes re
   assert.equal(noHeader.message, v.serverCodes.rate_limited)
   assert.equal('retryAfterSeconds' in noHeader, false)
   h.done()
+})
+
+// checkout() used to answer "checked out" for a token it couldn't verify and hadn't stored: a Test key in a Live build (26007-353).
+test('checkout refuses a token signed with the key of another environment, like activate', async () => {
+  const other = generateKeyPairSync('ec', { namedCurve: 'P-256' })
+  const floating = payload({ floating: true, issuedAt: t0.toISOString() })
+  const body = b64url(JSON.stringify(floating))
+  const foreign = `${body}.${b64url(sign('sha256', Buffer.from(body), { key: other.privateKey, dsaEncoding: 'ieee-p1363' }))}`
+  for (const [sent, expected] of [[foreign, { success: false, errorCode: 'invalid_token' }], [token(floating), { success: true, errorCode: undefined }]]) {
+    const dir = mkdtempSync(join(tmpdir(), 'lr-ts-checkout-'))
+    const client = new LicenseClient({
+      serverUrl: 'https://api.example', vendor: 'ten_x', product: 'app', publicKeyPem: pem, storageDir: dir, fingerprint: () => machine,
+      virtualMachine: false, now: () => t0, fetch: async () => new Response(JSON.stringify({ token: sent }), { status: 200 }),
+    })
+    for (const call of ['checkout', 'activate']) {
+      const r = await client[call]('KEY')
+      assert.deepEqual({ success: r.success, errorCode: r.errorCode }, expected, call)
+      assert.equal(client.license !== null, expected.success, call)
+    }
+    client.stopHeartbeat()
+    rmSync(dir, { recursive: true, force: true })
+  }
 })

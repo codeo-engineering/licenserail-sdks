@@ -5,6 +5,7 @@
 export const ERROR_MESSAGES: Readonly<Record<string, string>> = {
   license_not_found: 'The license key was not found.',
   wrong_product: 'This license key is not for this product.',
+  wrong_environment: "This license key doesn't work with this build of the app: one is for testing, the other for release. Contact your software vendor.",
   license_suspended: 'The license has been suspended.',
   license_expired: 'The license has expired.',
   license_in_use: 'The license is already in use on another device.',

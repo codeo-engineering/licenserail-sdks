@@ -1,6 +1,9 @@
 use crate::{evaluate_app, history_mac, parse_public_key, verify_token, Fingerprint, Payload, Status, REVOKING_CODES};
+use base64::engine::general_purpose::STANDARD;
+use base64::Engine;
 use chrono::{DateTime, SecondsFormat, TimeZone, Utc};
 use p256::ecdsa::VerifyingKey;
+use p256::pkcs8::EncodePublicKey;
 use serde_json::{json, Value};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -122,6 +125,7 @@ impl CheckResult {
 pub const ERROR_MESSAGES: &[(&str, &str)] = &[
     ("license_not_found", "The license key was not found."),
     ("wrong_product", "This license key is not for this product."),
+    ("wrong_environment", "This license key doesn't work with this build of the app: one is for testing, the other for release. Contact your software vendor."),
     ("license_suspended", "The license has been suspended."),
     ("license_expired", "The license has expired."),
     ("license_in_use", "The license is already in use on another device."),
@@ -333,6 +337,7 @@ impl LicenseClient {
         let mut body = json!({ "licenseKey": key, "product": self.opts.product, "fingerprint": fp, "appVersion": self.opts.app_version });
         self.add_machine_name(&mut body, machine_name);
         self.add_device_facts(&mut body);
+        body["publicKey"] = json!(public_key_text(&self.key));
         let mut res = self.post("/api/client/v2/activate", &body);
         let floating = matches!(&res, Ok((false, v)) if v["code"] == "bad_request"
             && v["message"].as_str().unwrap_or("").to_lowercase().contains("floating"));
@@ -647,6 +652,11 @@ impl LicenseClient {
     fn remove(&self, name: &str) {
         let _ = std::fs::remove_file(self.dir.join(name));
     }
+}
+
+/// The public key in base64 (DER): with it the server refuses a key of the other environment before it takes a seat.
+fn public_key_text(key: &VerifyingKey) -> Option<String> {
+    key.to_public_key_der().ok().map(|der| STANDARD.encode(der.as_bytes()))
 }
 
 /// Lowercase hex SHA-256 of a token: `license.expired` names the refused token without storing it twice.

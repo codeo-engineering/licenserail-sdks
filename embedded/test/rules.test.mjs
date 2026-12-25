@@ -74,6 +74,17 @@ test('expired, grace, borrowing, uses and overage in the summary', () => {
   assert.deepEqual([plain.matching, plain.expired, plain.inGrace, plain.maxUses, plain.borrowedUntil], ['default', false, false, null, null])
 })
 
+test('activation sends the base64 of the public key, whatever is around it', () => {
+  const sent = (publicKeyPem) => JSON.parse(activateRequest({ apiUrl: 'x', product: 'app', fingerprint: fp, publicKeyPem }).body).publicKey
+  const key = '-----BEGIN PUBLIC KEY-----\nAB+/\nCD==\n-----END PUBLIC KEY-----\n'
+  assert.equal(sent(key), 'AB+/CD==')
+  assert.equal(sent(key.replaceAll('\n', '\r\n')), 'AB+/CD==')
+  assert.equal(sent(key.replaceAll('\n', '')), 'AB+/CD==')
+  assert.equal(sent('Anahtar: \ufffd\n' + key + 'end'), 'AB+/CD==')
+  assert.equal(sent(undefined), undefined)
+  assert.equal(sent('no key'), undefined)
+})
+
 test('requests carry clientTime: given, now by default, left out with null', () => {
   const common = { apiUrl: 'x', product: 'p', fingerprint: fp }
   assert.equal(JSON.parse(activateRequest({ ...common, clientTime: t0 }).body).clientTime, t0.toISOString())
@@ -310,7 +321,7 @@ test('client: sends its clock and checks maxAppVersion against appVersion', asyn
 
 test('error codes: every server code has the shared fallback message (shared vectors)', () => {
   const v = load('error-messages.json')
-  assert.equal(Object.keys(v.serverCodes).length, 32)
+  assert.equal(Object.keys(v.serverCodes).length, 33)
   assert.deepEqual({ ...ERROR_MESSAGES }, { ...v.serverCodes, ...v.clientCodes })
   for (const [code, text] of Object.entries(v.serverCodes)) {
     assert.equal(errorMessage(code), text, code)

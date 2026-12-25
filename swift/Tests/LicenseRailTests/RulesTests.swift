@@ -242,6 +242,7 @@ final class RulesTests: XCTestCase {
         XCTAssertTrue(a.success, a.message)
         for call in server.calls.suffix(2) {
             XCTAssertEqual(call.body["virtualMachine"] as? Bool, true)
+            XCTAssertEqual(call.body["publicKey"] as? String, signer.publicKey.derRepresentation.base64EncodedString())
             XCTAssertTrue(isClientTime(call.body["clientTime"]))
         }
         XCTAssertEqual(server.lastPath, "/api/client/v2/floating/checkout")
@@ -559,7 +560,7 @@ final class RulesTests: XCTestCase {
         let v = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(contentsOf: url)) as? [String: Any])
         let server = try XCTUnwrap(v["serverCodes"] as? [String: String])
         let client = try XCTUnwrap(v["clientCodes"] as? [String: String])
-        XCTAssertEqual(server.count, 32)
+        XCTAssertEqual(server.count, 33)
         let expected = server.merging(client) { a, _ in a }
         XCTAssertEqual(Licensing.errorMessages, expected)
         for (code, text) in expected {

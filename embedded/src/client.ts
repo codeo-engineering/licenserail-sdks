@@ -206,7 +206,7 @@ export function createLicenseClient(o: ClientOptions) {
     /** Activates a license key on this device or installation. */
     async activate(licenseKey: string, floating = false): Promise<ActionResult> {
       return (await unidentified()) ?? accept(await send(activateRequest({
-        ...target, licenseKey, machineName: o.machineName, appVersion: o.appVersion, hostUsers: o.hostUsers?.(), floating, clientTime: now(),
+        ...target, licenseKey, publicKeyPem: o.publicKeyPem, machineName: o.machineName, appVersion: o.appVersion, hostUsers: o.hostUsers?.(), floating, clientTime: now(),
       })))
     },
 

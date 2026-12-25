@@ -131,7 +131,7 @@ export const sdks = {
   java: {
     async build(dir) {
       empty(dir)
-      sh('mvn', ['-B', '-q', '-Prelease', '-Dgpg.skip', 'verify'], join(root, 'java'))
+      sh('mvn', ['-B', '-q', '-Prelease', '-Dgpg.skip', 'clean', 'verify'], join(root, 'java'))
       const jar = join(root, 'java', 'target', readdirSync(join(root, 'java', 'target')).find((f) => /^licenserail-[\d.]+\.jar$/.test(f)))
       copy(driver('java'), dir)
       sh('javac', ['-cp', jar, '-d', join(dir, 'classes'), join(dir, 'Driver.java')], dir)

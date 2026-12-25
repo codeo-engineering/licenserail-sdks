@@ -316,6 +316,8 @@ export class LicenseClient {
       licenseKey: licenseKey.trim(), product: this.options.product, fingerprint: this.fingerprint(),
       machineName: this.machineName(machineName), appVersion: this.options.appVersion ?? null,
       virtualMachine, clientTime: this.clientTime(),
+      // With it the server refuses a key of the other environment (Test or Live) before it takes a seat.
+      publicKey: this.key.export({ type: 'spki', format: 'der' }).toString('base64'),
     }
   }
 
@@ -340,9 +342,11 @@ export class LicenseClient {
     const r = await this.post('/api/client/v2/floating/checkout', await this.activationBody(licenseKey)).catch(() => null)
     if (!r) return offline()
     if (!r.ok) return refused(r)
-    this.saveIfValid(r.token!)
+    // As in activate(): a token this app's public key doesn't verify (a key of the other environment) is no license.
+    if (!this.saveIfValid(r.token!)) return { success: false, errorCode: 'invalid_token', message: 'The server returned an invalid license.' }
     this.startHeartbeat()
-    return { success: true, message: 'Floating license checked out.' }
+    const result = this.evaluateLocal()
+    return result.valid ? { success: true, message: 'Floating license checked out.' } : { success: false, errorCode: result.status, message: messages[result.status] }
   }
 
   /**

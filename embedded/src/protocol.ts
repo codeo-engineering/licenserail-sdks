@@ -61,12 +61,19 @@ export interface ActivateOptions extends Target {
   keyInHeader?: boolean
   machineName?: string
   appVersion?: string
+  /** The public key built into the app: the server refuses a key of the other environment (wrong_environment) before it takes a seat. */
+  publicKeyPem?: string
   /** The host's current number of users (checked against the license's host user limit). */
   hostUsers?: number
   /** Floating license: check out a lease instead of activating. */
   floating?: boolean
   /** Default: now. */
   clientTime?: ClientTime
+}
+
+/** The base64 between the PEM lines, without anything around them; undefined (not sent) when there is none. */
+function publicKeyText(pem?: string): string | undefined {
+  return /-----BEGIN PUBLIC KEY-----([A-Za-z0-9+/=\s]+)-----END PUBLIC KEY-----/.exec(pem ?? '')?.[1].replace(/\s+/g, '')
 }
 
 export function activateRequest(o: ActivateOptions): HttpRequestDescription {
@@ -79,6 +86,7 @@ export function activateRequest(o: ActivateOptions): HttpRequestDescription {
     headers: h,
     body: JSON.stringify(clean({
       product: o.product, fingerprint: o.fingerprint, licenseKey: inHeader ? undefined : o.licenseKey,
+      publicKey: publicKeyText(o.publicKeyPem),
       machineName: o.machineName, appVersion: o.appVersion, hostUsers: o.hostUsers, clientTime: clientTime(o.clientTime),
     })),
   }

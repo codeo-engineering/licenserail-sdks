@@ -6715,7 +6715,7 @@
           }
         },
         "x-billable": true,
-        "x-requires-approval": false,
+        "x-requires-approval": true,
         "x-mcp": true
       }
     },
@@ -6925,7 +6925,7 @@
           }
         },
         "x-billable": true,
-        "x-requires-approval": false,
+        "x-requires-approval": true,
         "x-mcp": true
       },
       "delete": {
@@ -7124,7 +7124,7 @@
           }
         },
         "x-billable": true,
-        "x-requires-approval": false,
+        "x-requires-approval": true,
         "x-mcp": true
       }
     },
@@ -10635,6 +10635,12 @@
               "string"
             ],
             "format": "date-time"
+          },
+          "publicKey": {
+            "type": [
+              "null",
+              "string"
+            ]
           }
         }
       },

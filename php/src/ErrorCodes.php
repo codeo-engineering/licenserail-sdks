@@ -14,6 +14,8 @@ final class ErrorCodes
     public const BAD_REQUEST = 'bad_request';
     public const LICENSE_NOT_FOUND = 'license_not_found';
     public const WRONG_PRODUCT = 'wrong_product';
+    /** The key and the public key in the app are from different environments (Test and Live). */
+    public const WRONG_ENVIRONMENT = 'wrong_environment';
     public const LICENSE_SUSPENDED = 'license_suspended';
     public const LICENSE_EXPIRED = 'license_expired';
     public const LICENSE_IN_USE = 'license_in_use';
@@ -53,6 +55,7 @@ final class ErrorCodes
     public const MESSAGES = [
         self::LICENSE_NOT_FOUND => 'The license key was not found.',
         self::WRONG_PRODUCT => 'This license key is not for this product.',
+        self::WRONG_ENVIRONMENT => "This license key doesn't work with this build of the app: one is for testing, the other for release. Contact your software vendor.",
         self::LICENSE_SUSPENDED => 'The license has been suspended.',
         self::LICENSE_EXPIRED => 'The license has expired.',
         self::LICENSE_IN_USE => 'The license is already in use on another device.',

@@ -3,7 +3,7 @@
 Client SDK for [LicenseRail](https://licenserail.com) licensing. MIT.
 
 ```swift
-.package(url: "https://github.com/codeo-engineering/licenserail-swift", from: "0.1.10")
+.package(url: "https://github.com/codeo-engineering/licenserail-swift", from: "1.0.0")
 // and in your target's dependencies:
 .product(name: "LicenseRail", package: "licenserail-swift")
 ```
@@ -53,7 +53,7 @@ let canExport = client.license?.hasFeature("export") == true
   root), the device is identified only by machine ID and host name; if either is missing, activation fails with
   `device_not_identified`. No effect with a custom `fingerprint` (iOS never reads them).
   Every call sends the device clock as `clientTime`.
-- New in this version: `LicenseStatus.appVersionNotAllowed`; an exhaustive `switch` over `LicenseStatus` needs a case for it.
+- Since 0.1.4: `LicenseStatus.appVersionNotAllowed`; an exhaustive `switch` over `LicenseStatus` needs a case for it.
 - Server refusals come back as `errorCode` (`device_banned`, `license_locked`, `clock_offset`, `app_version_not_allowed`,
   `location_not_allowed`, `seat_cooling_down`, `deactivation_limit_reached`, `virtual_machine_not_allowed`, `ip_blocked`...); they keep
   the local license. `lastErrorCode` holds why the last refresh failed, also the one `check()` makes: `network` when the server

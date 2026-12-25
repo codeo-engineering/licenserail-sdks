@@ -5,8 +5,10 @@ import (
 	"context"
 	"crypto/ecdsa"
 	"crypto/sha256"
+	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
+	"encoding/pem"
 	"errors"
 	"fmt"
 	"io"
@@ -88,6 +90,7 @@ type UseResult struct {
 var ErrorMessages = map[string]string{
 	"license_not_found":           "The license key was not found.",
 	"wrong_product":               "This license key is not for this product.",
+	"wrong_environment":           "This license key doesn't work with this build of the app: one is for testing, the other for release. Contact your software vendor.",
 	"license_suspended":           "The license has been suspended.",
 	"license_expired":             "The license has expired.",
 	"license_in_use":              "The license is already in use on another device.",
@@ -231,6 +234,16 @@ func (c *Client) WarmUpVirtualMachineDetection() {
 
 func (c *Client) clientTime() string { return c.now().UTC().Format("2006-01-02T15:04:05.000Z") }
 
+// publicKeyText is the public key in base64: with it the server refuses a key of the other environment (Test or Live) before it
+// takes a seat.
+func publicKeyText(pemText string) string {
+	block, _ := pem.Decode([]byte(pemText)) // NewClient has parsed it already
+	if block == nil {
+		return ""
+	}
+	return base64.StdEncoding.EncodeToString(block.Bytes)
+}
+
 // addDeviceFacts adds virtualMachine (when known) and clientTime to an activation, checkout or trial body.
 func (c *Client) addDeviceFacts(body map[string]interface{}) {
 	if vm := c.VirtualMachine(); vm != nil {
@@ -344,6 +357,7 @@ func (c *Client) Activate(ctx context.Context, licenseKey, machineName string) R
 		body["machineName"] = name
 	}
 	c.addDeviceFacts(body)
+	body["publicKey"] = publicKeyText(c.opts.PublicKeyPEM)
 	resp, err := c.post(ctx, "/api/client/v2/activate", body)
 	if err == nil && !resp.ok && resp.Code == "bad_request" && strings.Contains(strings.ToLower(resp.Message), "floating") {
 		resp, err = c.post(ctx, "/api/client/v2/floating/checkout", body)

@@ -255,7 +255,7 @@ static void client() {
     o.server_url = "https://licensing.test/";
     o.vendor = "ten_x";
     o.product = "app";
-    o.public_key_pem = signer.pem;
+    o.public_key_pem = "Anahtar: \xC7" "a\xF0" "atay\n" + signer.pem;
     o.app_version = "1.2.0";
     o.storage_dir = dir.string();
     o.fingerprint = Fingerprint{"m", "d", "h", "b", "linux"};
@@ -282,6 +282,8 @@ static void client() {
     auto a = c.activate("LR-TEST");
     check(!a.success && a.error_code == "device_banned", "device_banned surfaced");
     check(calls.back().body["virtualMachine"] == true && is_client_time(calls.back().body["clientTime"]), "activate virtualMachine/clientTime");
+    // A comment around the key that isn't UTF-8 (options above) must not break the request.
+    check(calls.back().body["publicKey"].is_string() && calls.back().body["publicKey"].get<std::string>().size() == 124, "activate publicKey");
 
     // No license / an unverifiable one: refused locally.
     size_t n = calls.size();
@@ -695,7 +697,7 @@ static void c_api() {
 static void error_messages_table(const std::string& dir) {
     std::ifstream f(dir + "/error-messages.json");
     json v = json::parse(f);
-    check(v["serverCodes"].size() == 32, "32 server codes");
+    check(v["serverCodes"].size() == 33, "33 server codes");
     std::map<std::string, std::string> expected;
     for (auto& [c, m] : v["serverCodes"].items()) expected[c] = m.get<std::string>();
     for (auto& [c, m] : v["clientCodes"].items()) expected[c] = m.get<std::string>();

@@ -3,7 +3,7 @@
 Client SDK for [LicenseRail](https://licenserail.com) licensing. MIT.
 
 ```kotlin
-implementation("com.licenserail:licenserail:0.1.10")
+implementation("com.licenserail:licenserail:1.0.0")
 ```
 
 ```java
@@ -48,7 +48,7 @@ boolean canExport = client.license() != null && client.license().hasFeature("exp
   the disk ID off and no board ID (the board ID off too, or one the device can't read, e.g. Linux without root), the device is
   identified only by machine ID and host name; if either is missing, activation fails with `device_not_identified`. No effect with
   a custom `fingerprint`.
-- New in this version: `Licensing.Status.AppVersionNotAllowed`; an exhaustive `switch` over `Status` needs a case for it. The
+- Since 0.1.4: `Licensing.Status.AppVersionNotAllowed`; an exhaustive `switch` over `Status` needs a case for it. The
   0.1.3 `LicenseOptions` constructor (10 parameters) still works; prefer `LicenseOptions.builder()`.
 - Server refusals come back as `errorCode` (constants in `ErrorCodes`, e.g. `device_banned`, `license_locked`, `clock_offset`,
   `app_version_not_allowed`, `location_not_allowed`, `seat_cooling_down`, `deactivation_limit_reached`, `virtual_machine_not_allowed`,
